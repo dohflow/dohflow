@@ -15,7 +15,14 @@ exception (expires 2027-01-15), and THIS guard is what makes the exception true.
   (b) a Cargo config file (`.cargo/config`, `.cargo/config.toml`, `config.toml` under `.cargo`),
       a workflow or composite action under `.github/`, a build script (`build.rs`), a
       package.json, or a shell script under `scripts/` (not its tests) names RUSTC_BOOTSTRAP or a
-      curve25519_dalek_backend cfg;
+      curve25519_dalek_backend cfg, or SELECTS a non-stable toolchain by a route that rustup ranks
+      above rust-toolchain.toml: `cargo +X` (also rustc, rustdoc, rustfmt), `rustup run X`,
+      `rustup override set X`, `rustup default X`, `--default-toolchain X`, `RUSTUP_TOOLCHAIN=X`
+      (any form: shell, YAML, JSON, a Cargo `[env]` table), a `toolchain:` input or a
+      `rust-toolchain@` ref naming nightly or beta, or a `+nightly` / `+beta` literal anywhere.
+      A selector must be `stable`, a plain version (`1.99`, `1.99.0`) or a shell or workflow
+      variable (`+"$msrv"`, `${{ ... }}`): the variables CI uses hold `rust-version` values, and
+      Cargo itself requires `rust-version` to be a plain version, so they cannot name nightly;
   (c) curve25519-dalek in either lockfile is on a version this guard does not know: 4.1.x
       (covered by the exception) and 5.1.0 or later (patched) pass, and anything else fails, so a
       move inside the affected range is caught.
@@ -35,6 +42,27 @@ import sys
 LOCKFILES = ["Cargo.lock", "apps/desktop/src-tauri/Cargo.lock"]
 FORBIDDEN = re.compile(r"RUSTC_BOOTSTRAP|curve25519_dalek_backend")
 PLAIN_STABLE = re.compile(r"^(stable|[0-9]+\.[0-9]+(\.[0-9]+)?)$")
+# Toolchain selectors. rustup picks the toolchain in this order: a `+X` argument, RUSTUP_TOOLCHAIN,
+# a directory override (`rustup override set`), rust-toolchain.toml, then the default (`rustup
+# default`). So any of the first, second, third and fifth beats the pinned file, and a nightly
+# rustc is what turns the affected AVX-512 backend on. Each pattern captures the selector.
+PLUS_SELECTOR = re.compile(
+    r"(?<![\w-])(?:cargo|rustc|rustdoc|rustfmt|clippy-driver|cargo-clippy|rustup)\s+\+(\S+)"
+)
+RUSTUP_SELECTORS = [
+    re.compile(r"(?<![\w-])rustup\s+run\s+(\S+)"),
+    re.compile(r"(?<![\w-])rustup\s+override\s+set\s+(\S+)"),
+    re.compile(r"(?<![\w-])rustup\s+default\s+(\S+)"),
+    re.compile(r"--default-toolchain[ =](\S+)"),
+    re.compile(r"RUSTUP_TOOLCHAIN[\"']?\s*[:=]\s*(\S+)"),
+]
+# A literal `+nightly` / `+beta` is a toolchain selector wherever it sits (a build script's
+# Command::new("cargo").arg("+nightly"), a JSON array of arguments).
+PLUS_LITERAL = re.compile(r"(?<![\w])\+(?:nightly|beta)\b")
+# A `toolchain:` input (dtolnay/rust-toolchain, actions-rs) or a `rust-toolchain@` ref naming a
+# channel: the value is checked for the words, because it can be a list or an expression.
+TOOLCHAIN_INPUT = re.compile(r"(?:(?<![\w-])toolchain[\"']?\s*[:=]|rust-toolchain@)(.*)")
+NON_STABLE_WORD = re.compile(r"(?<![\w])(nightly|beta)\b", re.IGNORECASE)
 SKIP_DIRS = {".git", "target", "node_modules", ".beads", ".wrangler"}
 DALEK_PACKAGE = re.compile(
     r'^\[\[package\]\]\nname = "curve25519-dalek"\nversion = "([^"]+)"', re.MULTILINE
@@ -63,6 +91,33 @@ def scanned_for_forbidden(path):
     if path.startswith("scripts/") and not path.startswith("scripts/tests/") and name.endswith(".sh"):
         return True
     return False
+
+
+def selector_ok(token):
+    """A selector is acceptable when it is stable, a plain version, or a variable."""
+    token = token.strip("\"'`,;)(")
+    return token.startswith("$") or token.startswith("{") or bool(PLAIN_STABLE.match(token))
+
+
+def selector_problems(line):
+    """The non-stable toolchain selectors on one line of a scanned file."""
+    code = line.split(" #", 1)[0]
+    found = []
+    for match in PLUS_SELECTOR.finditer(code):
+        # `cargo +"$msrv"` captures `"$msrv"`: selector_ok strips the quote and sees a variable.
+        if not selector_ok(match.group(1)):
+            found.append(f"selects toolchain +{match.group(1).strip(chr(34) + chr(39))}")
+    for pattern in RUSTUP_SELECTORS:
+        for match in pattern.finditer(code):
+            if not selector_ok(match.group(1)):
+                found.append(f"selects toolchain {match.group(1).strip(chr(34) + chr(39))}")
+    for match in PLUS_LITERAL.finditer(code):
+        found.append(f"selects toolchain {match.group(0)}")
+    for match in TOOLCHAIN_INPUT.finditer(code):
+        word = NON_STABLE_WORD.search(match.group(1))
+        if word:
+            found.append(f"names toolchain {word.group(1).lower()} as a toolchain input")
+    return list(dict.fromkeys(found))
 
 
 def channel_of(text):
@@ -115,6 +170,8 @@ def check(root):
                 found = FORBIDDEN.search(line)
                 if found:
                     problems.append(f"{path}:{number}: sets or names {found.group(0)}")
+                for selector in selector_problems(line):
+                    problems.append(f"{path}:{number}: {selector}")
 
     for lock in LOCKFILES:
         full = os.path.join(root, lock)

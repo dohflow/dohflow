@@ -4,6 +4,8 @@
 # Each condition the guard enforces has a fixture that trips it, a clean fixture passes, and
 # the real repository passes. No network. Fixtures only (the guard's --root points at them).
 
+# The single-quoted fixtures hold shell and workflow syntax ($msrv, ${{ }}) as literal text on purpose.
+# shellcheck disable=SC2016
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
@@ -129,6 +131,91 @@ fresh
 mkdir -p "$d/target/debug"
 printf '%s\n' 'RUSTC_BOOTSTRAP' > "$d/target/debug/build.rs"
 expect "build output under target/ is not scanned" 0 "" "$d"
+
+echo "(b2) no non-stable toolchain selector (rustup ranks these above rust-toolchain.toml)"
+# wf LINE: a fixture whose workflow has one extra run line.
+wf() {
+  fresh
+  printf '%s\n' 'name: CI' 'jobs:' '  x:' '    steps:' "      - run: $1" > "$d/.github/workflows/ci.yml"
+}
+for line in \
+  'cargo +nightly test' \
+  'cargo +beta test' \
+  'cargo +nightly-2026-11-01 build' \
+  'cargo +"nightly" check' \
+  'rustc +nightly --version' \
+  'cargo +dev-linked test' \
+  'RUSTUP_TOOLCHAIN=nightly cargo test' \
+  'export RUSTUP_TOOLCHAIN=beta' \
+  'rustup override set nightly' \
+  'rustup default nightly' \
+  'rustup default nightly-2026-11-01' \
+  'rustup run nightly cargo build' \
+  'curl https://sh.rustup.rs | sh -s -- --default-toolchain nightly -y' \
+  'rustup-init --default-toolchain=nightly -y'
+do
+  wf "$line"
+  expect "selector fails: $line" 1 "ci.yml:5: selects toolchain" "$d"
+done
+fresh
+printf '%s\n' 'name: CI' 'jobs:' '  x:' '    env:' '      RUSTUP_TOOLCHAIN: nightly' > "$d/.github/workflows/ci.yml"
+expect "selector fails: RUSTUP_TOOLCHAIN in a YAML env block" 1 "ci.yml:5: selects toolchain nightly" "$d"
+fresh
+printf '%s\n' 'name: CI' 'jobs:' '  x:' '    steps:' '      - uses: dtolnay/rust-toolchain@nightly' > "$d/.github/workflows/ci.yml"
+expect "selector fails: a rust-toolchain@nightly ref" 1 "ci.yml:5: names toolchain nightly" "$d"
+fresh
+printf '%s\n' 'name: CI' 'jobs:' '  x:' '    steps:' '      - uses: dtolnay/rust-toolchain@master' '        with:' '          toolchain: nightly' > "$d/.github/workflows/ci.yml"
+expect "selector fails: a toolchain: nightly input" 1 "ci.yml:7: names toolchain nightly" "$d"
+fresh
+printf '%s\n' 'name: CI' 'jobs:' '  x:' '    steps:' '      - uses: dtolnay/rust-toolchain@master' '        with:' '          toolchain: [stable, beta]' > "$d/.github/workflows/ci.yml"
+expect "selector fails: a toolchain list naming beta" 1 "ci.yml:7: names toolchain beta" "$d"
+fresh
+printf '%s\n' '[env]' 'RUSTUP_TOOLCHAIN = "nightly"' > "$d/.cargo/config.toml"
+expect "selector fails: RUSTUP_TOOLCHAIN in the Cargo [env] table" 1 ".cargo/config.toml:2: selects toolchain nightly" "$d"
+fresh
+printf '%s\n' '{ "scripts": { "build": "cargo +nightly build" } }' > "$d/package.json"
+expect "selector fails: cargo +nightly in a package.json script" 1 "package.json:1: selects toolchain +nightly" "$d"
+fresh
+printf '%s\n' '{ "env": { "RUSTUP_TOOLCHAIN": "nightly" } }' > "$d/package.json"
+expect "selector fails: RUSTUP_TOOLCHAIN in package.json JSON" 1 "package.json:1: selects toolchain nightly" "$d"
+fresh
+printf '%s\n' 'fn main() { std::process::Command::new("cargo").arg("+nightly").status().unwrap(); }' > "$d/apps/desktop/src-tauri/build.rs"
+expect "selector fails: a +nightly argument in a build script" 1 "build.rs:1: selects toolchain +nightly" "$d"
+fresh
+printf '%s\n' '#!/usr/bin/env bash' 'cargo +nightly fmt' > "$d/scripts/fmt.sh"
+expect "selector fails: cargo +nightly in a script under scripts/" 1 "scripts/fmt.sh:2: selects toolchain +nightly" "$d"
+for line in \
+  'cargo +stable test' \
+  'cargo +1.99.0 test' \
+  'cargo +1.99 test' \
+  'cargo +"$msrv" check --locked' \
+  'cargo +"$desktop" check --locked' \
+  'cargo +$MSRV check' \
+  'cargo +${{ env.MSRV }} check' \
+  'rustup toolchain install "$msrv" --profile minimal' \
+  'rustup toolchain install nightly --profile minimal' \
+  'rustup default stable' \
+  'rustup default 1.99.0' \
+  'rustup run stable cargo build' \
+  'RUSTUP_TOOLCHAIN=1.99.0 cargo test' \
+  'RUSTUP_TOOLCHAIN="$msrv" cargo test' \
+  'rustup-init --default-toolchain=stable -y' \
+  'cargo test # a nightly job elsewhere, +nightly is not run here' \
+  'echo "the nightly cron runs at 07:30"' \
+  'cargo test ${args[@]+"${args[@]}"}'
+do
+  wf "$line"
+  expect "selector passes: $line" 0 "" "$d"
+done
+fresh
+printf '%s\n' 'name: CI' 'jobs:' '  x:' '    steps:' '      - uses: dtolnay/rust-toolchain@master' '        with:' '          toolchain: 1.99.0' > "$d/.github/workflows/ci.yml"
+expect "selector passes: a toolchain: 1.99.0 input" 0 "" "$d"
+fresh
+printf '%s\n' 'name: CI' 'jobs:' '  x:' '    steps:' '      - uses: dtolnay/rust-toolchain@stable' > "$d/.github/workflows/ci.yml"
+expect "selector passes: a rust-toolchain@stable ref" 0 "" "$d"
+fresh
+printf '%s\n' 'name: CI' 'on:' '  schedule:' "    - cron: '30 7 * * *' # nightly 07:30 UTC" > "$d/.github/workflows/ci.yml"
+expect "selector passes: the word nightly in a cron comment" 0 "" "$d"
 
 echo "(c) curve25519-dalek is on a version the guard knows"
 for v in 4.1.3 4.1.0 4.1.9 5.1.0 5.1.2 5.2.0 6.0.0; do
