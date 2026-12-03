@@ -150,6 +150,16 @@ fn forbidden_spellings() -> Vec<(String, Vec<u8>)> {
             out.push((format!("local id {n} as {label}"), text.into_bytes()));
         }
         out.push((format!("local id {n} as raw bytes"), id.to_vec()));
+        // serde_json's encoding of a [u8; 16] or Vec<u8>: a JSON array of decimal numbers.
+        let decimals: Vec<String> = id.iter().map(u8::to_string).collect();
+        out.push((
+            format!("local id {n} as a decimal byte array"),
+            format!("[{}]", decimals.join(",")).into_bytes(),
+        ));
+        out.push((
+            format!("local id {n} as a spaced decimal byte array"),
+            format!("[{}]", decimals.join(", ")).into_bytes(),
+        ));
     }
     out
 }
@@ -506,10 +516,15 @@ fn reads_classify_401_404_and_5xx() {
         CallError::Unauthorized
     );
     assert_eq!(
-        c(answer(404, "{}"))
-            .entitlement(&tok(), &household())
-            .unwrap_err(),
-        CallError::NotFound
+        c(answer(
+            404,
+            r#"{"error":{"code":"NotFound","message":"m"}}"#
+        ))
+        .entitlement(&tok(), &household())
+        .unwrap_err(),
+        CallError::NotFound {
+            code: "NotFound".into()
+        }
     );
     assert_eq!(
         c(answer(500, "{}")).account(&tok()).unwrap_err(),
@@ -520,14 +535,25 @@ fn reads_classify_401_404_and_5xx() {
     );
     assert_eq!(
         c(answer(
-            409,
+            404,
             r#"{"error":{"code":"VaultNotBound","message":"m"}}"#
+        ))
+        .devices(&tok(), &household())
+        .unwrap_err(),
+        CallError::NotFound {
+            code: "VaultNotBound".into()
+        }
+    );
+    assert_eq!(
+        c(answer(
+            409,
+            r#"{"error":{"code":"Conflict","message":"m"}}"#
         ))
         .devices(&tok(), &household())
         .unwrap_err(),
         CallError::Refused {
             status: 409,
-            code: "VaultNotBound".into()
+            code: "Conflict".into()
         }
     );
     assert_eq!(
@@ -678,4 +704,83 @@ fn secrets_in_answers_print_as_nothing() {
     let done = client.poll_sign_in(&begin.poll_token).unwrap();
     let shown = format!("{done:?}");
     assert!(!shown.contains(SESSION), "{shown}");
+}
+
+#[test]
+fn a_404_keeps_the_services_code_so_no_vault_yet_is_not_a_missing_membership() {
+    let devices = |code: &str| {
+        let body = format!(r#"{{"error":{{"code":"{code}","message":"m"}}}}"#);
+        one(answer(404, &body))
+            .devices(&tok(), &household())
+            .unwrap_err()
+    };
+    assert_eq!(
+        devices("VaultNotBound"),
+        CallError::NotFound {
+            code: "VaultNotBound".into()
+        }
+    );
+    assert_eq!(
+        devices("NotFound"),
+        CallError::NotFound {
+            code: "NotFound".into()
+        }
+    );
+    assert_ne!(devices("VaultNotBound"), devices("NotFound"));
+    // An unreadable or hostile body still classifies as a 404, with no code to trust.
+    assert_eq!(
+        one(answer(404, "not json")).account(&tok()).unwrap_err(),
+        CallError::NotFound {
+            code: "Unknown".into()
+        }
+    );
+}
+
+#[test]
+fn the_local_id_check_catches_serde_jsons_encoding_of_an_id() {
+    // A [u8; 16] serialized by serde_json is the decimal array the 04c review named.
+    let leaked = Recorded {
+        method: Method::Post,
+        url: format!("{PINNED_BASE}/v1/auth/poll"),
+        authorization: None,
+        body: Some(serde_json::to_vec(&LOCAL_IDS[0]).unwrap()),
+    };
+    assert!(
+        std::panic::catch_unwind(|| assert_no_local_id(std::slice::from_ref(&leaked))).is_err()
+    );
+    let vec_form = Recorded {
+        body: Some(serde_json::to_vec(&LOCAL_IDS[2].to_vec()).unwrap()),
+        ..leaked.clone()
+    };
+    assert!(
+        std::panic::catch_unwind(|| assert_no_local_id(std::slice::from_ref(&vec_form))).is_err()
+    );
+}
+
+#[test]
+fn a_device_is_revoked_by_either_mark_and_sign_out_wants_exactly_204() {
+    let device = |version: &str, at: &str| {
+        let body = format!(
+            r#"{{"device_limit":5,"devices":[{{"device_id":"d","device_key_fingerprint":"f","added_at_version":1,"revoked_at_version":{version},"enrolled_at":"2026-11-01T00:00:00.000Z","revoked_at":{at}}}]}}"#
+        );
+        one(answer(200, &body))
+            .devices(&tok(), &household())
+            .unwrap()
+            .devices
+            .remove(0)
+    };
+    assert!(device("3", "null").is_revoked());
+    assert!(device("null", r#""2026-11-20T00:00:00.000Z""#).is_revoked());
+    assert!(!device("null", "null").is_revoked());
+    for status in [200, 201, 202, 205, 299] {
+        assert_eq!(
+            one(answer(status, "")).sign_out(&tok()).unwrap_err(),
+            CallError::Refused {
+                status,
+                code: "Unknown".into()
+            },
+            "{status}"
+        );
+    }
+    assert!(one(answer(204, "")).sign_out(&tok()).is_ok());
 }

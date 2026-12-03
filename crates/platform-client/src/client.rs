@@ -22,9 +22,11 @@ pub enum CallError {
     /// 401: the credential is dead.
     #[error("the session is not valid")]
     Unauthorized,
-    /// 404: the thing is not there, or the caller is not a member of it.
-    #[error("not found")]
-    NotFound,
+    /// 404: the thing is not there, or the caller is not a member of it. `code` is the
+    /// service's own machine code (`NotFound`, or `VaultNotBound` on the device list when no
+    /// Sync vault exists yet), kept so the two are not mistaken for each other.
+    #[error("not found: {code}")]
+    NotFound { code: String },
     /// 429, with the service's `Retry-After` when it sent one.
     #[error("rate limited")]
     RateLimited { retry_after_secs: Option<u64> },
@@ -61,7 +63,9 @@ fn error_code(body: &[u8]) -> String {
 fn failure(response: &Response) -> CallError {
     match response.status {
         401 => CallError::Unauthorized,
-        404 => CallError::NotFound,
+        404 => CallError::NotFound {
+            code: error_code(&response.body),
+        },
         429 => CallError::RateLimited {
             retry_after_secs: response.retry_after_secs,
         },
@@ -233,7 +237,9 @@ impl<T: Transport> PlatformClient<T> {
     /// `GET /v1/households/{id}/vault/devices`: the household's devices, revoked ones included.
     ///
     /// # Errors
-    /// [`CallError`]; `VaultNotBound` arrives as `Refused` until the genesis is installed.
+    /// [`CallError`]; until the genesis is installed the service answers 404 `VaultNotBound`, which
+    /// arrives as `NotFound { code: "VaultNotBound" }` (a household that exists and has no synced
+    /// vault yet), as against a plain 404 `NotFound` (not a member).
     pub fn devices(
         &self,
         session: &Secret,

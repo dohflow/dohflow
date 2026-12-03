@@ -296,6 +296,9 @@ mod tests {
 
     #[test]
     fn an_ambient_proxy_is_never_used() {
+        // The environment is process-wide and the tests run in parallel, so this sets variables that
+        // only a transport which READS the environment could be affected by; the real one never does
+        // (`proxy(None)`), so no other test here can see them.
         // A proxy named in the environment would see the Authorization header. One listener plays
         // the proxy, another the service; the request must reach the service and never the proxy.
         let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
