@@ -23,7 +23,7 @@ fails CI. The [table-class manifest](../../crates/db-worker/table_classes.toml)
 and its real-SQLCipher test are the exhaustive table and field inventory; this
 document defines the meaning and compatibility of those bytes.
 
-<!-- vault-format: spec-version=54 -->
+<!-- vault-format: spec-version=55 -->
 <!-- vault-format: schema-version=78 -->
 <!-- vault-format: envelope-version=1 -->
 <!-- vault-format: backup-write-version=2 -->
@@ -294,7 +294,7 @@ synthetic no-app recovery test before any such public claim.
   door, and that a client MUST run the receiver checks on the exact bytes it uploads), binds the
   receiver-check rule set to `engine_version`, and adds the typed failure
   `AuthenticatedEnvelopeInvalid` to C.11. No wire layout or vector changes.
-- `spec-version = 54` (personal-cfo-bxsbz.7; provisional, it settles at merge) specifies the rebase
+- `spec-version = 55` (personal-cfo-bxsbz.7; provisional, it settles at merge) specifies the rebase
   swap's on-disk surface: the journal and its crash-safe rename sequence, the `sync/rebase-*` working
   files, the `sync/pre-rebase.db` lifecycle, the `Rebasing` record's recovery, and the rule that a
   rotation and a rebase swap never overlap. No wire layout, write-set rule, vector, `engine_version`
