@@ -215,8 +215,16 @@ impl std::fmt::Display for HexDigest<'_> {
 fn sha256_file(path: &Path) -> Result<String, KernelError> {
     let mut file = File::open(path).map_err(io("hashing rekey file"))?;
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).map_err(io("hashing rekey file"))?;
-    Ok(format!("{:x}", hasher.finalize()))
+    let mut buf = [0_u8; 65536];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf).map_err(io("hashing rekey file"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok(HexDigest(&digest).to_string())
 }
 
 /// Write the journal by temp file, `fsync`, rename, directory `fsync` — the

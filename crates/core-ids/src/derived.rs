@@ -27,7 +27,7 @@
 //! Within a command, ids keep creation order because the ordinal occupies the bits right
 //! after the millisecond timestamp, so `ORDER BY id` reproduces mint order.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::{Builder, Uuid};
@@ -250,7 +250,7 @@ impl DerivedIdKey {
     ) -> Result<Uuid, DerivedIdError> {
         let tag = tag.as_bytes();
         validate_tag(tag)?;
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.0)
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.0)
             .expect("HMAC accepts a key of any length");
         mac.update(KEYED_ID_LABEL);
         mac.update(command_id.as_bytes());
@@ -288,7 +288,7 @@ impl DerivedIdKey {
     pub fn content_id(&self, tag: &str, natural_key: &[&[u8]]) -> Result<Uuid, DerivedIdError> {
         let tag = tag.as_bytes();
         validate_tag(tag)?;
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.0)
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.0)
             .expect("HMAC accepts a key of any length");
         mac.update(CONTENT_ID_LABEL);
         mac.update(&[u8::try_from(tag.len()).expect("tag length at most 255")]);
@@ -325,7 +325,7 @@ impl DerivedIdKey {
     pub fn singleton_id(&self, label: &str) -> Result<Uuid, DerivedIdError> {
         let label = label.as_bytes();
         validate_tag(label)?;
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.0)
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.0)
             .expect("HMAC accepts a key of any length");
         mac.update(SINGLETON_ID_LABEL);
         mac.update(&[u8::try_from(label.len()).expect("label length at most 255")]);
@@ -362,7 +362,7 @@ impl DerivedIdKey {
     ) -> Result<Uuid, DerivedIdError> {
         validate_provider_component(account_key, "account key")?;
         validate_provider_component(txn_id, "transaction id")?;
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.0)
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.0)
             .expect("HMAC accepts a key of any length");
         mac.update(&[u8::try_from(PROVIDER_TXN_ID_LABEL.len()).expect("label is 26 bytes")]);
         mac.update(PROVIDER_TXN_ID_LABEL);
@@ -398,7 +398,7 @@ impl DerivedIdKey {
         if row_ordinal == 0 {
             return Err(DerivedIdError::RowOrdinalZero);
         }
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.0)
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.0)
             .expect("HMAC accepts a key of any length");
         mac.update(&[u8::try_from(FILE_ROW_ID_LABEL.len()).expect("label is 22 bytes")]);
         mac.update(FILE_ROW_ID_LABEL);
@@ -489,7 +489,7 @@ pub(crate) fn derive_id_traced(
     message.extend_from_slice(tag);
     message.extend_from_slice(&ordinal.to_be_bytes());
 
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key.as_bytes())
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key.as_bytes())
         .expect("HMAC accepts a key of any length");
     mac.update(&message);
     let hmac: [u8; 32] = mac.finalize().into_bytes().into();
