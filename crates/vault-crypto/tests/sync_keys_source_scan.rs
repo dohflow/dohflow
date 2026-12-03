@@ -172,5 +172,15 @@ fn the_x25519_dalek_pin_and_its_zeroize_feature_are_in_the_manifest() {
     assert!(manifest.contains("x25519-dalek = { version = \"=3.0.0\""));
     assert!(manifest.contains("\"zeroize\""));
     assert!(manifest.contains("hpke = { version = \"=0.15.2\", default-features = false"));
+    // hpke's `getrandom` feature (on by default) adds OS-RNG entry points; the keyset module seals
+    // only through `*_with_rng` with a seeded generator, so keep it off.
+    let hpke_line = manifest
+        .lines()
+        .find(|line| line.starts_with("hpke = {"))
+        .expect("the hpke manifest entry");
+    assert!(
+        !hpke_line.contains("getrandom"),
+        "hpke must not enable its getrandom feature: {hpke_line}"
+    );
     assert!(manifest.contains("ed25519-dalek = { version = \"=3.0.0\""));
 }
