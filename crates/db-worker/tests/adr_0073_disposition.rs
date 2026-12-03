@@ -476,10 +476,11 @@ const DISPOSITIONS: &[Disposition] = &[
         "CommitImportedTransaction",
         Shape::Create,
         "base-dependent: a transaction that already exists is left alone, so a re-delivery and a voided transaction write nothing; a row whose identity points at a voided transaction commits only under a matching authorization (Addenda L and M)",
-    ),    d(
+    ),
+    d(
         "RaiseRestoreQuestion",
         Shape::BaseDependent,
-        "auto after re-evaluation: no question opens generation 1, a pending one is left, a resolved one reopens at stored + 1 (apply computes the generation); a no-op while a file row is active or an interim copy stands (Addendum M)",
+        "auto after re-evaluation: no question opens generation 1, a pending one is left, a resolved one reopens at stored + 1 (apply computes the generation); a no-op while a file row is active, an interim copy stands, or a won claim's rows have not landed yet (Addendum M)",
     ),
     d(
         "ConfirmRestore",

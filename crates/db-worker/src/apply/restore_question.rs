@@ -181,21 +181,39 @@ fn interim_copies(
 struct Question {
     pending: bool,
     generation: i64,
+    /// The batch a won `import_anyway` claim names; `None` unless the question is resolved that way.
+    claimed_batch: Option<Uuid>,
 }
 
 fn read_question(tx: &Connection, disposition: Uuid) -> rusqlite::Result<Option<Question>> {
     tx.query_row(
-        "SELECT status, generation FROM import_dispositions
+        "SELECT status, generation, claimed_source_batch_id FROM import_dispositions
           WHERE disposition_id = ?1 AND kind = 'restore_question'",
         [disposition],
         |r| {
             Ok(Question {
                 pending: r.get::<_, String>(0)? == "pending",
                 generation: r.get(1)?,
+                claimed_batch: r.get(2)?,
             })
         },
     )
     .optional()
+}
+
+/// Whether any transaction, active or voided, was created from a record of `batch`: the claimed
+/// batch's rows have landed. Read from class 1 and 1b only.
+fn rows_landed_from(tx: &Connection, batch: Uuid) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM source_provenance_links pl
+               JOIN ledger_transactions lt ON lt.id = pl.entity_id
+               JOIN source_records sr ON sr.id = pl.source_record_id
+              WHERE pl.entity_type = 'ledger_transaction' AND pl.relationship = 'created_from'
+                AND sr.source_batch_id = ?1)",
+        [batch],
+        |r| r.get(0),
+    )
 }
 
 /// The gate of an answer (N4): the question is there, pending, at exactly the carried generation.
@@ -284,6 +302,13 @@ pub(crate) fn apply_raise(
         }
         // A re-upload while the question is pending does not raise the generation.
         Some(q) if q.pending => return Ok(question),
+        // A claim that won closes the question everywhere (ADR 0074 Addendum J item 9(d)): until a
+        // transaction made from the claimed batch has landed, a re-upload's raise reopens nothing, or
+        // it would undo the claim before its rows arrive.
+        Some(Question {
+            claimed_batch: Some(batch),
+            ..
+        }) if !rows_landed_from(tx, batch)? => return Ok(question),
         // A resolved question reopens at the next generation, clearing what the answer recorded.
         Some(_) => {
             tx.execute(

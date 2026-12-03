@@ -847,6 +847,106 @@ fn a_claimed_upload_commits_over_the_voided_identities_and_nothing_else_does() {
 }
 
 #[test]
+fn a_question_resolved_import_anyway_reopens_once_the_claimed_rows_are_voided_and_clears_the_claim()
+{
+    let (_dir, worker) = worker();
+    let checking = account(&worker, "Checking");
+    let savings = account(&worker, "Savings");
+    let first = imported(&worker, checking, &[(1, -700), (2, -300)]);
+    [1, 2]
+        .iter()
+        .for_each(|o| void(&worker, first.ledger_id(&worker, *o)));
+    raise(&worker);
+    let second = upload(&worker, savings, &[(1, -700), (2, -300)]);
+    claim(&worker, 1, &second);
+    let authorization = Some(RestoreAuthorization {
+        question_id: question_id(&worker),
+        generation: 1,
+    });
+    for ordinal in [1, 2] {
+        worker
+            .dispatch(
+                meta(),
+                second.commit(&worker, ordinal, true, authorization.clone()),
+            )
+            .unwrap();
+    }
+    let resolved = question(&worker).unwrap();
+    assert_eq!(
+        (resolved.0.as_str(), resolved.2.as_deref(), resolved.3),
+        (
+            "resolved",
+            Some("import_anyway"),
+            Some(second.batch.as_uuid())
+        )
+    );
+
+    // While the claimed rows are active the file is "already imported": a raise asks nothing.
+    raise(&worker);
+    assert_eq!(question(&worker), Some(resolved));
+
+    // The person voids the claimed rows; a later re-upload reopens the question at the next
+    // generation, and the answer's outcome and claimed batch do not outlive it.
+    [1, 2]
+        .iter()
+        .for_each(|o| void(&worker, second.ledger_id(&worker, *o)));
+    raise(&worker);
+    assert_eq!(question(&worker), pending(2));
+    assert_eq!(questions(&worker), 1);
+    assert_eq!(
+        count(
+            &worker,
+            "SELECT COUNT(*) FROM import_dispositions
+              WHERE kind = 'restore_question'
+                AND outcome IS NULL AND claimed_source_batch_id IS NULL AND detail IS NULL"
+        ),
+        1
+    );
+}
+
+#[test]
+fn a_raise_after_a_claim_whose_rows_have_partly_landed_and_are_active_is_a_no_op() {
+    let (_dir, worker) = worker();
+    let checking = account(&worker, "Checking");
+    let savings = account(&worker, "Savings");
+    let first = imported(&worker, checking, &[(1, -700), (2, -300)]);
+    [1, 2]
+        .iter()
+        .for_each(|o| void(&worker, first.ledger_id(&worker, *o)));
+    raise(&worker);
+    let second = upload(&worker, savings, &[(1, -700), (2, -300)]);
+    claim(&worker, 1, &second);
+    let authorization = Some(RestoreAuthorization {
+        question_id: question_id(&worker),
+        generation: 1,
+    });
+
+    // Only ordinal 1 of the claimed batch has landed; ordinal 2 is still on its voided original.
+    worker
+        .dispatch(
+            meta(),
+            second.commit(&worker, 1, true, authorization.clone()),
+        )
+        .unwrap();
+    let state = question(&worker);
+    raise(&worker);
+    assert_eq!(
+        question(&worker),
+        state,
+        "the question is still the claim that won"
+    );
+    assert_eq!(identity_target(&worker, 1), second.ledger_id(&worker, 1));
+    assert_eq!(identity_target(&worker, 2), first.ledger_id(&worker, 2));
+
+    // The rest lands afterward, through the row gate, at the generation the claim won.
+    worker
+        .dispatch(meta(), second.commit(&worker, 2, true, authorization))
+        .unwrap();
+    assert_eq!(identity_target(&worker, 2), second.ledger_id(&worker, 2));
+    assert_eq!(question(&worker), state);
+}
+
+#[test]
 fn a_restore_that_wins_makes_the_claim_and_every_row_a_no_op_and_a_claim_that_wins_makes_a_restore_one(
 ) {
     let (_dir, worker) = worker();
@@ -1031,7 +1131,19 @@ fn the_interim_repoint_moves_each_identity_to_its_active_copy_once() {
     raise(&worker);
     assert_eq!(questions(&worker), 0);
 
+    let repointed_audits = |worker: &DbWorker| {
+        count(
+            worker,
+            "SELECT COUNT(*) FROM audit_events WHERE event_type = 'import.identities_repointed'",
+        )
+    };
+    assert_eq!(repointed_audits(&worker), 0);
     repoint(&worker);
+    assert_eq!(
+        repointed_audits(&worker),
+        1,
+        "a repoint that moved something leaves its audit line"
+    );
     for ordinal in [1, 2] {
         assert_eq!(
             identity_target(&worker, ordinal),
@@ -1072,6 +1184,11 @@ fn the_interim_repoint_moves_each_identity_to_its_active_copy_once() {
     );
     repoint(&worker);
     raise(&worker);
+    assert_eq!(
+        repointed_audits(&worker),
+        1,
+        "the idempotent second apply leaves no audit line"
+    );
     assert_eq!(digest(&worker), before);
     assert_eq!(
         count(&worker, "SELECT COUNT(*) FROM dedupe_decisions"),
@@ -1566,6 +1683,131 @@ fn a_replica_that_receives_the_claimant_batch_and_the_claim_converges_with_the_o
             second.ledger_id(&replica, ordinal)
         );
     }
+}
+
+/// A raise sequenced between a won claim and the claimant's rows reopens nothing (ADR 0074 Addendum J
+/// item 9(d): a claim closes the question everywhere): the rows then commit and supersede, and two
+/// replicas that apply the same envelopes in that order end in the same state.
+#[test]
+fn a_raise_between_a_won_claim_and_its_rows_is_a_no_op_and_the_rows_still_supersede() {
+    let (_dir, origin) = worker();
+    seed_golden_vault(&origin);
+    let checking = account(&origin, "Checking");
+    let savings = account(&origin, "Savings");
+    let verified = verify(
+        &export_genesis_plaintext(&origin.read_connection().unwrap(), &ExportInput::default())
+            .unwrap(),
+    )
+    .unwrap();
+    let first = upload(&origin, checking, &[(1, -700), (2, -300)]);
+    let second = upload(&origin, savings, &[(1, -700), (2, -300)]);
+    let raise_command = WriteCommand::RaiseRestoreQuestion {
+        file_fingerprint: FINGERPRINT.to_owned(),
+    };
+    let authorization = RestoreAuthorization {
+        question_id: question_id(&origin),
+        generation: 1,
+    };
+    let mut commands = batch_commands(&first);
+    commands.extend((1..=2).map(|o| first.commit(&origin, o, true, None)));
+    commands.extend((1..=2).map(|o| WriteCommand::VoidTransaction {
+        transaction_id: TransactionId::from_uuid(first.ledger_id(&origin, o)),
+    }));
+    commands.push(raise_command.clone());
+    commands.extend(batch_commands(&second));
+    commands.push(WriteCommand::ClaimImportAnyway {
+        question_id: question_id(&origin),
+        generation: 1,
+        source_record_id: second.rows[0].record,
+    });
+    // The window: another device's re-upload raise is sequenced before the claimant's rows.
+    let rows_at = commands.len() + 1;
+    commands.push(raise_command);
+    commands.extend((1..=2).map(|o| second.commit(&origin, o, true, Some(authorization.clone()))));
+
+    let replica = |own: &str| {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dek = Arc::new(vault_crypto::generate_dek().unwrap());
+        let (version, own_version) = (engine(), engine());
+        let replica = bootstrap_replica(
+            &dir.path().join("vault.db"),
+            &dek,
+            &ReplicaSource {
+                vault_id: *origin.vault_id().unwrap().as_bytes(),
+                root: 4,
+                snapshot: &verified,
+                engine_version: &version,
+                own_engine_version: &own_version,
+                held_voids: &[],
+                closure: None,
+            },
+        )
+        .unwrap()
+        .worker;
+        let mut base = 4;
+        for (index, command) in commands.iter().enumerate() {
+            if index == rows_at {
+                // The raise changed nothing: the question is still the claim that won.
+                assert_eq!(
+                    question(&replica).map(|q| (q.0, q.1, q.2, q.3)),
+                    Some((
+                        "resolved".to_owned(),
+                        1,
+                        Some("import_anyway".to_owned()),
+                        Some(second.batch.as_uuid())
+                    )),
+                    "{own}: the raise after the claim reopens nothing"
+                );
+            }
+            base += 1;
+            replica
+                .dispatch_rebase_step(
+                    meta(),
+                    command,
+                    StepContext {
+                        applied_base_seq: Some(base),
+                        rebased_from: None,
+                        record_outbox: false,
+                    },
+                )
+                .unwrap();
+        }
+        (dir, replica)
+    };
+    let (_a_dir, a) = replica("replica a");
+    let (_b_dir, b) = replica("replica b");
+    for device in [&a, &b] {
+        assert_eq!(
+            question(device).map(|q| (q.0, q.1, q.2, q.3)),
+            Some((
+                "resolved".to_owned(),
+                1,
+                Some("import_anyway".to_owned()),
+                Some(second.batch.as_uuid())
+            ))
+        );
+        for ordinal in [1, 2] {
+            assert_eq!(
+                identity_target(device, ordinal),
+                second.ledger_id(device, ordinal),
+                "the claimant's row superseded the voided one"
+            );
+        }
+        assert_one_committed_decision_per_identity(device);
+        assert_eq!(
+            count(
+                device,
+                "SELECT COUNT(*) FROM audit_events WHERE event_type = 'import.restore_question_raised'"
+            ),
+            1,
+            "only the first raise left a line"
+        );
+    }
+    assert_eq!(
+        digest(&a),
+        digest(&b),
+        "the same class-1 state on both replicas"
+    );
 }
 
 /// The commands that create an upload's batch and its records, as another device pulls them.

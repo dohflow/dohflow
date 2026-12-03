@@ -306,7 +306,7 @@ receives semantic auto-merge treatment.
 | `CommitStaged` | Never ships | retired; replaced by CommitImportedTransaction, decodable and never produced (Addendum L) |
 | `SkipStaged` | Never ships | never enters an envelope; device-local staging only |
 | `CommitImportedTransaction` | Create | base-dependent: a transaction that already exists is left alone, so a re-delivery and a voided transaction write nothing; a row whose identity points at a voided transaction commits only under a matching authorization (Addenda L and M) |
-| `RaiseRestoreQuestion` | Base-dependent | auto after re-evaluation: no question opens generation 1, a pending one is left, a resolved one reopens at stored + 1 (apply computes the generation); a no-op while a file row is active or an interim copy stands (Addendum M) |
+| `RaiseRestoreQuestion` | Base-dependent | auto after re-evaluation: no question opens generation 1, a pending one is left, a resolved one reopens at stored + 1 (apply computes the generation); a no-op while a file row is active, an interim copy stands, or a won claim's rows have not landed yet (Addendum M) |
 | `ConfirmRestore` | Base-dependent | auto iff the question is pending at the carried generation, else an auto no-op; ADR 0074 Addendum J item 9 settles every race by the generation rule (Addendum M) |
 | `DismissRestore` | Base-dependent | auto iff the question is pending at the carried generation, else an auto no-op; ADR 0074 Addendum J item 9 settles every race by the generation rule (Addendum M) |
 | `ClaimImportAnyway` | Base-dependent | auto iff the question is pending at the carried generation, else an auto no-op; ADR 0074 Addendum J item 9 settles every race by the generation rule (Addendum M) |
@@ -742,11 +742,22 @@ claimant's batch; a restore that wins makes the claim and every row no-ops), so 
 where another device already answered is never a conflict and never a queued choice. `RaiseRestoreQuestion`
 is auto after re-evaluation: it computes its generation from the stored row (no row opens generation 1, a
 pending one is left alone, a resolved one reopens at stored + 1) and does nothing while a file row is active
-or an interim copy stands. `RepointImportIdentities` is auto after re-evaluation: it re-checks every
+or an interim copy stands, and **while the question is resolved `import_anyway` and no transaction, active or
+voided, was created from a record of the claimed batch**: a claim closes the question everywhere (ADR 0074
+Addendum J item 9(d)), so a re-upload's raise sequenced between a won claim and its rows must not undo it.
+Once a claimed row has landed the "none active" rule governs, and if every claimed row that landed is later
+voided the raise reopens the question at stored + 1. The condition is read from class 1 and 1b only. `RepointImportIdentities` is auto after re-evaluation: it re-checks every
 condition against the base and leaves an identity that already points at an active transaction alone.
 Malformed input is a deterministic `PayloadInvalid` (a function of the payload and the class-1b record and
 batch only): a malformed fingerprint, a generation of 0, a question id that is not the file's derived id,
 and a claim whose record is in no file batch or whose batch carries another file's fingerprint.
+
+**Residuals (accepted).** (i) If the claimant device is lost before it pushes any row, the question stays
+resolved `import_anyway` with nothing committed, the same class as any lost unpushed outbox; the desktop
+shows it as "being imported on another device", and recovery from it is out of scope until the case is
+seen. (ii) If every claimed row that landed is voided while other claimed rows are still in flight, a
+raise reopens the question and the in-flight rows are no-ops through the row gate; a person voided rows of
+that import, so that is accepted.
 
 **`CommitImportedTransaction` stays Create.** Its cell gains one clause: a row whose identity points at a
 voided transaction commits only under a matching `authorization`, which the row gate reads from the one
