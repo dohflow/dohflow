@@ -2,7 +2,6 @@
 //! Addendum J items 2, 3 and 6; S3b part 3b): what a staged row claims, when no command is sent, and what
 //! the file check reads from class 1. Apply's own rule is tested in `import_identity`.
 
-use chrono::{TimeZone, Utc};
 use core_ledger::{AccountId, SourceBatchId, SourceRecordId, StagedTransactionId};
 use uuid::Uuid;
 
@@ -164,6 +163,18 @@ fn imported(worker: &DbWorker) -> i64 {
     )
 }
 
+fn staged_status(worker: &DbWorker, staged: StagedTransactionId) -> (String, Option<String>) {
+    worker
+        .read_connection()
+        .unwrap()
+        .query_row(
+            "SELECT commit_status, flag_reason FROM staged_transactions WHERE id = ?1",
+            [staged.as_uuid()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
 fn committed_to(worker: &DbWorker, staged: StagedTransactionId) -> Option<Uuid> {
     worker
         .read_connection()
@@ -264,6 +275,111 @@ fn a_voided_transaction_is_never_resurrected_by_a_refresh() {
         count(&worker, "SELECT COUNT(*) FROM ledger_transactions"),
         before
     );
+}
+
+/// A voided identity's row is never imported again, whatever the refresh says: a refresh that
+/// DIFFERS from what the identity held is settled against the voided transaction too (not flagged, no
+/// revision command), so the voided rule does not lean on the equality check.
+#[test]
+fn a_voided_transaction_refreshed_with_a_differing_row_is_settled_not_flagged_or_revised() {
+    let (_dir, worker) = worker();
+    let account = account(&worker, "Checking");
+    let first = provider(&worker, account, "TXN-1", -1_234, "COFFEE");
+    worker.commit_staged(meta(), first, false).unwrap();
+    let held = committed_to(&worker, first).unwrap();
+    worker
+        .dispatch(
+            meta(),
+            WriteCommand::VoidTransaction {
+                transaction_id: core_ledger::TransactionId::from_uuid(held),
+            },
+        )
+        .unwrap();
+    for (label, minor, description) in [
+        ("a different amount", -1_300, "COFFEE"),
+        ("a different description", -1_234, "COFFEE SHOP"),
+    ] {
+        let refreshed = provider(&worker, account, "TXN-1", minor, description);
+        let (before_ops, before_ledger) = (
+            ops(&worker),
+            count(&worker, "SELECT COUNT(*) FROM ledger_transactions"),
+        );
+        assert_eq!(
+            worker.commit_staged(meta(), refreshed, false).unwrap(),
+            StagedDecision::AlreadyCommitted,
+            "{label}"
+        );
+        assert_eq!(ops(&worker), before_ops, "{label}: no command was sent");
+        assert_eq!(
+            count(&worker, "SELECT COUNT(*) FROM ledger_transactions"),
+            before_ledger,
+            "{label}"
+        );
+        assert_eq!(
+            staged_status(&worker, refreshed),
+            ("committed".to_owned(), None),
+            "{label}: no flag is recorded"
+        );
+        assert_eq!(committed_to(&worker, refreshed), Some(held), "{label}");
+    }
+    assert_eq!(
+        count(&worker, "SELECT COUNT(*) FROM import_dispositions"),
+        0,
+        "and no revision is recorded for a voided identity"
+    );
+}
+
+/// The same rule for a refresh the ledger cannot accept: it is not flagged for the Money Inbox as an
+/// unimportable row, because a voided identity's row is never imported again.
+#[test]
+fn a_voided_transaction_refreshed_with_a_row_the_ledger_cannot_accept_is_settled_not_flagged() {
+    let (_dir, worker) = worker();
+    let account = account(&worker, "Checking");
+    let first = provider(&worker, account, "TXN-1", -1_234, "COFFEE");
+    worker.commit_staged(meta(), first, false).unwrap();
+    let held = committed_to(&worker, first).unwrap();
+    worker
+        .dispatch(
+            meta(),
+            WriteCommand::VoidTransaction {
+                transaction_id: core_ledger::TransactionId::from_uuid(held),
+            },
+        )
+        .unwrap();
+    for (label, update) in [
+        (
+            "no account",
+            "UPDATE staged_transactions SET proposed_account_id = NULL WHERE id = ?1",
+        ),
+        (
+            "an unreadable date",
+            "UPDATE staged_transactions SET posted_at = 'garbled' WHERE id = ?1",
+        ),
+        (
+            "a date outside the accepted years",
+            "UPDATE staged_transactions SET posted_at = '1000-01-01' WHERE id = ?1",
+        ),
+    ] {
+        let refreshed = provider(&worker, account, "TXN-1", -1_300, "COFFEE");
+        worker
+            .read_connection()
+            .unwrap()
+            .execute(update, [refreshed.as_uuid()])
+            .unwrap();
+        let before_ops = ops(&worker);
+        assert_eq!(
+            worker.commit_staged(meta(), refreshed, false).unwrap(),
+            StagedDecision::AlreadyCommitted,
+            "{label}"
+        );
+        assert_eq!(ops(&worker), before_ops, "{label}: no command was sent");
+        assert_eq!(
+            staged_status(&worker, refreshed),
+            ("committed".to_owned(), None),
+            "{label}: no flag is recorded"
+        );
+        assert_eq!(committed_to(&worker, refreshed), Some(held), "{label}");
+    }
 }
 
 #[test]
@@ -419,8 +535,11 @@ fn a_second_upload_of_a_file_row_sends_no_command_and_a_routed_one_records_a_con
     let savings = account(&worker, "Savings");
     let (_, first) = file(&worker, checking, 1, -700);
     worker.commit_staged(meta(), first, false).unwrap();
+    let held = committed_to(&worker, first).unwrap();
 
-    // The same row from another upload (another device, with the rows): nothing to send.
+    // The same row from another upload (another device, with the rows): nothing to send, and the
+    // staged row is bookkept against the transaction the identity holds (not the one its own batch
+    // would have derived).
     let (_, same) = file(&worker, checking, 1, -700);
     let before = ops(&worker);
     assert_eq!(
@@ -428,11 +547,21 @@ fn a_second_upload_of_a_file_row_sends_no_command_and_a_routed_one_records_a_con
         StagedDecision::AlreadyCommitted
     );
     assert_eq!(ops(&worker), before);
+    assert_eq!(committed_to(&worker, same), Some(held));
 
     // Imported under another account map, the ordinal names a different row: no silent drop and no
     // second transaction, a conflict recorded.
     let (_, routed) = file(&worker, savings, 1, -700);
-    worker.commit_staged(meta(), routed, false).unwrap();
+    assert_eq!(
+        worker.commit_staged(meta(), routed, false).unwrap(),
+        StagedDecision::AlreadyCommitted,
+        "the revision command committed nothing, so an import counts no new row"
+    );
+    assert_eq!(
+        committed_to(&worker, routed),
+        Some(held),
+        "bookkept against the held transaction, read after the command ran"
+    );
     assert_eq!(imported(&worker), 1);
     assert_eq!(
         count(
@@ -537,9 +666,4 @@ fn a_fallback_fingerprint_feeds_no_identity() {
         StagedDecision::Committed(_)
     ));
     assert_eq!(count(&worker, "SELECT COUNT(*) FROM import_identities"), 0);
-}
-
-#[allow(dead_code)]
-fn when() -> chrono::DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 3, 4, 12, 0, 0).unwrap()
 }
