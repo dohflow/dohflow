@@ -293,9 +293,9 @@ def under(path, scopes):
 
 
 def registration_spans(code):
-    """(start, end) of each `collect_commands![ ... ]` list in `code`."""
+    """(start, end) of each `collect_commands![ ... ]` or `collect_events![ ... ]` list in `code`."""
     spans = []
-    for m in re.finditer(r"collect_commands!\s*\[", code):
+    for m in re.finditer(r"collect_(?:commands|events)!\s*\[", code):
         depth, j = 1, m.end()
         while j < len(code) and depth:
             depth += {"[": 1, "]": -1}.get(code[j], 0)
@@ -478,6 +478,105 @@ def check_ts_commands(path, code, names, report):
         report(path, line_of(code, m.start()), f"references the account command {m.group(0)!r} outside the named account directories (only a listed importer may)")
 
 
+# --- Tauri events emitted by the named modules ---------------------------------------------------
+# A raw emit is `.emit("name", payload)`; the name is the first argument, or the second for `emit_to`
+# (target first). A typed (tauri-specta) event is a struct that derives `Event` and is emitted with
+# the handle alone, so a call whose argument count is the raw one is a raw emit.
+EMIT_CALL = re.compile(r"(?:(\bEmitter\s*::\s*)|\.\s*)(emit(?:_str)?(?:_to|_filter)?)\s*(?:::\s*<[^>]*>\s*)?\(")
+RAW_EMIT = {  # method -> (argument count, index of the event name)
+    "emit": (2, 0),
+    "emit_str": (2, 0),
+    "emit_to": (3, 1),
+    "emit_str_to": (3, 1),
+    "emit_filter": (3, 0),
+    "emit_str_filter": (3, 0),
+}
+EVENT_STRUCT = re.compile(
+    r"#\s*\[\s*derive\s*\(([^)]*)\)\s*\](?:\s*#\s*\[[^\]]*\])*\s*(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+(\w+)"
+)
+STRING_LITERAL = re.compile(r'^"((?:[^"\\]|\\.)*)"$')
+
+
+def split_args(code, start):
+    """The top-level arguments of the call whose `(` is just before `start`, stripped; strings are
+    skipped so a comma inside one does not split."""
+    args, depth, current, i, n = [], 1, [], start, len(code)
+    while i < n:
+        c = code[i]
+        if c == '"':
+            j = i + 1
+            while j < n and code[j] != '"':
+                j += 2 if code[j] == "\\" else 1
+            current.append(code[i : j + 1])
+            i = j + 1
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                break
+        if c == "," and depth == 1:
+            args.append("".join(current).strip())
+            current = []
+        else:
+            current.append(c)
+        i += 1
+    tail = "".join(current).strip()
+    if tail or args:
+        args.append(tail)
+    return [a for a in args if a != ""]
+
+
+def kebab(name):
+    return re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower()
+
+
+def account_event_names(named_rust, report):
+    """(literal event names, typed event struct names) the named Rust modules emit. An event name that
+    is not a plain string literal cannot be fenced, so it fails closed."""
+    literals, typed = set(), set()
+    for path, text in named_rust:
+        code = blank(text, keep_strings=True)
+        for m in EMIT_CALL.finditer(code):
+            method = m.group(2)
+            count, index = RAW_EMIT[method]
+            if m.group(1):  # `Emitter::emit(&app, "name", payload)`: the receiver is an argument too
+                count, index = count + 1, index + 1
+            args = split_args(code, m.end())
+            if len(args) != count:
+                continue  # not the raw form (a typed event's `emit(&app)`, or another `emit`)
+            literal = STRING_LITERAL.match(args[index])
+            if literal and literal.group(1):
+                literals.add(literal.group(1))
+            else:
+                report(path, line_of(code, m.start()), "a named account module emits an event whose name is not a plain string literal (it cannot be fenced)")
+        for m in EVENT_STRUCT.finditer(code):
+            if re.search(r"\bEvent\b", m.group(1)):
+                typed.add(m.group(2))
+    return sorted(literals), sorted(typed)
+
+
+def check_ts_events(path, code, literals, typed, report):
+    """A TypeScript `listen`, `once` or typed `events.x` of an account event fails outside the named
+    directories and the importer list, whether it names the event as a string or as the generated
+    accessor."""
+    if path in TS_ACCOUNT_IMPORTERS or not (literals or typed):
+        return
+    parts = [r"(?:'" + re.escape(name) + r"'|\"" + re.escape(name) + r"\"|`" + re.escape(name) + r"`)" for name in [*literals, *(kebab(t) for t in typed)]]
+    for name in typed:
+        parts.append(r"\b(?:" + re.escape(name) + "|" + re.escape(name[:1].lower() + name[1:]) + r")\b")
+    for m in re.finditer("|".join(parts), code):
+        report(path, line_of(code, m.start()), f"references the account event {m.group(0).strip(chr(39) + chr(34) + chr(96))!r} outside the named account directories (only a listed importer may)")
+
+
+def check_rust_event_strings(path, code, literals, report):
+    """Rust outside the named modules does not name an account event either."""
+    for name in literals:
+        for m in re.finditer(r'"' + re.escape(name) + r'"', code):
+            report(path, line_of(code, m.start()), f"names the account event {name!r} outside the named account modules")
+
+
 def check_broad(root, report):
     """Default-deny: account code only in the named account modules."""
     named_rust = []
@@ -486,6 +585,7 @@ def check_broad(root, report):
         if kind == "rust" and under(path, ACCOUNT_MODULES):
             named_rust.append((path, read(root, path)))
     command_names = account_command_names(named_rust)
+    event_names, typed_events = account_event_names(named_rust, report)
     for path, kind, where in files:
         if under(path, ACCOUNT_MODULES):
             continue
@@ -501,8 +601,10 @@ def check_broad(root, report):
         if kind == "ts":
             check_ts_imports(path, code, report)
             check_ts_commands(path, code, command_names, report)
+            check_ts_events(path, code, event_names, typed_events, report)
         elif kind == "rust" and where == "desktop":
             check_appstate_methods(path, code, report)
+            check_rust_event_strings(path, code, event_names, report)
         exempt = registration_spans(code) if path == REGISTRATION_FILE else []
         for pattern in patterns:
             for m in pattern.finditer(code):

@@ -539,6 +539,95 @@ printf '%s\n' '#[tauri::command] pub fn account_one() {}' '#[cfg(test)] fn accou
 printf '%s\n' 'const a = accountTwo; const b = accountThree; const c = accountFour;' > "$d/apps/desktop/src/main.ts"
 expect "ts: only real command functions are fenced, not a comment's or a plain fn" 0 "ok" "$d"
 
+echo "a TypeScript or Rust file outside the named modules may not name an account event (04c's X13)"
+EV=apps/desktop/src
+event_fixture() {  # event_fixture DIR BODY...: a named module with this body, and a probe screen dir
+  mkdir -p "$1/$DESK/account" "$1/$EV/backup"
+  local d="$1"; shift
+  printf '%s\n' "$@" > "$d/$DESK/account/mod.rs"
+}
+for emit in 'app.emit("account-changed", 1).ok();' 'window.emit("account-changed", payload)?;' 'app.emit_to("main", "account-changed", 1)?;' \
+            'Emitter::emit(&app, "account-changed", 1)?;' 'tauri::Emitter::emit(&app, "account-changed", 1)?;' 'app.emit_filter("account-changed", 1, |_| true)?;' \
+            'app.emit_str("account-changed", "{}".into())?;' 'app.emit_str_to("main", "account-changed", "{}".into())?;' 'app.emit::<u8>("account-changed", 1)?;' \
+            'app . emit ( "account-changed" , 1 ) ;'; do
+  for use in 'listen("account-changed", cb)' "once('account-changed', cb)" 'appWindow.listen(`account-changed`, cb)'; do
+    fresh
+    event_fixture "$d" "fn go(app: &H) { $emit }"
+    printf '%s\n' "await $use;" > "$d/$EV/backup/probe.ts"
+    expect "emit [$emit] fences [$use]" 1 "backup/probe.ts:1: references the account event 'account-changed'" "$d"
+  done
+done
+fresh
+event_fixture "$d" 'fn go(app: &H) { app.emit("account-changed", 1).ok(); app.emit("account-changed", 2).ok(); }' 'fn two(app: &H) { app.emit_to("main", "account-second", 1).ok(); }'
+printf '%s\n' 'listen("vault-locked", cb); listen("sync-progress", cb); const s = "account-changes";' '// listen("account-changed")' '/* once("account-second") */' > "$d/$EV/backup/probe.ts"
+expect "other event names, a longer name and a comment are not the account event" 0 "ok" "$d"
+printf '%s\n' 'import { listen } from "@tauri-apps/api/event";' 'listen("account-second", cb);' > "$d/$EV/backup/probe.ts"
+expect "the second derived name is fenced too" 1 "backup/probe.ts:2: references the account event 'account-second'" "$d"
+mkdir -p "$d/$EV/account"
+rm_probe() { unlink "$d/$EV/backup/probe.ts"; }
+rm_probe
+printf '%s\n' 'listen("account-changed", cb); listen("account-second", cb);' > "$d/$EV/account/watch.ts"
+expect "the named TS directory may listen" 0 "ok" "$d"
+printf '%s\n' 'export const e = "account-changed";' > "$d/$EV/bindings.ts"
+expect "the generated bindings.ts may declare them" 0 "ok" "$d"
+for body in 'app.emit(EVENT_NAME, 1)?;' 'app.emit(&name, 1)?;' 'app.emit(format!("account-{x}"), 1)?;' 'app.emit_to("main", NAME, 1)?;' 'app.emit_filter(NAME, 1, f)?;' \
+            'app.emit(r"account-raw", 1)?;' 'app.emit("", 1)?;' 'Emitter::emit(&app, NAME, 1)?;' 'app.emit(concat!("a", "b"), 1)?;'; do
+  fresh
+  event_fixture "$d" "fn go(app: &H) { $body }"
+  expect "a non-literal event name fails closed: $body" 1 "account/mod.rs:1: a named account module emits an event whose name is not a plain string literal" "$d"
+done
+fresh
+event_fixture "$d" 'fn emit(&self, handle: &H) {}' 'fn go(a: &A, app: &H) { a.emit(app); a.emit(app, 1, 2, 3); a.emit_to(app, "main"); a.emit_filter(app, f); }' 'fn x() { let emit = 1; }'
+expect "emit definitions, one-argument typed emits and other arities are not raw emits" 0 "ok" "$d"
+echo "typed (tauri-specta) events"
+for derive in '#[derive(Clone, serde::Serialize, specta::Type, tauri_specta::Event)]' '#[derive(Event)]' '#[derive(Debug, Event, Clone)]
+#[tauri_specta(event_name = "x")]'; do
+  for use in 'events.accountChanged.listen(cb)' 'events.accountChanged.once(cb)' 'listen("account-changed", cb)' 'const e = AccountChanged;'; do
+    fresh
+    event_fixture "$d" "$derive" 'pub struct AccountChanged { pub x: u8 }' 'fn go(app: &H) { AccountChanged { x: 1 }.emit(app).ok(); }'
+    printf '%s\n' "$use" > "$d/$EV/backup/probe.ts"
+    expect "typed event: $use" 1 "backup/probe.ts:1: references the account event" "$d"
+  done
+done
+fresh
+event_fixture "$d" '#[derive(Clone, Debug)]' 'pub struct AccountChanged;' '#[derive(Event)]' 'pub struct Other { x: u8 }'
+printf '%s\n' 'const e = AccountChanged; events.accountChangedLater.listen(cb); events.other.listen(cb);' > "$d/$EV/backup/probe.ts"
+expect "only structs that derive Event are events; a longer accessor is another name" 1 "references the account event 'other'" "$d"
+fresh
+event_fixture "$d" '#[derive(Clone, Debug)]' 'pub struct NotAnEvent;'
+printf '%s\n' 'events.notAnEvent.listen(cb); const n = NotAnEvent;' > "$d/$EV/backup/probe.ts"
+expect "a struct without the Event derive is not fenced" 0 "ok" "$d"
+fresh
+event_fixture "$d" '#[derive(Event)] pub struct AccountChanged { x: u8 }'
+printf '%s\n' 'collect_events![' '    AccountChanged,' ']' >> "$d/$DESK/lib.rs"
+expect "a bare token in lib.rs's collect_events list is allowed" 0 "ok" "$d"
+fresh
+event_fixture "$d" '#[derive(Event)] pub struct AccountChanged { x: u8 }'
+printf '%s\n' 'collect_events![' '    account::AccountChanged,' ']' >> "$d/$DESK/lib.rs"
+expect "an account-pathed entry in lib.rs's collect_events list is a registration token" 0 "ok" "$d"
+printf '%s\n' 'collect_events![' '    account::AccountChanged,' ']' > "$d/$DESK/backup_job.rs"
+expect "...but the same list outside lib.rs is not" 1 "backup_job.rs:2" "$d"
+fresh
+printf '%s\n' 'collect_events![' '    platform_client::PlatformClient,' ']' >> "$d/$DESK/lib.rs"
+expect "...but a type name there is not an event" 1 "lib.rs:" "$d"
+fresh
+event_fixture "$d" 'fn go(app: &H) { app.emit("account-a,b", "x,y").ok(); app.emit_to("main", "account-c,d", "p,q").ok(); }'
+printf '%s\n' 'listen("account-a,b", cb);' 'listen("account-c,d", cb);' > "$d/$EV/backup/probe.ts"
+expect "a comma inside an event name or payload string does not split the arguments" 1 "backup/probe.ts:1: references the account event 'account-a,b'" "$d"
+expect "...for every derived name" 1 "probe.ts:2: references the account event 'account-c,d'" "$d"
+echo "Rust outside the named modules"
+fresh
+event_fixture "$d" 'fn go(app: &H) { app.emit("account-changed", 1).ok(); }'
+printf '%s\n' 'fn spoof(app: &H) { app.emit("account-changed", 2).ok(); }' > "$d/$DESK/backup_job.rs"
+expect "emitting the account event from outside the named modules fails" 1 "backup_job.rs:1: names the account event 'account-changed'" "$d"
+fresh
+event_fixture "$d" 'fn go(app: &H) { app.emit("account-changed", 1).ok(); }'
+printf '%s\n' 'fn other(app: &H) { app.emit("vault-locked", 1).ok(); let s = "account-changes"; }' > "$d/$DESK/backup_job.rs"
+expect "other events and a longer string outside are fine" 0 "ok" "$d"
+fresh
+printf '%s\n' 'fn other(app: &H) { app.emit("account-changed", 1).ok(); }' > "$d/$DESK/backup_job.rs"
+expect "with no account module there is no derived event to fence" 0 "ok" "$d"
+
 echo "TypeScript is held to the same rule"
 for tok in "import { PlatformClient } from 'platform-client';" 'const s = accountState();' 'const w = waitlistStatus();' 'const p = planPhase;' \
            'const u = "https://account.dohflow.app/v1/auth/magic-link";' "const u = 'https://account.dohflow.app/v1/account';" 'const t = sessionToken;' \
