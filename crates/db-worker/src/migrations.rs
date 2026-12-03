@@ -2504,8 +2504,9 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     //   crypto fields (storage id, wrapped content key and nonces, algorithm, size, MIME type)
     //   from the moment the bytes are materialized until the attach command's `apply` creates the
     //   class-4 `attachments` row from them. The same transaction then sets them to NULL, so the
-    //   `attachments` row is the only long-lived copy of the key material. While staged they are
-    //   re-wrapped and re-addressed by a key rotation, like an `attachments` row (ADR 0083).
+    //   `attachments` row is the only long-lived copy of the key material of that artifact (several
+    //   rows may hold or stage one blob, each with a copy of its key material: spec 49). While staged
+    //   they are re-wrapped and re-addressed by a key rotation, like an `attachments` row (ADR 0083).
     //   The CHECKs tie them to an attachment, all present or all absent.
     Migration {
         version: 70,
@@ -2771,13 +2772,293 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         rebuilds_read_models: false,
         foreign_keys_off: false,
     },
+    // Version 76 (personal-cfo-0g528.2, AC9; provisional: it moves if another migration lands first).
+    // Two attachments may share one blob (ADR 0023 addendum, vault-format C.9): the same bytes
+    // attached on two devices are two attachment ids and one blob, because the blob's name (the
+    // StorageId) is a keyed hash of the bytes. `attachments.storage_id` stops being UNIQUE, which
+    // SQLite can only do by rebuilding the table (the constraint was written inline in version 5),
+    // and the staging index on `sync_artifacts.staged_storage_id` becomes non-unique for the same
+    // reason. The lookup by storage id keeps an index. Nothing references `attachments` (so no
+    // foreign-key pause), and the columns do not change. Down refuses, atomically and typed (like 57
+    // and 59), while any blob name is shared across the rows and stagings together, because version
+    // 75's code assumes the two are disjoint; it never drops a row.
+    Migration {
+        version: 76,
+        name: "attachments_share_a_blob",
+        up: "CREATE TABLE attachments_v76 (
+                 id                  BLOB    PRIMARY KEY,
+                 storage_id          TEXT    NOT NULL,
+                 wrapped_content_key BLOB    NOT NULL,
+                 content_key_nonce   BLOB    NOT NULL,
+                 content_nonce       BLOB    NOT NULL,
+                 content_alg         TEXT    NOT NULL,
+                 plaintext_size      INTEGER NOT NULL,
+                 mime_type           TEXT,
+                 original_filename   TEXT,
+                 ref_count           INTEGER NOT NULL DEFAULT 0,
+                 created_at          TEXT    NOT NULL
+             );
+             INSERT INTO attachments_v76 (id, storage_id, wrapped_content_key, content_key_nonce,
+                     content_nonce, content_alg, plaintext_size, mime_type, original_filename,
+                     ref_count, created_at)
+                 SELECT id, storage_id, wrapped_content_key, content_key_nonce, content_nonce,
+                        content_alg, plaintext_size, mime_type, original_filename, ref_count,
+                        created_at
+                   FROM attachments ORDER BY rowid;
+             DROP TABLE attachments;
+             ALTER TABLE attachments_v76 RENAME TO attachments;
+             CREATE INDEX idx_attachments_storage_id ON attachments (storage_id);
+             DROP INDEX idx_sync_artifacts_staged_storage;
+             CREATE INDEX idx_sync_artifacts_staged_storage
+                 ON sync_artifacts (staged_storage_id) WHERE staged_storage_id IS NOT NULL;",
+        down: Some(
+            "CREATE TEMP TABLE attachments_down_refuses_a_shared_blob (ok INTEGER NOT NULL CHECK (ok = 1));
+             INSERT INTO attachments_down_refuses_a_shared_blob
+                 SELECT CASE WHEN
+                        EXISTS (SELECT 1 FROM attachments GROUP BY storage_id HAVING COUNT(*) > 1)
+                     OR EXISTS (SELECT 1 FROM sync_artifacts WHERE staged_storage_id IS NOT NULL
+                                 GROUP BY staged_storage_id HAVING COUNT(*) > 1)
+                     OR EXISTS (SELECT 1 FROM attachments a
+                                  JOIN sync_artifacts s ON s.staged_storage_id = a.storage_id)
+                     THEN 0 ELSE 1 END;
+             DROP TABLE attachments_down_refuses_a_shared_blob;
+             DROP INDEX idx_sync_artifacts_staged_storage;
+             CREATE UNIQUE INDEX idx_sync_artifacts_staged_storage
+                 ON sync_artifacts (staged_storage_id) WHERE staged_storage_id IS NOT NULL;
+             CREATE TABLE attachments_v5 (
+                 id                  BLOB    PRIMARY KEY,
+                 storage_id          TEXT    NOT NULL UNIQUE,
+                 wrapped_content_key BLOB    NOT NULL,
+                 content_key_nonce   BLOB    NOT NULL,
+                 content_nonce       BLOB    NOT NULL,
+                 content_alg         TEXT    NOT NULL,
+                 plaintext_size      INTEGER NOT NULL,
+                 mime_type           TEXT,
+                 original_filename   TEXT,
+                 ref_count           INTEGER NOT NULL DEFAULT 0,
+                 created_at          TEXT    NOT NULL
+             );
+             INSERT INTO attachments_v5 (id, storage_id, wrapped_content_key, content_key_nonce,
+                     content_nonce, content_alg, plaintext_size, mime_type, original_filename,
+                     ref_count, created_at)
+                 SELECT id, storage_id, wrapped_content_key, content_key_nonce, content_nonce,
+                        content_alg, plaintext_size, mime_type, original_filename, ref_count,
+                        created_at
+                   FROM attachments ORDER BY rowid;
+             DROP INDEX idx_attachments_storage_id;
+             DROP TABLE attachments;
+             ALTER TABLE attachments_v5 RENAME TO attachments;",
+        ),
+        rebuilds_read_models: false,
+        foreign_keys_off: false,
+    },
+    // Version 77 (personal-cfo-0g528.3, S3b part 1; provisional: it moves if another migration lands
+    // first). The class-1 tables of ADR 0074 Addendum J: `import_identities` maps a committed row's
+    // cross-device identity (a provider transaction's derived id, or a file row's) to the transaction
+    // committed for it, with a snapshot to compare against; `import_dispositions` holds the decisions
+    // about an identity or a file (skip, import anyway, a provider revision, the restore question).
+    // Neither names a class-3 row. The migration REFUSES, before it writes anything, on a vault where
+    // Sync is armed (a `sync_base` or `sync_genesis` row): the backfill below writes class-1 rows
+    // outside a command, which no other device would receive. Its post-step backfills the identities of
+    // what the vault imported before (`import_identity_backfill`). Down refuses while either table
+    // holds a row, so it never drops one.
+    Migration {
+        version: 77,
+        name: "import_identities_and_dispositions",
+        up: "CREATE TABLE import_identities (
+                 identity_id          BLOB    PRIMARY KEY CHECK (length(identity_id) = 16),
+                 kind                 TEXT    NOT NULL CHECK (kind IN ('provider', 'file')),
+                 connection_id        BLOB    CHECK (connection_id IS NULL OR length(connection_id) = 16),
+                 provider_account_key TEXT,
+                 provider_txn_id      TEXT,
+                 file_fingerprint     BLOB    CHECK (file_fingerprint IS NULL OR length(file_fingerprint) = 32),
+                 row_ordinal          INTEGER CHECK (row_ordinal IS NULL OR row_ordinal >= 1),
+                 transaction_id       BLOB    NOT NULL REFERENCES ledger_transactions(id),
+                 account_id           BLOB    NOT NULL,
+                 amount_minor         INTEGER NOT NULL,
+                 currency             TEXT    NOT NULL,
+                 posted_date          TEXT    NOT NULL,
+                 provider_description TEXT,
+                 created_at           TEXT    NOT NULL,
+                 CHECK (
+                     (kind = 'provider'
+                        AND connection_id IS NOT NULL AND provider_account_key IS NOT NULL
+                        AND provider_txn_id IS NOT NULL
+                        AND file_fingerprint IS NULL AND row_ordinal IS NULL)
+                  OR (kind = 'file'
+                        AND file_fingerprint IS NOT NULL AND row_ordinal IS NOT NULL
+                        AND connection_id IS NULL AND provider_account_key IS NULL
+                        AND provider_txn_id IS NULL AND provider_description IS NULL)),
+                 UNIQUE (connection_id, provider_account_key, provider_txn_id),
+                 UNIQUE (file_fingerprint, row_ordinal)
+             );
+             CREATE INDEX idx_import_identities_transaction ON import_identities (transaction_id);
+             CREATE TABLE import_dispositions (
+                 disposition_id BLOB    PRIMARY KEY CHECK (length(disposition_id) = 16),
+                 subject_id     BLOB    NOT NULL CHECK (length(subject_id) = 16),
+                 kind           TEXT    NOT NULL CHECK (kind IN (
+                     'skipped', 'import_anyway', 'provider_revision', 'file_row_conflict',
+                     'restore_question')),
+                 status         TEXT    NOT NULL CHECK (status IN ('pending', 'resolved')),
+                 generation     INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1),
+                 outcome        TEXT    CHECK (outcome IN ('restored', 'dismissed', 'import_anyway')),
+                 claimed_source_batch_id BLOB CHECK (length(claimed_source_batch_id) = 16),
+                 detail         TEXT,
+                 created_at     TEXT    NOT NULL,
+                 decided_at     TEXT,
+                 CHECK ((outcome IS NOT NULL) = (kind = 'restore_question' AND status = 'resolved')),
+                 CHECK ((claimed_source_batch_id IS NOT NULL) = (outcome IS 'import_anyway'))
+             );
+             CREATE INDEX idx_import_dispositions_subject ON import_dispositions (subject_id);",
+        down: Some(
+            "CREATE TEMP TABLE import_identities_down_refuses_a_row (ok INTEGER NOT NULL CHECK (ok = 1));
+             INSERT INTO import_identities_down_refuses_a_row
+                 SELECT CASE WHEN EXISTS (SELECT 1 FROM import_identities)
+                              OR EXISTS (SELECT 1 FROM import_dispositions)
+                        THEN 0 ELSE 1 END;
+             DROP TABLE import_identities_down_refuses_a_row;
+             DROP TABLE import_dispositions;
+             DROP TABLE import_identities;",
+        ),
+        rebuilds_read_models: false,
+        foreign_keys_off: false,
+    },
+    // Version 78 (personal-cfo-0g528.3, S3b part 2; provisional: it moves if another migration lands
+    // first). `dedupe_decisions` becomes a class-1 table (ADR 0074 Addendum J item 6), keyed to what the
+    // decision is about instead of to a device-local staging row: `transaction_id` (the committed
+    // ledger transaction) and `identity_id` (its import identity), both nullable because a decision
+    // from before this migration may have neither. `staged_transaction_id` and the `flagged` decision
+    // leave the table: a *flagged* decision is advisory state about a staging row, so it moves to two
+    // class-3 columns on that row (`flag_reason`, `flag_matched_transaction_id`), which never
+    // replicate. The old table is renamed and converted row by row by `dedupe_reshape` (the post-step),
+    // which then drops it. The migration REFUSES on a vault where Sync is armed, like 77: the
+    // conversion writes class-1 rows outside a command. Down rebuilds the old shape: a flagged row
+    // returns from its staged row (its decision id is the staged row's id), a committed row returns
+    // with the staged row that committed its transaction, when there is one.
+    Migration {
+        version: 78,
+        name: "dedupe_decisions_keyed_to_transactions",
+        up: "DROP INDEX idx_dedupe_decisions_batch;
+             DROP INDEX idx_dedupe_decisions_staged;
+             ALTER TABLE dedupe_decisions RENAME TO dedupe_decisions_legacy;
+             ALTER TABLE staged_transactions ADD COLUMN flag_reason TEXT;
+             ALTER TABLE staged_transactions ADD COLUMN flag_matched_transaction_id BLOB
+                 CHECK (flag_matched_transaction_id IS NULL
+                        OR length(flag_matched_transaction_id) = 16);
+             CREATE TABLE dedupe_decisions (
+                 id                  BLOB    PRIMARY KEY,
+                 source_batch_id     BLOB    NOT NULL REFERENCES source_batches(id),
+                 layer               TEXT    NOT NULL CHECK (layer IN ('file', 'transaction')),
+                 identity_id         BLOB    REFERENCES import_identities(identity_id),
+                 transaction_id      BLOB    REFERENCES ledger_transactions(id),
+                 matched_entity_type TEXT,
+                 matched_entity_id   BLOB,
+                 decision            TEXT    NOT NULL CHECK (decision IN (
+                     'committed', 'skipped', 'merged')),
+                 reason              TEXT    NOT NULL,
+                 decided_at          TEXT    NOT NULL
+             );
+             CREATE INDEX idx_dedupe_decisions_batch ON dedupe_decisions (source_batch_id);
+             CREATE INDEX idx_dedupe_decisions_transaction ON dedupe_decisions (transaction_id);
+             CREATE INDEX idx_dedupe_decisions_identity ON dedupe_decisions (identity_id);",
+        down: Some(
+            "CREATE TABLE dedupe_decisions_old (
+                 id                    BLOB    PRIMARY KEY,
+                 source_batch_id       BLOB    NOT NULL REFERENCES source_batches(id),
+                 layer                 TEXT    NOT NULL CHECK (layer IN (
+                     'file', 'transaction')),
+                 staged_transaction_id BLOB    REFERENCES staged_transactions(id),
+                 matched_entity_type   TEXT,
+                 matched_entity_id     BLOB,
+                 decision              TEXT    NOT NULL CHECK (decision IN (
+                     'committed', 'skipped', 'merged', 'flagged')),
+                 reason                TEXT    NOT NULL,
+                 decided_at            TEXT    NOT NULL
+             );
+             INSERT INTO dedupe_decisions_old
+                 (id, source_batch_id, layer, staged_transaction_id, matched_entity_type,
+                  matched_entity_id, decision, reason, decided_at)
+             SELECT dd.id, dd.source_batch_id, dd.layer,
+                    (SELECT st.id FROM staged_transactions st
+                      WHERE st.committed_transaction_id = dd.transaction_id
+                      ORDER BY st.created_at, st.id LIMIT 1),
+                    dd.matched_entity_type, dd.matched_entity_id, dd.decision, dd.reason, dd.decided_at
+               FROM dedupe_decisions dd;
+             INSERT INTO dedupe_decisions_old
+                 (id, source_batch_id, layer, staged_transaction_id, matched_entity_type,
+                  matched_entity_id, decision, reason, decided_at)
+             SELECT st.id, sr.source_batch_id, 'transaction', st.id,
+                    CASE WHEN st.flag_matched_transaction_id IS NULL
+                         THEN NULL ELSE 'ledger_transaction' END,
+                    st.flag_matched_transaction_id, 'flagged', st.flag_reason, st.created_at
+               FROM staged_transactions st
+               JOIN source_records sr ON sr.id = st.source_record_id
+              WHERE st.flag_reason IS NOT NULL;
+             DROP INDEX idx_dedupe_decisions_batch;
+             DROP INDEX idx_dedupe_decisions_transaction;
+             DROP INDEX idx_dedupe_decisions_identity;
+             DROP TABLE dedupe_decisions;
+             ALTER TABLE dedupe_decisions_old RENAME TO dedupe_decisions;
+             CREATE INDEX idx_dedupe_decisions_batch ON dedupe_decisions (source_batch_id);
+             CREATE INDEX idx_dedupe_decisions_staged ON dedupe_decisions (staged_transaction_id);
+             ALTER TABLE staged_transactions DROP COLUMN flag_matched_transaction_id;
+             ALTER TABLE staged_transactions DROP COLUMN flag_reason;",
+        ),
+        rebuilds_read_models: false,
+        foreign_keys_off: false,
+    },
 ];
+
+/// The migrations that write class-1 rows outside a command (a backfill): `(version, what it writes)`.
+/// This is the ONE place that says so, and two rules read it (ADR 0074 Addendum J item 7):
+///
+/// - **An armed vault refuses it.** A write to class-1 rows outside a command is in no log row and no
+///   envelope, so no other device receives it (`refuse_on_an_armed_vault`, run before the step's SQL
+///   in the step's own transaction).
+/// - **A replica refuses a snapshot below it.** A replica installs the snapshot's rows and then
+///   migrates them, so such a migration would run over rows it was not written for and write
+///   class-1 rows no log row explains. The bootstrap checks [`first_row_writing_migration_after`]
+///   before it creates anything.
+///
+/// A later migration that backfills class-1 rows adds its row here, and the rule is standing: once
+/// Sync is user-reachable a backfill of class-1 rows is a command with a materialized payload.
+pub(crate) const CLASS_1_WRITING_MIGRATIONS: &[(i64, &str)] = &[
+    (77, "the import identity backfill"),
+    (78, "the dedupe decision conversion"),
+];
+
+/// The first marked migration above `schema` and at or below this build's schema, if any.
+pub(crate) fn first_row_writing_migration_after(schema: i64) -> Option<i64> {
+    CLASS_1_WRITING_MIGRATIONS
+        .iter()
+        .map(|(version, _)| *version)
+        .filter(|version| *version > schema && *version <= CURRENT_VERSION)
+        .min()
+}
+
+fn writes_class_1_rows(version: i64) -> bool {
+    CLASS_1_WRITING_MIGRATIONS
+        .iter()
+        .any(|(v, _)| *v == version)
+}
+
+/// Rust steps that run in the same transaction as a migration's SQL, BEFORE it, so a step that refuses
+/// leaves nothing written. A marked migration runs the armed-vault refusal. They run only on the way up.
+type PreUp = fn(&rusqlite::Connection, i64) -> Result<(), DbError>;
+
+fn refuse_on_an_armed_vault(conn: &rusqlite::Connection, version: i64) -> Result<(), DbError> {
+    crate::import_identity_backfill::refuse_on_an_armed_vault(conn, version)
+}
 
 /// Rust steps that run in the same transaction as a migration's SQL, after it, for work SQLite
 /// cannot do (hashing). Keyed by migration version. They run only on the way up.
 type PostUp = fn(&rusqlite::Connection) -> rusqlite::Result<()>;
 
-const POST_UP: &[(i64, PostUp)] = &[(61, crate::households::migrate_up)];
+const POST_UP: &[(i64, PostUp)] = &[
+    (61, crate::households::migrate_up),
+    (77, crate::import_identity_backfill::migrate_up),
+    (78, crate::dedupe_reshape::migrate_up),
+];
 
 const fn max_version() -> i64 {
     let mut max = 0;
@@ -2960,7 +3241,8 @@ fn apply_to(conn: &mut Connection, migrations: &[Migration], stamp: i64) -> Resu
         if applied.iter().any(|(v, _)| *v == m.version) {
             continue;
         }
-        run_step(conn, m, m.up, |tx| {
+        let pre: Option<PreUp> = writes_class_1_rows(m.version).then_some(refuse_on_an_armed_vault);
+        run_step(conn, m, m.up, pre, |tx| {
             for (version, step) in POST_UP {
                 if *version == m.version {
                     step(tx)?;
@@ -3018,6 +3300,7 @@ fn run_step(
     conn: &mut Connection,
     m: &Migration,
     sql: &str,
+    pre: Option<PreUp>,
     track: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<usize>,
 ) -> Result<(), DbError> {
     let (restore_foreign_keys, violations_before) = if m.foreign_keys_off {
@@ -3030,6 +3313,9 @@ fn run_step(
     };
     let result = (|| -> Result<(), DbError> {
         let tx = conn.transaction()?;
+        if let Some(pre) = pre {
+            pre(&tx, m.version)?;
+        }
         tx.execute_batch(sql)?;
         if m.foreign_keys_off {
             let introduced = foreign_key_violations(&tx)?
@@ -3074,7 +3360,7 @@ pub(crate) fn migrate_down(conn: &mut Connection, to_version: i64) -> Result<u64
                 m.version, m.name
             ))
         })?;
-        run_step(conn, m, down, |tx| {
+        run_step(conn, m, down, None, |tx| {
             tx.execute(
                 "DELETE FROM schema_migrations WHERE version = ?1",
                 [m.version],
@@ -3173,6 +3459,30 @@ mod tests {
     fn user_version(conn: &Connection) -> i64 {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
+    }
+
+    /// Every marked migration is a real one, listed once, and a marked migration has a POST step that
+    /// writes the rows (the marker and the step name the same version).
+    #[test]
+    fn the_class_1_writing_marker_names_real_migrations_once() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (version, what) in super::CLASS_1_WRITING_MIGRATIONS {
+            assert!(!what.is_empty());
+            assert!(seen.insert(*version), "listed twice: {version}");
+            assert!(
+                MIGRATIONS.iter().any(|m| m.version == *version),
+                "no migration {version}"
+            );
+            assert!(super::writes_class_1_rows(*version));
+            assert!(
+                super::POST_UP.iter().any(|(v, _)| v == version),
+                "migration {version} is marked as writing class-1 rows but has no POST step"
+            );
+        }
+        assert_eq!(super::first_row_writing_migration_after(0), Some(77));
+        assert_eq!(super::first_row_writing_migration_after(76), Some(77));
+        assert_eq!(super::first_row_writing_migration_after(77), Some(78));
+        assert_eq!(super::first_row_writing_migration_after(78), None);
     }
 
     /// The set is contiguous `1..=CURRENT_VERSION` and every non-baseline
@@ -4313,9 +4623,10 @@ mod tests {
         );
         assert!(origin.is_ok(), "an unchanged cursor is not a move back");
 
-        // 70 to 75 (`sync_artifacts`, `sync_notices`, the outbox rebuild, the genesis identity, the
-        // artifact descriptor, the live closure) sit above 69: stepping to 68 reverts all seven.
-        assert_eq!(migrate_down(&mut conn, 68).unwrap(), 7);
+        // 70 to 78 (`sync_artifacts`, `sync_notices`, the outbox rebuild, the genesis identity, the
+        // artifact descriptor, the live closure, shared blobs, import identities, the dedupe
+        // decisions' new shape) sit above 69: stepping to 68 reverts all ten.
+        assert_eq!(migrate_down(&mut conn, 68).unwrap(), 10);
         assert!(
             objects(&conn).is_empty(),
             "down drops both tables and every trigger"
@@ -4354,9 +4665,10 @@ mod tests {
                 "sync_artifacts"
             ]
         );
-        // 71 to 75 (`sync_notices`, the outbox rebuild, the genesis identity, the artifact
-        // descriptor, the live closure) sit above 70: stepping to 69 reverts all six.
-        assert_eq!(migrate_down(&mut conn, 69).unwrap(), 6);
+        // 71 to 78 (`sync_notices`, the outbox rebuild, the genesis identity, the artifact
+        // descriptor, the live closure, shared blobs, import identities, the dedupe decisions' new
+        // shape) sit above 70: stepping to 69 reverts all nine.
+        assert_eq!(migrate_down(&mut conn, 69).unwrap(), 9);
         assert!(objects(&conn).is_empty());
         apply(&mut conn, MIGRATIONS).unwrap();
         let rows: i64 = conn
@@ -4440,8 +4752,8 @@ mod tests {
             "key material on a batch part"
         );
         assert!(
-            insert(24, 32, 1, ("NULL", "NULL"), STAGED).is_err(),
-            "two rows staged for one blob"
+            insert(24, 32, 1, ("NULL", "NULL"), STAGED).is_ok(),
+            "two rows may stage one blob (version 76)"
         );
         assert!(
             insert(25, 32, 1, ("NULL", "NULL"), &STAGED.replace("'sb'", "'sd'")).is_ok(),
@@ -4459,7 +4771,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        assert_eq!(cleared, 1);
+        assert_eq!(cleared, 2, "both rows that staged the blob (version 76)");
     }
 
     /// 71 adds the device-local notice table; down drops it with its index, and up creates it
@@ -4482,9 +4794,10 @@ mod tests {
         assert!(insert("something_else", 16, 3).is_err());
         assert!(insert("import_discarded", 15, 3).is_err());
         assert!(insert("import_discarded", 16, -1).is_err());
-        // 72 to 75 (the outbox rebuild, the genesis identity, the artifact descriptor, the live
-        // closure) sit above 71: stepping to 70 reverts all five.
-        assert_eq!(migrate_down(&mut conn, 70).unwrap(), 5);
+        // 72 to 78 (the outbox rebuild, the genesis identity, the artifact descriptor, the live
+        // closure, shared blobs, import identities, the dedupe decisions' new shape) sit above 71:
+        // stepping to 70 reverts all eight.
+        assert_eq!(migrate_down(&mut conn, 70).unwrap(), 8);
         let left: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%sync_notices%'",
@@ -4562,9 +4875,9 @@ mod tests {
         outbox_insert(&conn, 1, "Bound", "zeroblob(1)", "6", "zeroblob(2)").unwrap();
         outbox_insert(&conn, 2, "Pending", "NULL", "NULL", "NULL").unwrap();
 
-        // 73 to 75 (the genesis identity, the artifact descriptor, the live closure) sit above 72:
-        // step past them first.
-        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 3);
+        // 73 to 78 (the genesis identity, the artifact descriptor, the live closure, shared blobs,
+        // import identities, the dedupe decisions' new shape) sit above 72: step past them first.
+        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 6);
         assert_eq!(migrate_down(&mut conn, 71).unwrap(), 1);
 
         let rows: i64 = conn
@@ -4613,7 +4926,7 @@ mod tests {
         outbox_insert(&conn, 1, "Bound", "zeroblob(1)", "6", "NULL").unwrap();
         outbox_insert(&conn, 2, "Pending", "NULL", "NULL", "NULL").unwrap();
 
-        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 3);
+        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 6);
         assert!(migrate_down(&mut conn, 71).is_err());
 
         let applied: i64 = conn
@@ -4715,8 +5028,9 @@ mod tests {
         )
         .is_ok());
 
-        // 75 (the live closure) sits above 74: stepping to 73 reverts both.
-        assert_eq!(migrate_down(&mut conn, 73).unwrap(), 2);
+        // 75 to 78 (the live closure, shared blobs, import identities, the dedupe decisions' new
+        // shape) sit above 74: stepping to 73 reverts all five.
+        assert_eq!(migrate_down(&mut conn, 73).unwrap(), 5);
         let columns: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sync_artifacts')
@@ -4748,7 +5062,8 @@ mod tests {
             [],
         )
         .unwrap();
-        apply(&mut conn, MIGRATIONS).unwrap();
+        // Through 76: version 77 refuses a vault where Sync is armed, and this one has a genesis row.
+        apply(&mut conn, &MIGRATIONS[..76]).unwrap();
         let identity = |conn: &Connection| -> (Option<Vec<u8>>, Option<Vec<u8>>) {
             conn.query_row(
                 "SELECT genesis_snapshot_id, genesis_container_sha256 FROM sync_genesis",
@@ -4785,7 +5100,9 @@ mod tests {
         );
         assert_eq!(identity(&conn).0.map(|id| id.len()), Some(16));
 
-        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 3);
+        // The vault was migrated through 76 here (77 refuses a vault where Sync is armed), so
+        // 73 to 76 revert.
+        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 4);
         let columns: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sync_genesis')
@@ -4799,8 +5116,148 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM sync_genesis", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 1, "and keeps the row");
-        apply(&mut conn, MIGRATIONS).unwrap();
+        apply(&mut conn, &MIGRATIONS[..75]).unwrap();
         assert_eq!(identity(&conn), (None, None));
+    }
+
+    /// Version 76 lets two attachments share one blob (the same storage id) and two staged artifacts
+    /// name one blob, keeps every row of the rebuilt table in its order, and keeps a lookup index.
+    #[test]
+    fn v76_lets_rows_share_a_blob_and_carries_every_row_over() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        // Up to 75: the unique constraint is still there.
+        apply(&mut conn, &MIGRATIONS[..MIGRATIONS.len() - 3]).unwrap();
+        let attach = |conn: &Connection, id: u8, sid: &str| {
+            conn.execute(
+                "INSERT INTO attachments (id, storage_id, wrapped_content_key, content_key_nonce,
+                     content_nonce, content_alg, plaintext_size, mime_type, original_filename,
+                     ref_count, created_at)
+                 VALUES (?1, ?2, x'aa', x'01', x'02', 'AES-256-GCM', 5,
+                         'text/plain', 'f.txt', 3, 't')",
+                rusqlite::params![vec![id; 16], sid],
+            )
+        };
+        assert!(attach(&conn, 1, "sb").is_ok());
+        assert!(
+            attach(&conn, 2, "sb").is_err(),
+            "version 75 keeps it unique"
+        );
+        assert!(attach(&conn, 2, "sc").is_ok());
+
+        apply(&mut conn, MIGRATIONS).unwrap();
+        let rows: Vec<(String, i64)> = conn
+            .prepare("SELECT storage_id, ref_count FROM attachments ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows, [("sb".to_owned(), 3), ("sc".to_owned(), 3)]);
+        assert!(attach(&conn, 3, "sb").is_ok(), "two rows share a blob");
+        assert!(attach(&conn, 3, "sd").is_err(), "an id is still one row");
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                  WHERE name = 'idx_attachments_storage_id' AND sql NOT LIKE '%UNIQUE%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1);
+
+        // Two staged artifacts may name one blob too.
+        let stage = |n: u8| {
+            conn.execute(
+                &format!(
+                    "INSERT INTO sync_artifacts
+                         (key_epoch, sync_artifact_id, ciphertext_sha256, kind, logical_id,
+                          staged_storage_id, staged_wrapped_content_key, staged_content_key_nonce,
+                          staged_content_nonce, staged_content_alg, staged_plaintext_size)
+                     VALUES (1, x'{}', zeroblob(32), 1, zeroblob(16), 'sb', x'aa', x'00', x'01',
+                             'AES-256-GCM', 5)",
+                    format!("{n:02x}").repeat(32)
+                ),
+                [],
+            )
+        };
+        assert!(stage(1).is_ok());
+        assert!(stage(2).is_ok(), "two staged artifacts name one blob");
+    }
+
+    /// Down with no shared blob restores the unique constraint and keeps the rows; while two rows
+    /// share a blob it refuses, rolls back, and drops nothing.
+    #[test]
+    fn v76_down_restores_uniqueness_and_refuses_while_a_blob_is_shared() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply(&mut conn, MIGRATIONS).unwrap();
+        let attach = |conn: &Connection, id: u8, sid: &str| {
+            conn.execute(
+                "INSERT INTO attachments (id, storage_id, wrapped_content_key, content_key_nonce,
+                     content_nonce, content_alg, plaintext_size, ref_count, created_at)
+                 VALUES (?1, ?2, x'aa', x'01', x'02', 'AES-256-GCM', 5, 1, 't')",
+                rusqlite::params![vec![id; 16], sid],
+            )
+            .unwrap();
+        };
+        let count = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM attachments", [], |r| r.get(0))
+                .unwrap()
+        };
+        attach(&conn, 1, "sb");
+        attach(&conn, 2, "sb");
+        assert!(
+            migrate_down(&mut conn, 75).is_err(),
+            "a shared blob refuses"
+        );
+        assert_eq!(count(&conn), 2, "a refused down drops no row");
+        let version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        // Versions 78 and 77 stepped down first (the dedupe shape and the identity tables, both
+        // empty); 76 refused and stays recorded.
+        assert_eq!(version, 76, "and the step is not recorded");
+        conn.execute("DELETE FROM attachments WHERE id = ?1", [vec![2_u8; 16]])
+            .unwrap();
+        // A row and a staged artifact naming one blob refuse too (version 75 assumes the two are
+        // disjoint), and the refusal leaves nothing behind.
+        conn.execute(
+            "INSERT INTO sync_artifacts
+                 (key_epoch, sync_artifact_id, ciphertext_sha256, kind, logical_id,
+                  staged_storage_id, staged_wrapped_content_key, staged_content_key_nonce,
+                  staged_content_nonce, staged_content_alg, staged_plaintext_size)
+             VALUES (1, zeroblob(32), zeroblob(32), 1, zeroblob(16), 'sb', x'aa', x'00', x'01',
+                     'AES-256-GCM', 5)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            migrate_down(&mut conn, 75).is_err(),
+            "a row and a staging share a blob"
+        );
+        assert_eq!(count(&conn), 1);
+        let leftover: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_temp_master WHERE name LIKE 'attachments_down%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftover, 0, "the refusal leaves no temporary table");
+        conn.execute("DELETE FROM sync_artifacts", []).unwrap();
+        // The refused attempts stepped 78 and 77 down first, so only 76 is left to revert.
+        assert_eq!(migrate_down(&mut conn, 75).unwrap(), 1);
+        assert_eq!(count(&conn), 1);
+        let duplicate = conn.execute(
+            "INSERT INTO attachments (id, storage_id, wrapped_content_key, content_key_nonce,
+                 content_nonce, content_alg, plaintext_size, ref_count, created_at)
+             VALUES (zeroblob(16), 'sb', x'aa', x'01', x'02', 'AES-256-GCM', 5, 1, 't')",
+            [],
+        );
+        assert!(duplicate.is_err(), "unique again");
+        apply(&mut conn, MIGRATIONS).unwrap();
+        assert_eq!(count(&conn), 1, "up again carries the row over");
     }
 
     /// Version 75 creates the live closure's table empty, with its keys and its checks (an id and a
@@ -4900,7 +5357,7 @@ mod tests {
             .unwrap();
         assert_eq!(index, 1);
 
-        assert_eq!(migrate_down(&mut conn, 74).unwrap(), 1);
+        assert_eq!(migrate_down(&mut conn, 74).unwrap(), 4);
         let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'sync_live_closure%'",

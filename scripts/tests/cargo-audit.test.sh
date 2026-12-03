@@ -40,8 +40,8 @@ expect() {  # expect LABEL WANT_EXIT -- args...
   echo "    ok   — $label"
 }
 
-# The real exception list is empty, so the mechanism is exercised with a fixture list holding
-# the entry that used to be there. EXC is that fixture.
+# The mechanism is exercised with a fixture list holding the webpki entry that used to be on the
+# real list. EXC is that fixture; the real list (the dalek exception) is checked further down.
 cat > "$WORK/exceptions.json" <<'JSON'
 [{"id": "RUSTSEC-2026-0381", "crate": "webpki-roots", "version": "0.26.11",
   "expires": "2026-12-31", "removed_by": "personal-cfo-pxi.23",
@@ -65,31 +65,42 @@ expect "the exception expires" 1 -- --exceptions-file "$EXC" --json-file "$WORK/
 expect "an exception that matches nothing fails, so it gets removed" 1 -- --exceptions-file "$EXC" --json-file "$WORK/clean.json" --json-file "$WORK/clean.json" --today 2026-11-01
 expect "unreadable audit output is an error, not a pass" 2 -- --exceptions-file "$EXC" --json-file "$WORK/garbage.json" --today 2026-11-01
 
-# The real list holds one exception: RUSTSEC-2026-0459 on libsqlite3-sys 0.38.2 until 2026-12-10
-# (personal-cfo-5vto5), matched by advisory + crate + version like any other.
+# The real list holds one exception, matched by advisory + crate + version like any other:
+# RUSTSEC-2026-0620 on curve25519-dalek 4.1.3 until 2027-01-15 (personal-cfo-7ie.23).
+# RUSTSEC-2026-0459 on libsqlite3-sys 0.38.2 was allowed until the engine moved to SQLite 3.54.1
+# (personal-cfo-5vto5) and is not allowed now.
 SQLITE=RUSTSEC-2026-0459
+DALEK=RUSTSEC-2026-0620
 report "$WORK/sqlite.json" $SQLITE libsqlite3-sys 0.38.2
-report "$WORK/sqlite-newer.json" $SQLITE libsqlite3-sys 0.39.0
-report "$WORK/sqlite-other-crate.json" $SQLITE rusqlite 0.38.2
-expect "the real list allows the SQLite finding in both lockfiles" 0 -- --json-file "$WORK/sqlite.json" --json-file "$WORK/sqlite.json" --today 2026-11-10
-expect "the real list allows it on its last day" 0 -- --json-file "$WORK/sqlite.json" --json-file "$WORK/sqlite.json" --today 2026-12-10
-expect "the real exception expires" 1 -- --json-file "$WORK/sqlite.json" --json-file "$WORK/sqlite.json" --today 2026-12-11
-expect "a fixed libsqlite3-sys release is not excepted" 1 -- --json-file "$WORK/sqlite-newer.json" --json-file "$WORK/sqlite-newer.json" --today 2026-11-10
-expect "the same advisory on another crate is not excepted" 1 -- --json-file "$WORK/sqlite-other-crate.json" --json-file "$WORK/sqlite-other-crate.json" --today 2026-11-10
-expect "the real list does not allow the old webpki finding" 1 -- --json-file "$WORK/shim.json" --today 2026-11-10
-expect "a clean report fails: the exception matches nothing and must be removed" 1 -- --json-file "$WORK/clean.json" --json-file "$WORK/clean.json" --today 2026-11-10
+report "$WORK/sqlite-with-dalek.json" $SQLITE libsqlite3-sys 0.38.2 $DALEK curve25519-dalek 4.1.3
+report "$WORK/dalek.json" $DALEK curve25519-dalek 4.1.3
+report "$WORK/dalek-patched-version.json" $DALEK curve25519-dalek 4.1.4
+report "$WORK/dalek-other-crate.json" $DALEK curve25519-dalek-ng 4.1.3
+expect "the real list does not allow the old SQLite finding any more" 1 -- --json-file "$WORK/sqlite.json" --json-file "$WORK/sqlite.json" --today 2026-12-03
+expect "the old SQLite finding is not allowed beside the dalek one either" 1 -- --json-file "$WORK/sqlite-with-dalek.json" --json-file "$WORK/sqlite-with-dalek.json" --today 2026-12-03
+expect "the real list does not allow the old webpki finding" 1 -- --json-file "$WORK/shim.json" --today 2026-12-03
+expect "the real list allows the dalek finding in both lockfiles" 0 -- --json-file "$WORK/dalek.json" --json-file "$WORK/dalek.json" --today 2026-12-03
+expect "the real list allows the dalek finding on its last day" 0 -- --json-file "$WORK/dalek.json" --json-file "$WORK/dalek.json" --today 2027-01-15
+expect "the real dalek exception expires" 1 -- --json-file "$WORK/dalek.json" --json-file "$WORK/dalek.json" --today 2027-01-16
+expect "a different curve25519-dalek version is not excepted" 1 -- --json-file "$WORK/dalek-patched-version.json" --today 2026-12-03
+expect "the same advisory on another crate is not excepted (dalek)" 1 -- --json-file "$WORK/dalek-other-crate.json" --today 2026-12-03
+expect "a clean report fails: the dalek exception matches nothing and must be removed" 1 -- --json-file "$WORK/clean.json" --json-file "$WORK/clean.json" --today 2026-12-03
 
 CASES=$((CASES + 1))
 python3 -I - "$SCRIPT" <<'PY' || { echo "    FAIL — the real exception is incomplete" >&2; exit 1; }
 import importlib.util, sys
+# Loading the script by path would otherwise leave scripts/__pycache__ in the working tree.
+sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("cargo_audit", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-(entry,) = module.EXCEPTIONS
-assert (entry["id"], entry["crate"], entry["version"]) == ("RUSTSEC-2026-0459", "libsqlite3-sys", "0.38.2"), entry
-assert entry["expires"] == "2026-12-10" and entry["removed_by"] == "personal-cfo-5vto5", entry
-assert "Yes, approve" in entry["decision"] and "2026-11-10" in entry["decision"], entry
-assert entry["reason"].strip(), entry
+by_id = {e["id"]: e for e in module.EXCEPTIONS}
+assert sorted(by_id) == ["RUSTSEC-2026-0620"], sorted(by_id)
+entry = by_id["RUSTSEC-2026-0620"]
+assert (entry["crate"], entry["version"]) == ("curve25519-dalek", "4.1.3"), entry
+assert entry["expires"] == "2027-01-15" and entry["removed_by"] == "personal-cfo-7ie.22", entry
+assert "planning's plan for the exception, approve until jan 15" in entry["decision"] and "2026-12-02" in entry["decision"], entry
+assert "check-dalek-backend.py" in entry["reason"] and "nightly" in entry["reason"], entry
 PY
 echo "    ok   — the real exception carries its id, crate, version, expiry, bead, the owner's words and a reason"
 

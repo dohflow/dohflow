@@ -171,7 +171,7 @@ is the release-blocking (`cargo test --workspace`) guard for that:
 - `linked_engine_versions_match_the_pin` asserts the *linked* SQLCipher
   (`PRAGMA cipher_version`) and SQLite (`rusqlite::version()`) exactly equal
   the pins recorded in [`docs/architecture/stack.md`](../architecture/stack.md)
-  — **SQLCipher `4.14.0 community`**, **SQLite `3.51.3`** — so a silent
+  — **SQLCipher `4.20.0 community`**, **SQLite `3.54.1`** — so a silent
   `cargo update` that bumps the bundled engine (and could make existing
   vaults unopenable) fails this test instead of shipping.
 - `golden_vault_round_trips_on_the_pinned_engine` builds a real vault
@@ -229,8 +229,10 @@ option when it has reason to doubt the file; the kernel does not know why.
 **What was exposed.** RUSTSEC-2026-0459 (issued 2026-11-09): SQLite before 3.54.0 can return
 uninitialized page-cache memory when it opens a database together with a sibling `-wal` file whose
 page size differs from the database's. The trigger is local: someone has to place that file beside
-the database. The vault runs in WAL mode on `libsqlite3-sys` 0.38.2 through `rusqlite`'s bundled
-SQLCipher, which has no release on a fixed SQLite yet, so there was nothing to update to.
+the database. The vault ran in WAL mode on `libsqlite3-sys` 0.38.2 through `rusqlite`'s bundled
+SQLCipher, which had no release on a fixed SQLite at the time, so the first response was the guard
+below and a dated advisory exception. The engine fix followed on 2026-12-02 (see "What fixes the
+engine").
 
 **What closes the trigger.** Every SQLCipher open of a vault, a base image, a rebuilt copy or a
 restored backup goes through one helper (`open_vault_connection`, `crates/db-worker/src/lib.rs`), and
@@ -244,9 +246,17 @@ a SQLite file.
 
 **What it does not cover.** A mismatched log placed while the app is running and opened later by SQLite
 itself, between the check and the open, is outside this guard; the threat is a file placed beside a
-closed vault. The advisory exception in `scripts/cargo-audit.py` expires 2026-12-10, and its renewal
-goes back to the owner if no fixed build exists by then. The real fix is a SQLCipher build on SQLite
-3.54 or later; the guard stays after it.
+closed vault. The engine fix below is what covers that case too, and the guard stays regardless: it
+refuses before the engine sees the file.
+
+**What fixes the engine (2026-12-02, `personal-cfo-5vto5`).** The bundled engine moved to SQLCipher
+4.20.0 on SQLite 3.54.1 (`rusqlite` 0.42.0, `libsqlite3-sys` 0.40.0, `sqlcipher-src` 420.0.0). In the
+packaged source, `sqlite3WalReadFrame()` now zero-fills the part of a page buffer beyond the log's
+page size instead of leaving it as it was; the change is recorded in
+[`stack.md`](../architecture/stack.md) with the amalgamation hash it was checked against. The dated
+advisory exception in `scripts/cargo-audit.py` was removed in the same change, because the advisory no
+longer matches either lockfile. Existing vaults and backups open unchanged: the 4.14.0 engine's
+frozen corpus is opened on the new engine by the compatibility tests.
 
 ## Verification
 

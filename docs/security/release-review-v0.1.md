@@ -220,8 +220,22 @@ original list, added with rationale (not silently passed):**
   `scripts/check-frontend-licenses.mjs`'s `ALLOW` set with the exact
   package and reasoning.
 
+**A third finding, decided by the owner on 2026-12-02 (`personal-cfo-5vto5`).** Moving the
+database engine to SQLCipher 4.20.0 / SQLite 3.54.1 adds one crate to both Rust graphs,
+`sqlcipher-src` 420.0.0 (a build dependency of `libsqlite3-sys`), and it declares
+`MIT AND BSD-3-Clause AND blessing AND WTFPL`. Neither `blessing` nor `WTFPL` was on the allowlist
+of either `deny.toml`, so under that file's own rule this was the owner's decision, not an agent's.
+The owner chose a scoped exception, in these words: "we can allow both (1) for the license
+question" (option 1: allow both for `sqlcipher-src` only, as a `[[licenses.exceptions]]` entry with a
+rationale comment, not a global allow). Read from the crate's own license files: MIT covers the
+crate's build wrapper; BSD-3-Clause is SQLCipher; `blessing` is SQLite's public-domain dedication
+in the source it bundles; `WTFPL` is the second license offered by the bundled LibTomCrypt (dual
+public domain / WTFPL), whose source ships in the crate while this build uses OpenSSL as the
+provider. All permissive, no copyleft or source-disclosure obligation, no conflict with
+AGPL-3.0-only. The entry is in both `deny.toml` files and names only `sqlcipher-src`.
+
 **No incompatible license was found.** Nothing triggered this bead's own
-escalation rule for licenses.
+escalation rule for licenses beyond the third finding above, which the owner decided.
 
 **SBOM generation** (`cargo cyclonedx`, named as optional in this bead's
 description): **skipped.** Not needed for this internal review; revisit if

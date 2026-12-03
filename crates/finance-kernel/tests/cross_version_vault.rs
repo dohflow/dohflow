@@ -35,8 +35,8 @@ use uuid::Uuid;
 
 /// The pinned engine versions — **must** match `docs/architecture/stack.md`.
 /// Changing these is a deliberate act; see the module-level corpus note.
-const EXPECTED_SQLCIPHER: &str = "4.14.0 community";
-const EXPECTED_SQLITE: &str = "3.51.3";
+const EXPECTED_SQLCIPHER: &str = "4.20.0 community";
+const EXPECTED_SQLITE: &str = "3.54.1";
 
 const PW: &[u8] = b"golden vault cross-version password";
 

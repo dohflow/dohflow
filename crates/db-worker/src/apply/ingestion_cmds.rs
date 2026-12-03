@@ -17,6 +17,7 @@ use core_money::Money;
 use rusqlite::{Connection, OptionalExtension};
 use uuid::Uuid;
 
+use crate::apply::import_identity;
 use crate::{
     currency_from_code, ensure_system_ledger_account, ingestion, money_inbox, persist_transaction,
     record_transaction_detail, CommandMeta, DbError, RejectCode,
@@ -101,6 +102,7 @@ pub(crate) fn apply_commit_imported_transaction(
     transaction_date: &Option<NaiveDate>,
     category_id: &Option<CategoryId>,
     forced: &bool,
+    identity: &Option<crate::ImportIdentityClaim>,
 ) -> Result<Uuid, DbError> {
     if amount.is_zero() {
         return Err(DbError::reject(
@@ -168,6 +170,26 @@ pub(crate) fn apply_commit_imported_transaction(
             RejectCode::ReferenceMissing,
             "an imported transaction names a source record that does not exist".to_owned(),
         ));
+    };
+
+    // A row that claims a cross-device identity is decided by what `import_identities` holds for it
+    // (`dohflow-engine-5`); a row without one keeps the path it always had.
+    let new_identity = match identity {
+        Some(claim) => match import_identity::resolve(
+            tx,
+            meta,
+            ids,
+            claim,
+            transaction_id,
+            account_id,
+            source_record_id,
+            occurred_at,
+            amount,
+        )? {
+            import_identity::Resolution::Settled(existing) => return Ok(existing),
+            import_identity::Resolution::Commit(new) => Some(new),
+        },
+        None => None,
     };
 
     let already: bool = tx.query_row(
@@ -241,9 +263,13 @@ pub(crate) fn apply_commit_imported_transaction(
             ],
         )?;
     }
+    // The identity is recorded in the same apply as the commit, before the decision that names it.
+    if let Some(new) = &new_identity {
+        import_identity::record_identity(tx, meta, transaction_id.as_uuid(), new)?;
+    }
     // A forced commit is the person's "import anyway" override of a suspected duplicate; record that
     // intent in the audit trail. The decision is about the transaction, not the device-local staging
-    // row, so it carries no staged id.
+    // row: it is keyed by the transaction (it carries no staged id).
     ingestion::record_dedupe_decision(
         tx,
         ids.content(
@@ -253,7 +279,8 @@ pub(crate) fn apply_commit_imported_transaction(
         &ingestion::NewDedupeDecision {
             source_batch_id: batch_id,
             layer: "transaction",
-            staged_transaction_id: None,
+            transaction_id: Some(transaction_id.as_uuid()),
+            identity_id: new_identity.as_ref().map(|new| new.id()),
             matched_entity_type: None,
             matched_entity_id: None,
             decision: "committed",
@@ -461,6 +488,18 @@ pub(crate) struct CommitTarget {
     pub(crate) occurred_at: DateTime<Utc>,
 }
 
+/// The instant a staged row's `posted_at` commits as: an RFC 3339 timestamp in UTC, or a bare date at
+/// noon UTC. The one parse, so the identity backfill's snapshot date is the date a commit would give.
+pub(crate) fn parse_staged_posted_at(posted_at: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(posted_at)
+        .map(|dt| dt.with_timezone(&Utc))
+        .or_else(|_| {
+            NaiveDate::parse_from_str(posted_at, "%Y-%m-%d")
+                .map(|d| d.and_hms_opt(12, 0, 0).expect("noon is valid").and_utc())
+        })
+        .ok()
+}
+
 /// Resolve the staged row's account, amount and date, or say which check it
 /// fails. The outer `Result` is a storage error, which always propagates.
 pub(crate) fn commit_target(
@@ -487,13 +526,7 @@ pub(crate) fn commit_target(
     if amount.is_zero() {
         return Ok(Err(RowProblem::ZeroAmount));
     }
-    let occurred_at = DateTime::parse_from_rfc3339(&staged.posted_at)
-        .map(|dt| dt.with_timezone(&Utc))
-        .or_else(|_| {
-            NaiveDate::parse_from_str(&staged.posted_at, "%Y-%m-%d")
-                .map(|d| d.and_hms_opt(12, 0, 0).expect("noon is valid").and_utc())
-        });
-    let Ok(occurred_at) = occurred_at else {
+    let Some(occurred_at) = parse_staged_posted_at(&staged.posted_at) else {
         return Ok(Err(RowProblem::UnreadableDate));
     };
     Ok(Ok(CommitTarget {
@@ -542,21 +575,12 @@ pub(crate) fn apply_commit_staged(
             // The decision names the committed counterpart, as the
             // cross-source layer does, so review reads what was decided rather
             // than re-deriving it (personal-cfo-yl5).
-            ingestion::record_dedupe_decision(
+            ingestion::flag_staged_duplicate(
                 tx,
-                ids.keyed("dedupe-decision", &[staged.id.as_bytes(), b"flagged"])?,
-                &ingestion::NewDedupeDecision {
-                    source_batch_id: batch_id,
-                    layer: "transaction",
-                    staged_transaction_id: Some(staged.id),
-                    matched_entity_type: Some("ledger_transaction"),
-                    matched_entity_id: Some(matched_txn),
-                    decision: "flagged",
-                    reason: "duplicate of an already-committed transaction",
-                },
-                &crate::apply::issued_at_text(meta),
+                staged.id,
+                "duplicate of an already-committed transaction",
+                Some(matched_txn),
             )?;
-            ingestion::flag_staged_duplicate(tx, staged.id)?;
             staged.id
         } else if let Some((reason, matched_txn)) = cross_source_reason(tx, &staged, force)? {
             // Cross-source heuristic (ADR 0014 §3 addendum, personal-cfo-tevp):
@@ -565,21 +589,7 @@ pub(crate) fn apply_commit_staged(
             // same real-world transaction is caught on account+date+amount and
             // FLAGGED for review — same-source rows are exempt (the source
             // itself vouches distinct rows are distinct transactions).
-            ingestion::record_dedupe_decision(
-                tx,
-                ids.keyed("dedupe-decision", &[staged.id.as_bytes(), b"flagged"])?,
-                &ingestion::NewDedupeDecision {
-                    source_batch_id: batch_id,
-                    layer: "transaction",
-                    staged_transaction_id: Some(staged.id),
-                    matched_entity_type: Some("ledger_transaction"),
-                    matched_entity_id: Some(matched_txn),
-                    decision: "flagged",
-                    reason,
-                },
-                &crate::apply::issued_at_text(meta),
-            )?;
-            ingestion::flag_staged_duplicate(tx, staged.id)?;
+            ingestion::flag_staged_duplicate(tx, staged.id, reason, Some(matched_txn))?;
             staged.id
         } else {
             let target = match commit_target(tx, &staged)? {
@@ -590,21 +600,7 @@ pub(crate) fn apply_commit_staged(
                 // §2, personal-cfo-pxi.9). An explicit commit (import anyway)
                 // still refuses it, and the whole command rolls back.
                 Err(problem) if !*force => {
-                    ingestion::record_dedupe_decision(
-                        tx,
-                        ids.keyed("dedupe-decision", &[staged.id.as_bytes(), b"flagged"])?,
-                        &ingestion::NewDedupeDecision {
-                            source_batch_id: batch_id,
-                            layer: "transaction",
-                            staged_transaction_id: Some(staged.id),
-                            matched_entity_type: None,
-                            matched_entity_id: None,
-                            decision: "flagged",
-                            reason: problem.reason(),
-                        },
-                        &crate::apply::issued_at_text(meta),
-                    )?;
-                    ingestion::flag_staged_for_review(tx, staged.id)?;
+                    ingestion::flag_staged_for_review(tx, staged.id, problem.reason(), None)?;
                     money_inbox::rebuild_in(tx, &crate::apply::issued_at_text(meta))?;
                     return Ok(staged.id);
                 }
@@ -700,7 +696,8 @@ pub(crate) fn apply_commit_staged(
                 &ingestion::NewDedupeDecision {
                     source_batch_id: batch_id,
                     layer: "transaction",
-                    staged_transaction_id: Some(staged.id),
+                    transaction_id: Some(txn_id.as_uuid()),
+                    identity_id: None,
                     matched_entity_type: None,
                     matched_entity_id: None,
                     decision: "committed",
@@ -723,7 +720,7 @@ pub(crate) fn apply_commit_staged(
 pub(crate) fn apply_skip_staged(
     tx: &Connection,
     meta: &CommandMeta,
-    ids: &core_ids::DerivedIds,
+    _ids: &core_ids::DerivedIds,
     staged_transaction_id: &StagedTransactionId,
 ) -> Result<Uuid, DbError> {
     let entity_id = {
@@ -732,26 +729,10 @@ pub(crate) fn apply_skip_staged(
         if staged.commit_status == "committed" {
             return Err(staged_cannot_be_skipped());
         }
-        let batch_id: Uuid = tx.query_row(
-            "SELECT source_batch_id FROM source_records WHERE id = ?1",
-            [staged.source_record_id],
-            |r| r.get(0),
-        )?;
+        // The skip is recorded on the staged row alone (class 3): a `skipped` decision names no
+        // transaction and would be a class-1 row no other device can use, until
+        // personal-cfo-5ymg8.6 makes the skip a command.
         ingestion::mark_staged_skipped(tx, staged.id)?;
-        ingestion::record_dedupe_decision(
-            tx,
-            ids.keyed("dedupe-decision", &[staged.id.as_bytes(), b"skipped"])?,
-            &ingestion::NewDedupeDecision {
-                source_batch_id: batch_id,
-                layer: "transaction",
-                staged_transaction_id: Some(staged.id),
-                matched_entity_type: None,
-                matched_entity_id: None,
-                decision: "skipped",
-                reason: "user skipped",
-            },
-            &crate::apply::issued_at_text(meta),
-        )?;
         // The skipped row is no longer flagged, so the next rebuild drops it.
         money_inbox::rebuild_in(tx, &crate::apply::issued_at_text(meta))?;
         staged.id

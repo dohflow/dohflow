@@ -159,10 +159,10 @@ columns = ["account_id:uuid", "apr_bps:int", "statement_close_day:int", "payment
 
 [[table]]
 name = "dedupe_decisions"
-class = "4"
+class = "1"
 write_set = "full"
 primary_key = ["id"]
-columns = ["id:uuid", "source_batch_id:uuid", "layer:text", "staged_transaction_id:uuid", "matched_entity_type:text", "matched_entity_id:uuid", "decision:text", "reason:text", "decided_at:text"]
+columns = ["id:uuid", "source_batch_id:uuid", "layer:text", "identity_id:uuid", "transaction_id:uuid", "matched_entity_type:text", "matched_entity_id:uuid", "decision:text", "reason:text", "decided_at:text"]
 
 [[table]]
 name = "durable_jobs"
@@ -254,6 +254,20 @@ class = "1"
 write_set = "full"
 primary_key = ["id"]
 columns = ["id:uuid", "name:text", "household_timezone:text", "platform_household_id:text", "created_at:text", "updated_at:text"]
+
+[[table]]
+name = "import_dispositions"
+class = "1"
+write_set = "full"
+primary_key = ["disposition_id"]
+columns = ["disposition_id:uuid", "subject_id:uuid", "kind:text", "status:text", "generation:int", "outcome:text", "claimed_source_batch_id:uuid", "detail:text", "created_at:text", "decided_at:text"]
+
+[[table]]
+name = "import_identities"
+class = "1"
+write_set = "full"
+primary_key = ["identity_id"]
+columns = ["identity_id:uuid", "kind:text", "connection_id:uuid", "provider_account_key:text", "provider_txn_id:text", "file_fingerprint:bytes", "row_ordinal:int", "transaction_id:uuid", "account_id:uuid", "amount_minor:int", "currency:text", "posted_date:text", "provider_description:text", "created_at:text"]
 
 [[table]]
 name = "income_sources"
@@ -487,7 +501,7 @@ name = "staged_transactions"
 class = "3"
 write_set = "none"
 primary_key = ["id"]
-columns = ["id:uuid", "source_record_id:uuid", "proposed_account_id:uuid", "posted_at:text", "amount_minor:int", "currency:text", "normalized_merchant:text", "description:text", "txn_fingerprint:text", "dedupe_status:text", "commit_status:text", "committed_transaction_id:uuid", "created_at:text", "transaction_date:text", "imported_category:text", "row_ordinal:int"]
+columns = ["id:uuid", "source_record_id:uuid", "proposed_account_id:uuid", "posted_at:text", "amount_minor:int", "currency:text", "normalized_merchant:text", "description:text", "txn_fingerprint:text", "dedupe_status:text", "commit_status:text", "committed_transaction_id:uuid", "created_at:text", "transaction_date:text", "imported_category:text", "row_ordinal:int", "flag_reason:text", "flag_matched_transaction_id:uuid"]
 
 [[table]]
 name = "sync_artifacts"

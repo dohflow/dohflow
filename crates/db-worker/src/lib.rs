@@ -64,12 +64,15 @@ mod write_set_tests;
 pub use connectors::{ConnectorConnectionRow, ConnectorFeed, ConnectorLinkRow};
 mod commitments;
 mod debt;
+mod dedupe_reshape;
 mod forecast;
 mod forecast_actualize;
 mod forecast_backtest;
 mod forecast_events;
 mod forecast_overrides;
 mod forecast_persist;
+mod import_identity;
+mod import_identity_backfill;
 mod ingestion;
 mod jobs;
 pub mod logical_export;
@@ -118,6 +121,7 @@ pub use attachments::AttachmentMeta;
 pub use backup_history::{BackupHistoryEntry, BackupHistoryKind};
 pub use categories::CategoryView;
 pub use commitments::CommitmentView;
+pub use import_identity::{ImportIdentityClaim, ImportIdentityComponents};
 pub use money_inbox::MoneyInboxItem;
 pub use staged_import::StagedDecision;
 
@@ -132,7 +136,7 @@ pub const CURRENT_SCHEMA_VERSION: i64 = migrations::CURRENT_VERSION;
 /// same write-set hash from the same command, which is what lets a replica verify a write set.
 /// It is bumped by hand, in the same change, whenever a change makes `apply` write something
 /// different for an unchanged payload; a mismatch tells a client to update before it continues.
-pub const ENGINE_VERSION: &str = "dohflow-engine-3";
+pub const ENGINE_VERSION: &str = "dohflow-engine-5";
 pub use forecast::{
     AccountAvailability, AccountHistoryView, AccountSeriesView, CapabilityUnlock, CardCycleView,
     CardStatementForecastView, CardStatementHistoryView, CashAvailability, CashFlowHistory,
@@ -814,6 +818,13 @@ pub enum WriteCommand {
         category_id: Option<CategoryId>,
         /// The person's "import anyway" override of a flagged row, recorded in the decision trail.
         forced: bool,
+        /// The cross-device identity the row claims (`personal-cfo-0g528.3`, ADR 0074 Addendum J
+        /// item 3), or `None` for a row without one (a LunchFlow row, or a row from before identity),
+        /// which keeps the path it always had. **Engine-version rule:** a command with an identity
+        /// applies under `dohflow-engine-5`: apply recomputes the id, binds it to the row, and
+        /// decides by what `import_identities` holds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<ImportIdentityClaim>,
     },
     /// Snooze a Money Inbox item until `until` (ADR 0014 §7, personal-cfo-ci71): a
     /// soft action recorded in `change_journal_entries` and re-applied to the read
@@ -1649,6 +1660,21 @@ pub enum DbError {
     /// An existing vault does not match a proven supported migration layout.
     #[error("existing vault schema is unsupported or incomplete")]
     UnsupportedSchema,
+    /// A migration refused to run because Sync is armed on this vault (a `sync_base` or a
+    /// `sync_genesis` row exists): it writes class-1 rows outside a command, which no other device
+    /// would receive (ADR 0074 Addendum J item 7). The migration rolled back and the vault is at its
+    /// previous schema.
+    #[error("migration {version} is refused: {case}, so this vault cannot take a migration that writes shared rows outside a command")]
+    MigrationRefusedSyncArmed {
+        /// The migration that refused.
+        version: i64,
+        /// What armed the vault.
+        case: &'static str,
+    },
+    /// A batch that has committed rows was asked to be discarded: its committed decision and its
+    /// provenance links name the batch, so discarding it would leave them dangling.
+    #[error("a batch with committed rows cannot be discarded")]
+    BatchHasCommittedRows,
     /// The worker is not in a state that accepts writes.
     #[error("worker unavailable for writes: {0:?}")]
     WorkerUnavailable(WorkerState),
@@ -3402,14 +3428,24 @@ impl DbWorker {
         if guard.state != WorkerState::Healthy {
             return Err(DbError::WorkerUnavailable(guard.state));
         }
+        let keep = self.blob_keep()?;
+        attachments::sweep_orphans(&dir, &guard.conn, &keep)
+    }
+
+    /// What keeps a blob besides the rows and stagings of this database (see
+    /// [`attachments::BlobKeep`]): a swap or a rebase in progress, and the blobs the base image
+    /// (the rollback target of a rebase, `bxsbz.7`) names. A blob that only the base image names (an
+    /// attachment deleted here after the base was taken) must survive. If the image exists and
+    /// cannot be read, the error stops the removal: it fails closed. The caller holds the writer lock.
+    pub(crate) fn blob_keep(&self) -> Result<attachments::BlobKeep, DbError> {
         if base_image::swap_or_rebase_in_progress(&self.path) {
-            return Ok(0);
+            return Ok(attachments::BlobKeep {
+                hold_all: true,
+                ..attachments::BlobKeep::default()
+            });
         }
-        // The base image is the rollback target of a rebase (`bxsbz.7`): a blob that only it names
-        // (an attachment deleted here after the base was taken) must survive. If the image exists
-        // and cannot be read, nothing is removed: the sweep fails closed.
         let base = base_image::base_image_path(&self.path);
-        let also_named = if base.exists() {
+        let image = if base.exists() {
             let image = self
                 .key
                 .open_image(&base, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -3417,7 +3453,10 @@ impl DbWorker {
         } else {
             std::collections::HashSet::new()
         };
-        attachments::sweep_orphans(&dir, &guard.conn, &also_named)
+        Ok(attachments::BlobKeep {
+            hold_all: false,
+            image,
+        })
     }
 
     /// Link an imported attachment to a domain entity (many-to-many), bumping its
@@ -3516,9 +3555,10 @@ impl DbWorker {
     }
 
     /// Remove one link from a domain entity to an attachment. When the **last**
-    /// link is removed the attachment is crypto-shredded: the metadata row (the
-    /// only wrapped content key) is deleted — making the blob permanently
-    /// undecryptable — and the file is then unlinked.
+    /// link is removed the attachment is crypto-shredded: the metadata row (its
+    /// wrapped content key) is deleted, and the file is unlinked once no other row or
+    /// staging, no base image and no swap or rebase still names it (two attachments
+    /// may share one blob, AC9: it is unreadable only when the last name is gone).
     ///
     /// # Errors
     /// [`DbError`] if the worker is unavailable or a write fails.
@@ -3544,8 +3584,11 @@ impl DbWorker {
         tx.commit()?;
         // After the row (and its wrapped key) is gone the blob is already
         // undecryptable; unlink the ciphertext best-effort.
+        // The blob goes with the last row or staging that names it (and only if no swap, rebase or
+        // base image keeps it): checked after the commit, under the writer lock.
         if let Some(storage_id) = shredded_storage_id {
-            attachments::remove_blob(&dir, &storage_id)?;
+            let keep = self.blob_keep()?;
+            attachments::remove_if_unnamed(&dir, &guard.conn, &keep, &storage_id)?;
         }
         Ok(())
     }
@@ -3725,7 +3768,7 @@ impl DbWorker {
     }
 
     /// The linked SQLCipher version string (`PRAGMA cipher_version`), e.g.
-    /// `"4.14.0 community"`. Pinned in `docs/architecture/stack.md`; the
+    /// `"4.20.0 community"`. Pinned in `docs/architecture/stack.md`; the
     /// cross-version vault test (personal-cfo-7igv) asserts it so a silent
     /// SQLCipher upgrade that could break vault compatibility (risk
     /// personal-cfo-aia0) fails CI instead of shipping.
@@ -3843,9 +3886,36 @@ impl DbWorker {
     /// restore, not an accidental duplicate (feedback 2026-07-03). Skipped rows
     /// keep nothing counted. ADR 0008 §5 addendum.
     pub fn batch_with_fingerprint(&self, fingerprint: &str) -> Result<Option<Uuid>, DbError> {
-        self.read_connection()?
-            .query_row(
-                "SELECT sb.id FROM source_batches sb
+        let conn = self.read_connection()?;
+        // The class-1 check, which every device holds: a file-row identity of this file whose
+        // transaction is still active (`personal-cfo-0g528.3`, ADR 0074 Addendum J item 6). A fallback
+        // fingerprint has no section-12 form and so no identity. A voided identity does not count
+        // here: a re-upload of an all-voided file keeps today's behavior until the restore question.
+        if let Ok(parsed) = core_ids::FileFingerprint::parse(fingerprint) {
+            let held: Option<Uuid> = conn
+                .query_row(
+                    "SELECT sr.source_batch_id
+                       FROM import_identities i
+                       JOIN ledger_transactions lt ON lt.id = i.transaction_id
+                       JOIN source_provenance_links pl
+                         ON pl.entity_type = 'ledger_transaction' AND pl.entity_id = lt.id
+                        AND pl.relationship = 'created_from'
+                       JOIN source_records sr ON sr.id = pl.source_record_id
+                      WHERE i.kind = 'file' AND i.file_fingerprint = ?1 AND lt.voided_at IS NULL
+                      ORDER BY i.row_ordinal, i.identity_id
+                      LIMIT 1",
+                    [parsed.as_bytes().as_slice()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if held.is_some() {
+                return Ok(held);
+            }
+        }
+        // The local check, over the staging this device holds, beside it: a file whose rows are all
+        // flagged counts as already imported here, which no identity records.
+        conn.query_row(
+            "SELECT sb.id FROM source_batches sb
                   WHERE sb.file_fingerprint = ?1
                     AND sb.status IN ('committed', 'partially_committed')
                     AND (
@@ -3875,11 +3945,11 @@ impl DbWorker {
                       )
                     )
                   LIMIT 1",
-                params![fingerprint],
-                |r| r.get::<_, Uuid>(0),
-            )
-            .optional()
-            .map_err(DbError::from)
+            params![fingerprint],
+            |r| r.get::<_, Uuid>(0),
+        )
+        .optional()
+        .map_err(DbError::from)
     }
 
     /// Persist a parser run for `batch_id` from a [`ParserRunReport`]
@@ -5497,7 +5567,7 @@ fn configure_conn(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
-/// The bundled SQLite version string (`rusqlite::version()`), e.g. `"3.51.3"`.
+/// The bundled SQLite version string (`rusqlite::version()`), e.g. `"3.54.1"`.
 /// Pinned in `docs/architecture/stack.md` and asserted by the cross-version vault
 /// test (personal-cfo-7igv); see also [`DbWorker::cipher_version`].
 #[must_use]
@@ -7500,11 +7570,10 @@ fn read_duplicate_candidates(
                AND c.commit_status = 'committed'
                AND c.committed_transaction_id IS NOT NULL
              UNION
-             SELECT d.matched_entity_id
-             FROM dedupe_decisions d
-             WHERE d.staged_transaction_id = ?1 AND d.decision = 'flagged'
-               AND d.matched_entity_type = 'ledger_transaction'
-               AND d.matched_entity_id IS NOT NULL
+             SELECT s2.flag_matched_transaction_id
+             FROM staged_transactions s2
+             WHERE s2.id = ?1 AND s2.commit_status = 'flagged'
+               AND s2.flag_matched_transaction_id IS NOT NULL
          )
          ORDER BY lt.occurred_at DESC, lt.operation_id DESC, lt.id DESC, a.id DESC"
     );
@@ -8337,6 +8406,7 @@ fn apply_command(
             transaction_date,
             category_id,
             forced,
+            identity,
         } => apply::ingestion_cmds::apply_commit_imported_transaction(
             &tx,
             meta,
@@ -8351,6 +8421,7 @@ fn apply_command(
             transaction_date,
             category_id,
             forced,
+            identity,
         )?,
         WriteCommand::SnoozeInboxItem { item_id, until } => {
             apply::inbox::apply_snooze_inbox_item(&tx, meta, &mut ids, item_id, until)?

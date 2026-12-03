@@ -1293,13 +1293,26 @@ jobs:
         if: steps.visibility.outputs.run == 'true'
         run: ./scripts/adr-tier-check.sh
 
+      # The guard behind the curve25519-dalek exception in scripts/cargo-audit.py
+      # (personal-cfo-7ie.23, RUSTSEC-2026-0620): fails if the toolchain leaves stable, if a
+      # build sets the bootstrap escape hatch or a dalek backend cfg, or if curve25519-dalek
+      # resolves outside 4.1.x and 5.1.0 or later. UNCONDITIONAL, unlike the audit below: a
+      # workflow or config edit that sets the override touches no dependency path, so the
+      # advisory decision would skip it. Its fixture test runs beside it.
+      - name: Curve25519 backend guard (RUSTSEC-2026-0620)
+        if: steps.visibility.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          python3 -I scripts/check-dalek-backend.py
+          bash scripts/tests/dalek-backend-guard.test.sh
+
       # Dependency scanning (7t7) — both Cargo workspaces (root + the standalone
       # desktop crate). Fails on a known-vulnerable crate; unmaintained-advisory
       # warnings (e.g. Tauri's Linux-only GTK3 deps) are informational by default.
       # scripts/cargo-audit.py runs `cargo audit` on both lockfiles. Any vulnerability fails;
       # its only allowance mechanism is a scoped, dated exception matched by advisory + crate
-      # + version (never id alone) that also fails once it matches nothing. There are no
-      # exceptions today (see the script for the history).
+      # + version (never id alone) that also fails once it matches nothing. The exceptions are
+      # listed in the script, each with its reason, owner decision, expiry and removal bead.
       - name: Dependency scan — Rust (cargo audit)
         if: steps.visibility.outputs.run == 'true' && steps.deps.outputs.advisory == 'true'
         run: |

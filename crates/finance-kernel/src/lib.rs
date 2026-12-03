@@ -3005,6 +3005,11 @@ impl From<DbError> for KernelError {
                 supported,
             },
             DbError::UnsupportedSchema => KernelError::UnsupportedVaultSchema,
+            // A migration that refuses while Sync is armed (ADR 0074 Addendum J item 7). The text is
+            // fixed and names no vault content.
+            refused @ (DbError::MigrationRefusedSyncArmed { .. } | DbError::BatchHasCommittedRows) => {
+                KernelError::Persistence(refused.to_string())
+            }
             DbError::WorkerUnavailable(state) => KernelError::Unavailable(state),
             DbError::WriterPanicked => KernelError::WriterPanicked,
             DbError::InvalidCommand(message) => KernelError::Validation(message),
@@ -4058,7 +4063,7 @@ impl Kernel {
     }
 
     /// The linked SQLCipher version (`PRAGMA cipher_version`), e.g.
-    /// `"4.14.0 community"`. Pair with [`sqlite_version`] for the full engine
+    /// `"4.20.0 community"`. Pair with [`sqlite_version`] for the full engine
     /// fingerprint. See [`db_worker::DbWorker::cipher_version`].
     ///
     /// # Errors
