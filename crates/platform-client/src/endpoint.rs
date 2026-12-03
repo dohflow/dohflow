@@ -14,8 +14,17 @@ pub const PINNED_BASE: &str = "https://account.dohflow.app";
 ///
 /// The check is a path-safety rule as well: a server-sent id is interpolated into a path, so
 /// anything that is not 36 characters of `[0-9a-f-]` in the UUID layout is refused.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlatformHouseholdId(String);
+
+/// The id is shown to the owner on the account card (for support and the comp allowlist) and is
+/// never logged or put in a diagnostic (2bxkg.6 AC2 and AC11), so its `Debug` prints nothing and
+/// the one way to read it is [`PlatformHouseholdId::as_str`].
+impl std::fmt::Debug for PlatformHouseholdId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PlatformHouseholdId([redacted])")
+    }
+}
 
 /// The id is not a lower-case hyphenated UUID.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
