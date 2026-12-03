@@ -480,20 +480,26 @@ def check_ts_commands(path, code, names, report):
 
 # --- Tauri events emitted by the named modules ---------------------------------------------------
 # A raw emit is `.emit("name", payload)`; the name is the first argument, or the second for `emit_to`
-# (target first). A typed (tauri-specta) event is a struct that derives `Event` and is emitted with
-# the handle alone, so a call whose argument count is the raw one is a raw emit.
-EMIT_CALL = re.compile(r"(?:(\bEmitter\s*::\s*)|\.\s*)(emit(?:_str)?(?:_to|_filter)?)\s*(?:::\s*<[^>]*>\s*)?\(")
-RAW_EMIT = {  # method -> (argument count, index of the event name)
-    "emit": (2, 0),
-    "emit_str": (2, 0),
-    "emit_to": (3, 1),
-    "emit_str_to": (3, 1),
-    "emit_filter": (3, 0),
-    "emit_str_filter": (3, 0),
+# (target first). A typed (tauri-specta) event is a type that derives `Event` and is emitted with the
+# handle alone, so a call with one argument fewer than the raw form is a typed emit. Any other count
+# cannot be read, so it fails closed. A path-form call (`Emitter::emit(&app, ..)`,
+# `AppHandle::emit(&app, ..)`, `<AppHandle as Emitter>::emit(..)`, `Manager::emit(..)`) takes the
+# receiver as its first argument, so every count and index shifts by one.
+EMIT_CALL = re.compile(r"(?:(::)|\.)\s*(emit(?:_str)?(?:_to|_filter)?)\s*(?:::\s*<[^>]*>\s*)?\(")
+EMIT_REFERENCE = re.compile(r"(?:::|\.)\s*emit(?:_str)?(?:_to|_filter)?\b(?!\s*(?:::\s*<[^>]*>\s*)?\()")
+RAW_EMIT = {  # method -> (raw argument count, index of the event name, has a typed form)
+    "emit": (2, 0, True),
+    "emit_str": (2, 0, False),
+    "emit_to": (3, 1, True),
+    "emit_str_to": (3, 1, False),
+    "emit_filter": (3, 0, True),
+    "emit_str_filter": (3, 0, False),
 }
-EVENT_STRUCT = re.compile(
-    r"#\s*\[\s*derive\s*\(([^)]*)\)\s*\](?:\s*#\s*\[[^\]]*\])*\s*(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+(\w+)"
-)
+ITEM = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?(struct|enum|union)\s+(r#)?(\w+)")
+DERIVES_EVENT = re.compile(r"\bderive\s*\([^)]*\bEvent\b")
+MANUAL_EVENT_IMPL = re.compile(r"\bimpl\b[^{;]*\bEvent\s+for\b")
+RENAMED_EVENT_IMPORT = re.compile(r"\bEvent\s+as\s+\w+")
+EVENT_NAME_ATTR = re.compile(r'\bevent_name\s*=\s*"((?:[^"\\]|\\.)*)"')
 STRING_LITERAL = re.compile(r'^"((?:[^"\\]|\\.)*)"$')
 
 
@@ -528,44 +534,141 @@ def split_args(code, start):
     return [a for a in args if a != ""]
 
 
+def heck_words(name):
+    """The words heck 0.5.0 (the version tauri-specta-macros 2.0.0-rc.25 depends on) splits `name`
+    into: heck-0.5.0/src/lib.rs, `transform`. ASCII only; the caller fails closed on anything else."""
+    words = []
+    for word in re.split(r"[^0-9A-Za-z]", name):
+        init, mode = 0, "boundary"
+        for i, c in enumerate(word):
+            if i + 1 >= len(word):
+                words.append(word[init:])
+                break
+            nxt = word[i + 1]
+            next_mode = "lower" if c.islower() else "upper" if c.isupper() else mode
+            if next_mode == "lower" and nxt.isupper():
+                words.append(word[init : i + 1])
+                init, mode = i + 1, "boundary"
+            elif mode == "upper" and c.isupper() and nxt.islower():
+                words.append(word[init:i])
+                init, mode = i, "boundary"
+            else:
+                mode = next_mode
+    return [w.lower() for w in words]
+
+
 def kebab(name):
-    return re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower()
+    """`Event`'s default name: `ident.to_string().to_kebab_case()` (tauri-specta-macros 2.0.0-rc.25
+    src/lib.rs), so `HTTPDone` is `http-done`, not `h-t-t-p-done`."""
+    return "-".join(heck_words(name))
+
+
+def lower_camel(name):
+    """The key of the generated `events` object: `name.to_lower_camel_case()` (tauri-specta
+    2.0.0-rc.25 src/lang/js_ts.rs, the events section), where `name` is the event's name."""
+    words = heck_words(name)
+    return "".join(w if i == 0 else w[:1].upper() + w[1:] for i, w in enumerate(words))
+
+
+def matching_bracket(code, start):
+    """The index just past the `]` closing the `[` at `start`; strings are skipped."""
+    depth, i, n = 0, start, len(code)
+    while i < n:
+        c = code[i]
+        if c == '"':
+            i += 1
+            while i < n and code[i] != '"':
+                i += 2 if code[i] == "\\" else 1
+        elif c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def attributed_items(code):
+    """(attribute text, kind, name, offset) for each struct, enum or union that has attributes."""
+    found, pos = [], 0
+    for m in re.finditer(r"#\s*\[", code):
+        if m.start() < pos:
+            continue
+        attrs, end = [], m.start()
+        while True:
+            lead = re.compile(r"\s*#\s*\[").match(code, end)
+            if not lead:
+                break
+            close = matching_bracket(code, lead.end() - 1)
+            attrs.append(code[lead.start() : close])
+            end = close
+        item = ITEM.match(code, re.compile(r"\s*").match(code, end).end())
+        pos = end
+        if item:
+            found.append(("".join(attrs), item.group(1), item.group(2), item.group(3), m.start()))
+    return found
 
 
 def account_event_names(named_rust, report):
-    """(literal event names, typed event struct names) the named Rust modules emit. An event name that
-    is not a plain string literal cannot be fenced, so it fails closed."""
-    literals, typed = set(), set()
+    """(event names, typed type names, generated accessor keys) for what the named Rust modules emit.
+    A name that cannot be read as a plain string literal, an emit call whose argument count is neither
+    the raw nor the typed form, a typed event whose name cannot be derived, and an `emit` that is
+    passed around instead of called all fail closed, since each could carry account state past the
+    fence."""
+    names, idents, accessors = set(), set(), set()
     for path, text in named_rust:
         code = blank(text, keep_strings=True)
+
+        def fail(offset, why):
+            report(path, line_of(code, offset), why)
+
         for m in EMIT_CALL.finditer(code):
             method = m.group(2)
-            count, index = RAW_EMIT[method]
-            if m.group(1):  # `Emitter::emit(&app, "name", payload)`: the receiver is an argument too
-                count, index = count + 1, index + 1
+            raw, index, typed_ok = RAW_EMIT[method]
+            shift = 1 if m.group(1) else 0  # a path-form call carries the receiver as an argument
             args = split_args(code, m.end())
-            if len(args) != count:
-                continue  # not the raw form (a typed event's `emit(&app)`, or another `emit`)
-            literal = STRING_LITERAL.match(args[index])
-            if literal and literal.group(1):
-                literals.add(literal.group(1))
+            if len(args) == raw + shift:
+                literal = STRING_LITERAL.match(args[index + shift])
+                if literal and literal.group(1):
+                    names.add(literal.group(1))
+                else:
+                    fail(m.start(), "a named account module emits an event whose name is not a plain string literal (it cannot be fenced)")
+            elif typed_ok and len(args) == raw - 1 + shift:
+                continue  # a typed event's own `emit(&handle)`; its name is derived from the type
             else:
-                report(path, line_of(code, m.start()), "a named account module emits an event whose name is not a plain string literal (it cannot be fenced)")
-        for m in EVENT_STRUCT.finditer(code):
-            if re.search(r"\bEvent\b", m.group(1)):
-                typed.add(m.group(2))
-    return sorted(literals), sorted(typed)
+                fail(m.start(), f"a named account module calls {method} with {len(args)} arguments, which is neither the raw nor the typed form (it cannot be fenced)")
+        for m in EMIT_REFERENCE.finditer(code):
+            fail(m.start(), "a named account module refers to an emit method without calling it (the event it emits cannot be fenced)")
+        for m in MANUAL_EVENT_IMPL.finditer(code):
+            fail(m.start(), "a named account module implements Event by hand (derive it so the event name can be fenced)")
+        for m in RENAMED_EVENT_IMPORT.finditer(code):
+            fail(m.start(), "a named account module renames Event on import (use its own name so a derive of it can be fenced)")
+        for attrs, _kind, raw_prefix, ident, offset in attributed_items(code):
+            if not DERIVES_EVENT.search(attrs):
+                continue
+            renamed = EVENT_NAME_ATTR.search(attrs)
+            if raw_prefix or not ident.isascii() or ("event_name" in attrs and not renamed):
+                fail(offset, f"the event type {ident} has a name the scan cannot derive (a raw or non-ASCII identifier, or an event_name that is not a plain string literal)")
+                continue
+            name = renamed.group(1) if renamed else kebab(ident)
+            if not name:
+                fail(offset, f"the event type {ident} has an empty event name (it cannot be fenced)")
+                continue
+            names.add(name)
+            idents.add(ident)
+            accessors.add(lower_camel(name))
+    return sorted(names), sorted(idents), sorted(accessors)
 
 
-def check_ts_events(path, code, literals, typed, report):
+def check_ts_events(path, code, names, idents, accessors, report):
     """A TypeScript `listen`, `once` or typed `events.x` of an account event fails outside the named
-    directories and the importer list, whether it names the event as a string or as the generated
-    accessor."""
-    if path in TS_ACCOUNT_IMPORTERS or not (literals or typed):
+    directories and the importer list, whether it names the event as a string, as the generated
+    accessor key or as the generated type."""
+    if path in TS_ACCOUNT_IMPORTERS or not (names or idents):
         return
-    parts = [r"(?:'" + re.escape(name) + r"'|\"" + re.escape(name) + r"\"|`" + re.escape(name) + r"`)" for name in [*literals, *(kebab(t) for t in typed)]]
-    for name in typed:
-        parts.append(r"\b(?:" + re.escape(name) + "|" + re.escape(name[:1].lower() + name[1:]) + r")\b")
+    parts = [r"(?:'" + re.escape(name) + r"'|\"" + re.escape(name) + r"\"|`" + re.escape(name) + r"`)" for name in names]
+    parts += [r"\b" + re.escape(word) + r"\b" for word in [*idents, *accessors]]
     for m in re.finditer("|".join(parts), code):
         report(path, line_of(code, m.start()), f"references the account event {m.group(0).strip(chr(39) + chr(34) + chr(96))!r} outside the named account directories (only a listed importer may)")
 
@@ -585,7 +688,7 @@ def check_broad(root, report):
         if kind == "rust" and under(path, ACCOUNT_MODULES):
             named_rust.append((path, read(root, path)))
     command_names = account_command_names(named_rust)
-    event_names, typed_events = account_event_names(named_rust, report)
+    event_names, event_types, event_accessors = account_event_names(named_rust, report)
     for path, kind, where in files:
         if under(path, ACCOUNT_MODULES):
             continue
@@ -601,7 +704,7 @@ def check_broad(root, report):
         if kind == "ts":
             check_ts_imports(path, code, report)
             check_ts_commands(path, code, command_names, report)
-            check_ts_events(path, code, event_names, typed_events, report)
+            check_ts_events(path, code, event_names, event_types, event_accessors, report)
         elif kind == "rust" and where == "desktop":
             check_appstate_methods(path, code, report)
             check_rust_event_strings(path, code, event_names, report)

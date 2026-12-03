@@ -577,11 +577,44 @@ for body in 'app.emit(EVENT_NAME, 1)?;' 'app.emit(&name, 1)?;' 'app.emit(format!
   expect "a non-literal event name fails closed: $body" 1 "account/mod.rs:1: a named account module emits an event whose name is not a plain string literal" "$d"
 done
 fresh
-event_fixture "$d" 'fn emit(&self, handle: &H) {}' 'fn go(a: &A, app: &H) { a.emit(app); a.emit(app, 1, 2, 3); a.emit_to(app, "main"); a.emit_filter(app, f); }' 'fn x() { let emit = 1; }'
-expect "emit definitions, one-argument typed emits and other arities are not raw emits" 0 "ok" "$d"
+event_fixture "$d" 'fn emit(&self, handle: &H) {}' 'fn x() { let emit = 1; }' 'fn go(a: &A, app: &H, ev: &E) { ev.emit(app).ok(); ev.emit_to(app, "main").ok(); ev.emit_filter(app, f).ok(); E::emit(&ev, &app).ok(); Event::emit_to(&ev, &app, t).ok(); }'
+expect "emit definitions and the typed forms (raw arity minus one) are not raw emits" 0 "ok" "$d"
+echo "an emit the scan cannot read fails closed (planning's X13 item 1)"
+for body in 'a.emit();' 'a.emit(app, 1, 2);' 'a.emit_to("main", "n", 1, 2);' 'a.emit_filter("n", 1, f, g);' 'a.emit_str(s);' 'a.emit_str(a, b, c);' 'a.emit_str_to("main", "n");' \
+            'a.emit_str_filter("n");' 'AppHandle::emit(&app);' 'AppHandle::emit(&app, "n", 1, 2);' 'Emitter::emit_str(&app, s);' 'a.emit::<u8>();'; do
+  fresh
+  event_fixture "$d" "fn go(a: &A, app: &H) { $body }"
+  expect "an emit with an unreadable argument count fails closed: $body" 1 "account/mod.rs:1: a named account module calls" "$d"
+done
+echo "path-form calls take the receiver as the first argument (planning's X13 item 2)"
+for emit in 'AppHandle::emit(&app, "account-changed", 1)?;' '<AppHandle as Emitter>::emit(&app, "account-changed", 1)?;' 'Manager::emit(&app, "account-changed", 1)?;' \
+            'tauri::Emitter::emit_to(&app, "main", "account-changed", 1)?;' 'AppHandle::emit_filter(&app, "account-changed", 1, f)?;' 'Emitter::emit::<u8>(&app, "account-changed", 1)?;' \
+            'AppHandle::emit_str(&app, "account-changed", s)?;' 'E :: emit ( &app , "account-changed" , 1 ) ;' '<tauri::AppHandle<R> as tauri::Emitter<R>>::emit_str_to(&app, "main", "account-changed", s)?;'; do
+  fresh
+  event_fixture "$d" "fn go(app: &H) { $emit }"
+  printf '%s\n' 'listen("account-changed", cb);' > "$d/$EV/backup/probe.ts"
+  expect "path form [$emit] fences the event" 1 "backup/probe.ts:1: references the account event 'account-changed'" "$d"
+done
+for body in 'AppHandle::emit(&app, NAME, 1)?;' '<AppHandle as Emitter>::emit(&app, &name, 1)?;' 'Manager::emit_to(&app, "main", NAME, 1)?;' 'AppHandle::emit(&app, "", 1)?;'; do
+  fresh
+  event_fixture "$d" "fn go(app: &H) { $body }"
+  expect "a non-literal path-form name fails closed: $body" 1 "account/mod.rs:1: a named account module emits an event whose name is not a plain string literal" "$d"
+done
+fresh
+event_fixture "$d" 'fn go(app: &H) { let f = AppHandle::emit; f(&app, "account-changed", 1).ok(); }'
+expect "an emit method passed around without a call fails closed" 1 "account/mod.rs:1: a named account module refers to an emit method without calling it" "$d"
+fresh
+event_fixture "$d" 'fn go(app: &H) { let f = app.emit_to; }' 
+expect "...a method reference too" 1 "refers to an emit method without calling it" "$d"
+fresh
+event_fixture "$d" 'fn emit_all() {}' 'fn x(emitter: u8, emit_count: u8) { let reemit = emitter + emit_count; }'
+expect "a name that merely begins or ends with emit is not a reference" 0 "ok" "$d"
+fresh
+event_fixture "$d" 'use crate::emit::helper;'
+expect "a module path segment named emit fails closed (a named module has no reason to have one)" 1 "refers to an emit method without calling it" "$d"
 echo "typed (tauri-specta) events"
 for derive in '#[derive(Clone, serde::Serialize, specta::Type, tauri_specta::Event)]' '#[derive(Event)]' '#[derive(Debug, Event, Clone)]
-#[tauri_specta(event_name = "x")]'; do
+#[allow(dead_code)]'; do
   for use in 'events.accountChanged.listen(cb)' 'events.accountChanged.once(cb)' 'listen("account-changed", cb)' 'const e = AccountChanged;'; do
     fresh
     event_fixture "$d" "$derive" 'pub struct AccountChanged { pub x: u8 }' 'fn go(app: &H) { AccountChanged { x: 1 }.emit(app).ok(); }'
@@ -615,6 +648,100 @@ event_fixture "$d" 'fn go(app: &H) { app.emit("account-a,b", "x,y").ok(); app.em
 printf '%s\n' 'listen("account-a,b", cb);' 'listen("account-c,d", cb);' > "$d/$EV/backup/probe.ts"
 expect "a comma inside an event name or payload string does not split the arguments" 1 "backup/probe.ts:1: references the account event 'account-a,b'" "$d"
 expect "...for every derived name" 1 "probe.ts:2: references the account event 'account-c,d'" "$d"
+echo "any item deriving Event is an event, not only a struct (planning's X13 item 3)"
+for item in 'pub enum AccountChanged { A, B }' 'pub(crate) enum AccountChanged { A(u8) }' 'enum AccountChanged { A { x: u8 } }' 'pub union AccountChanged { a: u8 }' \
+            'pub struct AccountChanged;' 'pub struct AccountChanged(u8);' 'pub struct AccountChanged<T> { x: T }'; do
+  for use in 'events.accountChanged.listen(cb)' 'listen("account-changed", cb)' 'type T = AccountChanged;'; do
+    fresh
+    event_fixture "$d" '#[derive(Clone, Event)]' '#[allow(dead_code)]' "$item"
+    printf '%s\n' "$use" > "$d/$EV/backup/probe.ts"
+    expect "an item deriving Event: $item; $use" 1 "backup/probe.ts:1: references the account event" "$d"
+  done
+done
+fresh
+event_fixture "$d" '#[cfg_attr(feature = "typed", derive(Debug, Event))]' 'pub enum AccountChanged { A }'
+printf '%s\n' 'listen("account-changed", cb);' > "$d/$EV/backup/probe.ts"
+expect "a derive inside cfg_attr is read too" 1 "references the account event 'account-changed'" "$d"
+fresh
+event_fixture "$d" '#[derive(Clone)]' '#[tauri_specta(event_name = "x")]' 'pub enum NotAnEvent { A }'
+printf '%s\n' 'listen("not-an-event", cb); const n = NotAnEvent; events.notAnEvent.listen(cb);' > "$d/$EV/backup/probe.ts"
+expect "an enum without the Event derive is not fenced" 0 "ok" "$d"
+fresh
+event_fixture "$d" 'impl Event for AccountChanged { const NAME: &'"'"'static str = "account-hand"; }'
+expect "an Event implemented by hand fails closed" 1 "account/mod.rs:1: a named account module implements Event by hand" "$d"
+fresh
+event_fixture "$d" 'impl<T> tauri_specta::Event for AccountChanged<T> where T: Send { const NAME: &'"'"'static str = "account-hand"; }'
+expect "...with a path, generics and a where clause too" 1 "implements Event by hand" "$d"
+fresh
+event_fixture "$d" 'use tauri_specta::Event as Ev;' '#[derive(Ev)]' 'pub struct AccountChanged;'
+expect "an Event renamed on import fails closed (the derive could not be recognized)" 1 "account/mod.rs:1: a named account module renames Event on import" "$d"
+echo "a typed event's name is the one the pinned derive computes (planning's X13 item 4; heck 0.5.0 as tauri-specta-macros 2.0.0-rc.25 uses it)"
+# expected values were produced by the real heck 0.5.0: `kebab` and `lower_camel` of the identifier.
+while IFS=' ' read -r ident kebab camel; do
+  fresh
+  event_fixture "$d" '#[derive(Event)]' "pub struct $ident { x: u8 }"
+  printf '%s\n' "listen(\"$kebab\", cb);" > "$d/$EV/backup/probe.ts"
+  expect "$ident is the event \"$kebab\"" 1 "backup/probe.ts:1: references the account event '$kebab'" "$d"
+  printf '%s\n' "events.$camel.listen(cb);" > "$d/$EV/backup/probe.ts"
+  expect "$ident has the accessor events.$camel" 1 "backup/probe.ts:1: references the account event '$camel'" "$d"
+  printf '%s\n' "const t = $ident;" > "$d/$EV/backup/probe.ts"
+  expect "$ident is the generated type name" 1 "references the account event '$ident'" "$d"
+done <<'NAMES'
+HTTPDone http-done httpDone
+HTTPSDone https-done httpsDone
+XMLHttpRequest xml-http-request xmlHttpRequest
+V2Event v2-event v2Event
+HTTP2Done http2-done http2Done
+Foo2Bar foo2-bar foo2Bar
+AccountID account-id accountId
+OAuth2Done o-auth2-done oAuth2Done
+Account_Changed account-changed accountChanged
+NAMES
+fresh
+event_fixture "$d" '#[derive(Event)]' 'pub struct HTTPDone;'
+printf '%s\n' 'listen("h-t-t-p-done", cb); listen("httpdone", cb); events.hTTPDone.listen(cb); events.httpdone.listen(cb);' > "$d/$EV/backup/probe.ts"
+expect "the wrong acronym splits are not the event" 0 "ok" "$d"
+fresh
+event_fixture "$d" '#[derive(Event)]' 'pub struct AccountChanged;'
+printf '%s\n' 'const a = MyAccountChanged; const b = AccountChangedLater; events.accountChangedLater.listen(cb); events.myaccountChanged.listen(cb);' > "$d/$EV/backup/probe.ts"
+expect "a longer type name or accessor is another identifier" 0 "ok" "$d"
+echo "attributes are read whole (a bracket in a string or a nested list does not end one early)"
+fresh
+event_fixture "$d" '#[derive(Event)]' '#[tauri_specta(event_name = "weird]name")]' 'pub struct AccountChanged;'
+printf '%s\n' 'listen("weird]name", cb);' > "$d/$EV/backup/probe.ts"
+expect "a ] inside an attribute string does not end the attribute" 1 "references the account event 'weird]name'" "$d"
+fresh
+event_fixture "$d" '#[cfg_attr(list = [1, [2, 3]], derive(Event))]' 'pub struct AccountChanged;'
+printf '%s\n' 'listen("account-changed", cb);' > "$d/$EV/backup/probe.ts"
+expect "a nested bracket list does not end the attribute run" 1 "references the account event 'account-changed'" "$d"
+echo "an event_name rename is the name; one that cannot be read fails closed"
+fresh
+event_fixture "$d" '#[derive(Event)]' '#[tauri_specta(event_name = "custom-name")]' 'pub struct AccountChanged;'
+printf '%s\n' 'listen("custom-name", cb);' > "$d/$EV/backup/probe.ts"
+expect "the renamed event is fenced" 1 "references the account event 'custom-name'" "$d"
+printf '%s\n' 'events.customName.listen(cb);' > "$d/$EV/backup/probe.ts"
+expect "...by its accessor" 1 "references the account event 'customName'" "$d"
+printf '%s\n' 'listen("account-changed", cb); events.accountChanged.listen(cb);' > "$d/$EV/backup/probe.ts"
+expect "...and the unrenamed name is no longer the event" 0 "ok" "$d"
+fresh
+event_fixture "$d" '#[derive(Event)]' '#[tauri_specta(event_name = "snake_name")]' 'pub struct AccountChanged;'
+printf '%s\n' 'events.snakeName.listen(cb); ' > "$d/$EV/backup/probe.ts"
+expect "a snake_case event_name has the camelCase accessor" 1 "references the account event 'snakeName'" "$d"
+fresh
+event_fixture "$d" '#[cfg_attr(feature = "typed", derive(Event), tauri_specta(event_name = "cfg-name"))]' 'pub struct AccountChanged;'
+printf '%s\n' 'listen("cfg-name", cb);' > "$d/$EV/backup/probe.ts"
+expect "an event_name inside cfg_attr is read too" 1 "references the account event 'cfg-name'" "$d"
+for attr in '#[tauri_specta(event_name = NAME)]' '#[tauri_specta(event_name = concat!("a", "b"))]' '#[tauri_specta(event_name = r"raw")]' '#[tauri_specta(event_name = "")]'; do
+  fresh
+  event_fixture "$d" '#[derive(Event)]' "$attr" 'pub struct AccountChanged;'
+  expect "an event_name that is not a plain string literal fails closed: $attr" 1 "account/mod.rs:1: the event type AccountChanged" "$d"
+done
+fresh
+event_fixture "$d" '#[derive(Event)]' 'pub struct r#type;'
+expect "a raw identifier fails closed" 1 "account/mod.rs:1: the event type type has a name the scan cannot derive" "$d"
+fresh
+event_fixture "$d" '#[derive(Event)]' 'pub struct Événement;'
+expect "a non-ASCII identifier fails closed" 1 "has a name the scan cannot derive" "$d"
 echo "Rust outside the named modules"
 fresh
 event_fixture "$d" 'fn go(app: &H) { app.emit("account-changed", 1).ok(); }'
