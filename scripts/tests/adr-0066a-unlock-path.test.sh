@@ -577,7 +577,7 @@ for body in 'app.emit(EVENT_NAME, 1)?;' 'app.emit(&name, 1)?;' 'app.emit(format!
   expect "a non-literal event name fails closed: $body" 1 "account/mod.rs:1: a named account module emits an event whose name is not a plain string literal" "$d"
 done
 fresh
-event_fixture "$d" 'fn emit(&self, handle: &H) {}' 'fn x() { let emit = 1; }' 'fn go(a: &A, app: &H, ev: &E) { ev.emit(app).ok(); ev.emit_to(app, "main").ok(); ev.emit_filter(app, f).ok(); E::emit(&ev, &app).ok(); Event::emit_to(&ev, &app, t).ok(); }'
+event_fixture "$d" '#[derive(Event)] pub struct Own;' 'fn emit(&self, handle: &H) {}' 'fn x() { let emit = 1; }' 'fn go(a: &A, app: &H, ev: &E) { ev.emit(app).ok(); ev.emit_to(app, "main").ok(); ev.emit_filter(app, f).ok(); E::emit(&ev, &app).ok(); Event::emit_to(&ev, &app, t).ok(); }'
 expect "emit definitions and the typed forms (raw arity minus one) are not raw emits" 0 "ok" "$d"
 echo "an emit the scan cannot read fails closed (planning's X13 item 1)"
 for body in 'a.emit();' 'a.emit(app, 1, 2);' 'a.emit_to("main", "n", 1, 2);' 'a.emit_filter("n", 1, f, g);' 'a.emit_str(s);' 'a.emit_str(a, b, c);' 'a.emit_str_to("main", "n");' \
@@ -742,6 +742,131 @@ expect "a raw identifier fails closed" 1 "account/mod.rs:1: the event type type 
 fresh
 event_fixture "$d" '#[derive(Event)]' 'pub struct Événement;'
 expect "a non-ASCII identifier fails closed" 1 "has a name the scan cannot derive" "$d"
+echo "an event type defined outside the named modules, and an emit helper outside them (04c's X14, X15, X16)"
+outside_event() {  # outside_event DIR BODY...: events.rs next to the desktop sources, outside the named modules
+  printf '%s\n' "$@" > "$1/$DESK/events.rs"
+}
+EVT_DERIVE='#[derive(Clone, serde::Serialize, specta::Type, tauri_specta::Event)]'
+for use in 'events.accountChanged.listen(cb);' 'listen("account-changed", cb);'; do
+  fresh
+  outside_event "$d" "$EVT_DERIVE" 'pub struct AccountChanged { pub x: u8 }'
+  event_fixture "$d" 'use crate::events::AccountChanged;' 'fn go(app: &H) { AccountChanged { x: 1 }.emit(app).ok(); }'
+  printf '%s\n' "$use" > "$d/$EV/backup/probe.ts"
+  expect "X14: a typed event defined outside, sent from a named module, fails closed ($use)" 1 "account/mod.rs:1: names the event type 'AccountChanged', which is defined outside the named account modules" "$d"
+done
+fresh
+outside_event "$d" '#[derive(Event)]' 'pub enum Shared { Account(u8), Other }'
+event_fixture "$d" 'fn notify<E: Event>(app: &H, e: E) { e.emit(app).ok(); }' 'fn go(app: &H) { notify(app, crate::events::Shared::Account(1)); }'
+printf '%s\n' 'events.shared.listen(cb);' > "$d/$EV/backup/probe.ts"
+expect "X21: an enum variant sent through a generic helper fails closed" 1 "account/mod.rs:2: names the event type 'Shared'" "$d"
+fresh
+outside_event "$d" '#[derive(Event)]' 'pub struct AccountChanged;' 'pub type Alias = AccountChanged;'
+event_fixture "$d" 'use crate::events::Alias;' 'fn go(app: &H) { Alias {}.emit(app).ok(); }'
+expect "a type alias of an outside event type is the same type" 1 "account/mod.rs:1: names the event type 'Alias'" "$d"
+fresh
+outside_event "$d" '#[derive(Event)]' 'pub struct AccountChanged;' 'pub use self::AccountChanged as Renamed;' 'pub type Twice = Renamed;'
+event_fixture "$d" 'use crate::events::Twice;' 'fn go(app: &H) { Twice.emit(app).ok(); }'
+expect "a use-rename and an alias of it are followed to a fixed point" 1 "account/mod.rs:1: names the event type 'Twice'" "$d"
+fresh
+outside_event "$d" 'pub struct ByHand;' 'impl tauri_specta::Event for ByHand { const NAME: &'"'"'static str = "account-changed"; }'
+event_fixture "$d" 'use crate::events::ByHand;' 'fn go(app: &H) { ByHand.emit(app).ok(); }'
+expect "a hand-written Event outside is an event type too" 1 "account/mod.rs:1: names the event type 'ByHand'" "$d"
+fresh
+event_fixture "$d" 'fn go(app: &H, ev: crate::dep::Thing) { ev.emit(app).ok(); }'
+expect "a typed emit with no event type of the modules' own fails closed" 1 "account/mod.rs:1: a named account module sends a typed event but defines no event type of its own" "$d"
+fresh
+outside_event "$d" '#[derive(Event)]' 'pub struct VaultLocked;'
+event_fixture "$d" '#[derive(Event)] pub struct AccountChanged { x: u8 }' 'fn go(app: &H) { AccountChanged { x: 1 }.emit(app).ok(); let lockedish = 1; }'
+printf '%s\n' 'events.vaultLocked.listen(cb);' > "$d/$EV/backup/probe.ts"
+expect "control: an outside event the named modules never name stays listenable elsewhere" 0 "ok" "$d"
+fresh
+outside_event "$d" '#[derive(Event)]' 'pub struct Changed;' 'pub struct Account;'
+event_fixture "$d" '#[derive(Event)] pub struct AccountChanged;' 'fn go(app: &H) { AccountChanged.emit(app).ok(); }'
+expect "control: an outside type name inside a longer identifier is another identifier" 0 "ok" "$d"
+fresh
+event_fixture "$d" 'fn go(app: &H, ev: crate::dep::Thing) { app.emit("account-other", 1).ok(); ev.emit(app).ok(); }'
+expect "a typed emit still needs an event type of the modules' own when a raw emit is also present" 1 "account/mod.rs:1: a named account module sends a typed event but defines no event type of its own" "$d"
+fresh
+printf '%s\n' 'pub fn notify(app: &H, name: &str, p: u8) { app.emit(name, p).ok(); }' > "$d/$DESK/ui_events.rs"
+event_fixture "$d" 'fn go(app: &H) { crate::ui_events::notify(app, "account-changed", 1); }'
+printf '%s\n' 'listen("account-changed", cb);' > "$d/$EV/backup/probe.ts"
+expect "X15: a helper outside the named modules that emits a name it is passed fails closed" 1 "ui_events.rs:1: emits an event whose name is not a plain string literal" "$d"
+for body in 'app.emit(NAME, 1).ok();' 'app.emit_to("main", &name, 1).ok();' 'AppHandle::emit(&app, name, 1).ok();' 'app.emit_filter(n, 1, f).ok();' 'app.emit("", 1).ok();' 'app.emit(r"raw", 1).ok();'; do
+  fresh
+  printf '%s\n' "fn helper(app: &H) { $body }" > "$d/$DESK/ui_events.rs"
+  expect "a non-literal raw emit anywhere in the desktop Rust fails closed: $body" 1 "ui_events.rs:1: emits an event whose name is not a plain string literal" "$d"
+done
+fresh
+printf '%s\n' 'fn go(app: &H) { app.emit("vault-locked", 1).ok(); app.emit_to("main", "sync-progress", 1).ok(); AppHandle::emit(&app, "x", 1).ok(); ev.emit(app).ok(); ev.emit_to(app, t).ok(); }' > "$d/$DESK/ui_events.rs"
+expect "control: literal-named raw emits and typed emits outside the named modules are fine" 0 "ok" "$d"
+for body in 'log.emit(a, b, c);' 'app.emit();' 'app.emit_to("main", "n", 1, 2);' 'app.emit_str(s);' 'AppHandle::emit(&app);'; do
+  fresh
+  printf '%s\n' "fn helper(app: &H, log: &L) { $body }" > "$d/$DESK/ui_events.rs"
+  expect "the arity rule applies outside the named modules too: $body" 1 "ui_events.rs:1: calls emit" "$d"
+done
+fresh
+mkdir -p "$d/crates/other/src"
+printf '%s\n' 'pub fn helper(app: &H, n: &str) { app.emit(n, 1).ok(); }' > "$d/crates/other/src/lib.rs"
+expect "control: the helper rule is the desktop's, not other crates'" 0 "ok" "$d"
+for body in 'w.eval("window.dispatchEvent(new CustomEvent(\"account-changed\"))").ok();' 'Webview::eval(&w, js).ok();' 'w.eval_with_callback(js, cb).ok();'; do
+  fresh
+  event_fixture "$d" "fn go(w: &W) { $body }"
+  expect "X16: a webview eval in a named module fails closed: $body" 1 "account/mod.rs:1: a named account module evaluates script in a webview" "$d"
+done
+for body in 'w.eval(js).ok();' 'w.eval(&script).ok();' 'w.eval(format!("x{}", 1)).ok();' 'Webview::eval(&w, js).ok();' 'w.eval_with_callback(js, cb).ok();' 'w.eval().ok();' 'w.eval(r"raw").ok();'; do
+  fresh
+  printf '%s\n' "fn go(w: &W) { $body }" > "$d/$DESK/backup_job.rs"
+  expect "an eval with a non-literal script outside the named modules fails closed: $body" 1 "backup_job.rs:1: evaluates a script that is not a plain string literal" "$d"
+done
+fresh
+printf '%s\n' 'fn go(w: &W) { w.eval("document.title = 1").ok(); Webview::eval(&w, "1").ok(); w.eval_with_callback("1", cb).ok(); }' > "$d/$DESK/backup_job.rs"
+expect "control: an eval of a plain string literal outside the named modules is fine" 0 "ok" "$d"
+echo "the isolation probe's exact-path eval exemption (planning's ruling on #380)"
+PROBE="$DESK/isolation_probe.rs"
+probe_fixture() {  # probe_fixture DIR PROBE_BODY [MOD_LINES...]: the probe file, and a lib.rs that declares it
+  local d="$1" body="$2"; shift 2
+  printf '%s\n' "$body" > "$d/$PROBE"
+  printf '%s\n' "$@" >> "$d/$DESK/lib.rs"
+}
+PROBE_BODY='fn eval(w: &W, js: &str) { w.eval_with_callback(js, cb).ok(); }'
+fresh
+probe_fixture "$d" "$PROBE_BODY" '// Runtime isolation probe: debug builds only.' '#[cfg(debug_assertions)]' 'mod isolation_probe;'
+expect "the probe at its exact path, behind cfg(debug_assertions), may eval a script it is handed" 0 "ok" "$d"
+fresh
+probe_fixture "$d" "$PROBE_BODY" '#[cfg(debug_assertions)]' 'pub(crate) mod isolation_probe;'
+expect "...with a visibility on the mod too" 0 "ok" "$d"
+fresh
+printf '%s\n' "$PROBE_BODY" > "$d/$DESK/backup_job.rs"
+printf '%s\n' '#[cfg(debug_assertions)]' 'mod isolation_probe;' >> "$d/$DESK/lib.rs"
+expect "the same file at another path fails" 1 "backup_job.rs:1: evaluates a script that is not a plain string literal" "$d"
+fresh
+probe_fixture "$d" "$PROBE_BODY" 'mod isolation_probe;'
+expect "the mod line without cfg(debug_assertions) lapses the exemption" 1 "past the event fence) (the isolation probe's exemption needs #[cfg(debug_assertions)] directly on" "$d"
+for attr in '#[cfg(not(debug_assertions))]' '#[cfg(test)]' '#[cfg(all(debug_assertions, unix))]' '#[cfg_attr(debug_assertions, allow(dead_code))]'; do
+  fresh
+  probe_fixture "$d" "$PROBE_BODY" "$attr" 'mod isolation_probe;'
+  expect "another attribute does not hold the exemption: $attr" 1 "isolation_probe.rs:1: evaluates a script" "$d"
+done
+fresh
+probe_fixture "$d" "$PROBE_BODY" '#[cfg(debug_assertions)]' '#[allow(dead_code)]' 'mod isolation_probe;'
+expect "cfg must sit directly on the mod: another attribute between lapses it" 1 "isolation_probe.rs:1: evaluates a script" "$d"
+fresh
+probe_fixture "$d" "$PROBE_BODY"
+expect "a probe file nothing declares has no exemption" 1 "isolation_probe.rs:1: evaluates a script" "$d"
+fresh
+probe_fixture "$d" 'fn run(app: &H, n: &str) { app.emit(n, 1).ok(); w.eval(js).ok(); }' '#[cfg(debug_assertions)]' 'mod isolation_probe;'
+expect "the exemption is the eval rule only: a non-literal emit in the probe still fails" 1 "isolation_probe.rs:1: emits an event whose name is not a plain string literal" "$d"
+fresh
+probe_fixture "$d" 'fn go(app: &H) { app.emit("account-changed", 1).ok(); }' '#[cfg(debug_assertions)]' 'mod isolation_probe;'
+event_fixture "$d" 'fn go(app: &H) { app.emit("account-changed", 1).ok(); }'
+expect "...and a probe naming an account event string still fails" 1 "isolation_probe.rs:1: names the account event 'account-changed'" "$d"
+fresh
+probe_fixture "$d" "$PROBE_BODY" '#[cfg(debug_assertions)]' 'mod isolation_probe;'
+event_fixture "$d" 'use crate::isolation_probe;' 'fn go(w: &W) { isolation_probe::eval(w, "x"); }'
+expect "an account module that mentions the probe fails closed" 1 "account/mod.rs:1: names isolation_probe" "$d"
+fresh
+event_fixture "$d" 'fn go() { let isolation_probes = 1; let my_isolation_probe_2 = 2; }'
+expect "control: a longer identifier is not the probe" 0 "ok" "$d"
 echo "Rust outside the named modules"
 fresh
 event_fixture "$d" 'fn go(app: &H) { app.emit("account-changed", 1).ok(); }'

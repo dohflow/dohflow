@@ -499,6 +499,19 @@ ITEM = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?(struct|enum|union)\s+(r#)?(\w+)
 DERIVES_EVENT = re.compile(r"\bderive\s*\([^)]*\bEvent\b")
 MANUAL_EVENT_IMPL = re.compile(r"\bimpl\b[^{;]*\bEvent\s+for\b")
 RENAMED_EVENT_IMPORT = re.compile(r"\bEvent\s+as\s+\w+")
+MANUAL_EVENT_TARGET = re.compile(r"\bimpl\b[^{;]*?\bEvent\s+for\s+&?\s*(?:\w+::)*(\w+)")
+TYPE_ALIAS = re.compile(r"\btype\s+(\w+)\s*(?:<[^=;]*>)?\s*=\s*([^;]*);")
+USE_STATEMENT = re.compile(r"\buse\b[^;]*;")
+USE_RENAME = re.compile(r"\b(\w+)\s+as\s+(\w+)")
+# The one file outside the named modules allowed to evaluate a script it is handed: 0hp6's WebView
+# isolation probe, whose `eval_with_callback(js, ..)` takes the script from its own literal call sites.
+# It exempts the eval rule only (every other rule still applies to the file), and only while lib.rs puts
+# `#[cfg(debug_assertions)]` directly on `mod isolation_probe;`, so it is compiled out of release
+# builds. A named account module may not name it (planning's ruling on #380, recorded on 2bxkg.6).
+EVAL_EXEMPT = f"{DESKTOP}/isolation_probe.rs"
+PROBE_MODULE = re.compile(r"\bisolation_probe\b")
+PROBE_DEBUG_ONLY = re.compile(r"#\s*\[\s*cfg\s*\(\s*debug_assertions\s*\)\s*\]\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+isolation_probe\s*;")
+EVAL_CALL = re.compile(r"(?:\.|::)\s*eval\w*\s*(?:::\s*<[^>]*>\s*)?\(")
 EVENT_NAME_ATTR = re.compile(r'\bevent_name\s*=\s*"((?:[^"\\]|\\.)*)"')
 STRING_LITERAL = re.compile(r'^"((?:[^"\\]|\\.)*)"$')
 
@@ -610,36 +623,54 @@ def attributed_items(code):
     return found
 
 
+def emit_calls(code):
+    """(offset, method, kind, detail) for every emit call in `code`: kind is `raw` (detail is the
+    literal event name, or None when it is not a plain non-empty string literal), `typed` (a typed
+    event's own `emit(&handle)`), or `unreadable` (detail is the argument count)."""
+    calls = []
+    for m in EMIT_CALL.finditer(code):
+        method = m.group(2)
+        raw, index, typed_ok = RAW_EMIT[method]
+        shift = 1 if m.group(1) else 0  # a path-form call carries the receiver as an argument
+        args = split_args(code, m.end())
+        if len(args) == raw + shift:
+            literal = STRING_LITERAL.match(args[index + shift])
+            calls.append((m.start(), method, "raw", literal.group(1) if literal and literal.group(1) else None))
+        elif typed_ok and len(args) == raw - 1 + shift:
+            calls.append((m.start(), method, "typed", None))
+        else:
+            calls.append((m.start(), method, "unreadable", len(args)))
+    return calls
+
+
 def account_event_names(named_rust, report):
     """(event names, typed type names, generated accessor keys) for what the named Rust modules emit.
     A name that cannot be read as a plain string literal, an emit call whose argument count is neither
-    the raw nor the typed form, a typed event whose name cannot be derived, and an `emit` that is
+    the raw nor the typed form, a typed event whose name cannot be derived, a typed emit with no event
+    type of the modules' own to derive it from, a script evaluated in a webview, and an `emit` that is
     passed around instead of called all fail closed, since each could carry account state past the
     fence."""
-    names, idents, accessors = set(), set(), set()
+    names, idents, accessors, typed_sites = set(), set(), set(), []
     for path, text in named_rust:
         code = blank(text, keep_strings=True)
 
         def fail(offset, why):
             report(path, line_of(code, offset), why)
 
-        for m in EMIT_CALL.finditer(code):
-            method = m.group(2)
-            raw, index, typed_ok = RAW_EMIT[method]
-            shift = 1 if m.group(1) else 0  # a path-form call carries the receiver as an argument
-            args = split_args(code, m.end())
-            if len(args) == raw + shift:
-                literal = STRING_LITERAL.match(args[index + shift])
-                if literal and literal.group(1):
-                    names.add(literal.group(1))
+        for offset, method, kind, detail in emit_calls(code):
+            if kind == "raw":
+                if detail:
+                    names.add(detail)
                 else:
-                    fail(m.start(), "a named account module emits an event whose name is not a plain string literal (it cannot be fenced)")
-            elif typed_ok and len(args) == raw - 1 + shift:
-                continue  # a typed event's own `emit(&handle)`; its name is derived from the type
+                    fail(offset, "a named account module emits an event whose name is not a plain string literal (it cannot be fenced)")
+            elif kind == "typed":
+                typed_sites.append((path, line_of(code, offset)))  # its type is checked once all are read
             else:
-                fail(m.start(), f"a named account module calls {method} with {len(args)} arguments, which is neither the raw nor the typed form (it cannot be fenced)")
+                fail(offset, f"a named account module calls {method} with {detail} arguments, which is neither the raw nor the typed form (it cannot be fenced)")
         for m in EMIT_REFERENCE.finditer(code):
             fail(m.start(), "a named account module refers to an emit method without calling it (the event it emits cannot be fenced)")
+        for m in EVAL_CALL.finditer(code):
+            fail(m.start(), "a named account module evaluates script in a webview (an event dispatched that way cannot be fenced)")
         for m in MANUAL_EVENT_IMPL.finditer(code):
             fail(m.start(), "a named account module implements Event by hand (derive it so the event name can be fenced)")
         for m in RENAMED_EVENT_IMPORT.finditer(code):
@@ -658,7 +689,84 @@ def account_event_names(named_rust, report):
             names.add(name)
             idents.add(ident)
             accessors.add(lower_camel(name))
+    if not idents:
+        for path, line in typed_sites:
+            report(path, line, "a named account module sends a typed event but defines no event type of its own (a type from elsewhere cannot be fenced)")
     return sorted(names), sorted(idents), sorted(accessors)
+
+
+def mention_pattern(words):
+    return re.compile(r"\b(?:" + "|".join(re.escape(w) for w in sorted(words)) + r")\b")
+
+
+def event_types_outside(outside):
+    """The names of the event types defined outside the named modules, `outside` being (path, code)
+    pairs: every item that derives or hand-implements `Event`, and every alias of one (a `type`
+    alias, or a `use .. as ..` rename), to a fixed point."""
+    members = set()
+    for _path, code in outside:
+        for attrs, _kind, _raw, ident, _offset in attributed_items(code):
+            if DERIVES_EVENT.search(attrs):
+                members.add(ident)
+        members.update(m.group(1) for m in MANUAL_EVENT_TARGET.finditer(code))
+    grown = bool(members)
+    while grown:
+        grown = False
+        pattern = mention_pattern(members)
+        for _path, code in outside:
+            for m in TYPE_ALIAS.finditer(code):
+                if m.group(1) not in members and pattern.search(m.group(2)):
+                    members.add(m.group(1))
+                    grown = True
+            for use in USE_STATEMENT.finditer(code):
+                for rename in USE_RENAME.finditer(use.group(0)):
+                    if rename.group(1) in members and rename.group(2) not in members:
+                        members.add(rename.group(2))
+                        grown = True
+    return members
+
+
+def check_named_event_mentions(named_rust, members, report):
+    """A named module may not name an event type defined elsewhere: the scan derives an event's name
+    from the type, so an event it cannot read the type of cannot be fenced."""
+    if not members:
+        return
+    pattern = mention_pattern(members)
+    for path, text in named_rust:
+        code = blank(text, keep_strings=True)
+        for m in pattern.finditer(code):
+            report(path, line_of(code, m.start()), f"names the event type {m.group(0)!r}, which is defined outside the named account modules (define an account event inside them so it can be fenced)")
+
+
+def check_desktop_emits(path, code, report):
+    """Every emit in desktop Rust outside the named modules must be one the fence can read: a raw emit
+    with a non-plain-literal name, or a call whose argument count is neither the raw nor the typed
+    form, could send an account event from a helper, past the name fence. The desktop has none
+    today. A literal-named raw emit is fine (the account names are fenced as strings), and so is a
+    typed emit (its type is fenced by name where it is defined or named)."""
+    for offset, method, kind, detail in emit_calls(code):
+        if kind == "raw" and not detail:
+            report(path, line_of(code, offset), "emits an event whose name is not a plain string literal (an account event could be sent through it, past the event fence)")
+        elif kind == "unreadable":
+            report(path, line_of(code, offset), f"calls {method} with {detail} arguments, which is neither the raw nor the typed form (an account event could be sent through it, past the event fence)")
+
+
+def check_desktop_evals(path, code, report, hint=""):
+    """A script evaluated in a webview can dispatch a DOM event, which no emit fence sees. Outside the
+    named modules (where any eval fails) the script must be a plain string literal."""
+    for m in EVAL_CALL.finditer(code):
+        shift = 1 if m.group(0).startswith("::") else 0  # `Webview::eval(&w, js)` carries the receiver
+        args = split_args(code, m.end())
+        if len(args) <= shift or not STRING_LITERAL.match(args[shift]):
+            report(path, line_of(code, m.start()), "evaluates a script that is not a plain string literal (an account event could be dispatched through it, past the event fence)" + hint)
+
+
+def check_named_probe_mentions(named_rust, report):
+    """A named account module may not name the isolation probe, whose eval is exempt."""
+    for path, text in named_rust:
+        code = blank(text, keep_strings=True)
+        for m in PROBE_MODULE.finditer(code):
+            report(path, line_of(code, m.start()), "names isolation_probe, whose eval is exempt from the event fence (an account module has no business with the probe)")
 
 
 def check_ts_events(path, code, names, idents, accessors, report):
@@ -689,6 +797,11 @@ def check_broad(root, report):
             named_rust.append((path, read(root, path)))
     command_names = account_command_names(named_rust)
     event_names, event_types, event_accessors = account_event_names(named_rust, report)
+    outside_rust = [(p, blank(read(root, p), keep_strings=True)) for p, k, _w in files if k == "rust" and not under(p, ACCOUNT_MODULES)]
+    check_named_event_mentions(named_rust, event_types_outside(outside_rust), report)
+    check_named_probe_mentions(named_rust, report)
+    lib_code = next((code for p, code in outside_rust if p == REGISTRATION_FILE), "")
+    probe_exempt = EVAL_EXEMPT if PROBE_DEBUG_ONLY.search(lib_code) else None
     for path, kind, where in files:
         if under(path, ACCOUNT_MODULES):
             continue
@@ -708,6 +821,10 @@ def check_broad(root, report):
         elif kind == "rust" and where == "desktop":
             check_appstate_methods(path, code, report)
             check_rust_event_strings(path, code, event_names, report)
+            check_desktop_emits(path, code, report)
+            if path != probe_exempt:
+                hint = " (the isolation probe's exemption needs #[cfg(debug_assertions)] directly on `mod isolation_probe;` in lib.rs)" if path == EVAL_EXEMPT else ""
+                check_desktop_evals(path, code, report, hint)
         exempt = registration_spans(code) if path == REGISTRATION_FILE else []
         for pattern in patterns:
             for m in pattern.finditer(code):
