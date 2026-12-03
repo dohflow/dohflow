@@ -1,0 +1,20 @@
+[package]
+name = "platform-client"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "The one place the app builds requests to the DohFlow account service (personal-cfo-2bxkg.6, ADR 0066-A): sign-in begin and poll, sign-out, the account and household read, the plan, the device list and the waitlist status. A compiled-in pinned host with no override, a Transport seam so every test runs on a capturing fake, secrets that print as nothing, and no dependency on the vault, the kernel or the shell."
+
+# Modeled on simplefin-adapter (ADR 0060): all HTTP goes through the Transport trait, and
+# `ureq` (blocking, rustls) is the sole real transport. LEAK RULES: a session token, a poll
+# token and a sign-in code are never in a URL, an error, a Debug string or a log line, and the
+# local household, member and vault ids are not in this crate's vocabulary at all (AC8).
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+ureq = { workspace = true }
+zeroize = { workspace = true }
