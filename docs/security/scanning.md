@@ -84,8 +84,13 @@ leaves an allowance stale, can turn the scan red with no code change. Owner deci
   an explicit "no dependency change" notice, and the job still succeeds. The check
   name does not change.
 - **Always, on every change:** secrets scanning (gitleaks), the real-value scan, the
-  ADR tier check, and the license scans (cargo deny, the frontend license script).
-  None of them reads the advisory database.
+  ADR tier check, the license scans (cargo deny, the frontend license script), and the
+  curve25519-dalek backend guard (`scripts/check-dalek-backend.py`, personal-cfo-7ie.23). The
+  guard is the condition of the dated RUSTSEC-2026-0620 exception in
+  `scripts/cargo-audit.py`: it fails if `rust-toolchain.toml` leaves stable, if a Cargo
+  config, workflow, build script, `package.json` or script under `scripts/` sets the
+  bootstrap escape hatch or a dalek backend cfg, or if curve25519-dalek resolves outside
+  4.1.x and 5.1.0 or later. None of these reads the advisory database.
 - **On every push to `main`, on schedule and on manual dispatch** the advisory scans
   run in full, so a red advisory still turns `main` red and raises the
   `ci-main-red` alert.

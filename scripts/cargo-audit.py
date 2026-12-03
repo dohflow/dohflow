@@ -26,7 +26,7 @@ import sys
 LOCKFILES = [None, "apps/desktop/src-tauri/Cargo.lock"]  # None = the root workspace
 
 # (advisory id, crate, version) -> reason. Every entry carries an expiry and the bead that
-# removes it. An exception is NEVER matched by advisory id alone. There are none today.
+# removes it. An exception is NEVER matched by advisory id alone. There is one today.
 #
 # History: RUSTSEC-2026-0459 on libsqlite3-sys 0.38.2 (SQLite before 3.54.0 can return
 # uninitialized page-cache memory when it opens a database beside a -wal whose page size differs;
@@ -35,13 +35,43 @@ LOCKFILES = [None, "apps/desktop/src-tauri/Cargo.lock"]  # None = the root works
 # lockfile matches any more; the script then failed as designed ("matches nothing") and the entry
 # was removed. The WAL header guard (crates/db-worker/src/wal_guard.rs) stays.
 #
+# RUSTSEC-2026-0620 on curve25519-dalek 4.1.3 (personal-cfo-7ie.23, GitHub issue #368): the
+# AVX-512 backend gives wrong scalar-multiplication output on x86_64. On 4.1.x that backend is
+# selected only when the crate is compiled with a nightly compiler (the advisory lists compiling
+# on stable as the workaround); Apple Silicon and iPhone builds are aarch64 and cannot be affected.
+# The patched crate (5.1.0 or later) needs the RustCrypto generation move (personal-cfo-7ie.22).
+# scripts/check-dalek-backend.py is what keeps the exception true: it fails CI if the toolchain
+# leaves stable, if a build sets RUSTC_BOOTSTRAP or a curve25519_dalek_backend cfg, or if
+# curve25519-dalek resolves outside 4.1.x and 5.1.0 or later. The exception expires 2027-01-15; at
+# expiry it goes back to the owner, it is never silently extended.
+#
 # History: RUSTSEC-2026-0381 on webpki-roots 0.26.11 (a re-export shim of the fixed
 # webpki-roots 1.0.10; owner decision 2026-10-20, personal-cfo-md8h2.13) was allowed here until
 # the advisory database stopped flagging the shim (2026-10-21); the script then failed as
 # designed ("matches nothing") and the entry was removed. personal-cfo-pxi.23 (ureq 2 -> 3)
 # still drops the shim itself. To add an exception, give it all of: id, crate, version,
 # expires (YYYY-MM-DD), removed_by (a bead), decision, reason.
-EXCEPTIONS = []
+EXCEPTIONS = [
+    {
+        "id": "RUSTSEC-2026-0620",
+        "crate": "curve25519-dalek",
+        "version": "4.1.3",
+        "expires": "2027-01-15",
+        "removed_by": "personal-cfo-7ie.22",
+        "decision": (
+            "Owner decision 2026-12-02, recorded by 05-decisions on personal-cfo-7ie (the 2026-12-02 "
+            "note), answering planning's plan for the exception: \"planning's plan for the exception, "
+            "approve until jan 15\"."
+        ),
+        "reason": (
+            "On curve25519-dalek 4.1.x the affected AVX-512 backend is selected only under a nightly "
+            "compiler. rust-toolchain.toml pins stable, and scripts/check-dalek-backend.py fails CI if "
+            "the toolchain leaves stable, if RUSTC_BOOTSTRAP or a curve25519_dalek_backend cfg is set "
+            "anywhere, or if the crate resolves outside 4.1.x and 5.1.0 or later. The patched crate "
+            "needs the RustCrypto generation move (personal-cfo-7ie.22)."
+        ),
+    },
+]
 
 
 def run_audit(lockfile):
