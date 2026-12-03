@@ -42,6 +42,8 @@ describe("generated IPC bindings", () => {
         "acceptLowConfidenceCategories",
         "importStagedAnyway",
         "skipStagedTransaction",
+        "answerRestoreQuestion",
+        "settleAnsweredRestoreQuestion",
         "snoozeInboxItem",
         "dismissInboxItem",
         "dismissRecurringSuggestion",
