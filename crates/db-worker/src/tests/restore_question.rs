@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use core_ledger::{AccountId, SourceBatchId, SourceRecordId, TagId, TransactionId};
 use core_money::{Currency, Money};
 use sync_core::snapshot::verify;
@@ -1129,7 +1128,7 @@ fn the_interim_repoint_picks_the_lowest_ledger_id_and_ignores_what_is_not_this_f
                 transaction_id: TransactionId::from_uuid(unlinked.ledger_id(&worker, 1)),
                 account_id: account,
                 amount: Money::new(-700, Currency::Usd),
-                occurred_at: DateTime::<Utc>::from(when()),
+                occurred_at: when(),
             },
         )
         .unwrap();

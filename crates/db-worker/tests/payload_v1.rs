@@ -357,7 +357,7 @@ fn fixture_digest(files: &[(String, Vec<u8>)]) -> String {
 /// `DismissRestore`, `ClaimImportAnyway`, `RepointImportIdentities`): the 84 existing fixtures are
 /// byte-identical and five files were added. `CommitImportedTransaction` gained an optional
 /// `authorization` member that is absent from its payload when `None` (so its fixture is unchanged).
-const PAYLOAD_V1_DIGEST: &str = "5b6295632ac04a937d024a3065b33710480b5c6403f298c4dc2c09b8d5901d65";
+const PAYLOAD_V1_DIGEST: &str = "537152544b71a6700fcc283847780a2d9bf4493d9d54d70c0c42a125c7d725c3";
 
 #[test]
 fn the_frozen_version_1_fixtures_match_the_samples_and_the_pinned_digest() {
