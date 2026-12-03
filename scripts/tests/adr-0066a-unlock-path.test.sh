@@ -427,7 +427,7 @@ expect "the named command file is held to it too" 1 "ipc/account_commands.rs:1: 
 echo "a named module defines no macro, and nothing outside reaches it with an attribute or an include"
 for body in '#[macro_export] macro_rules! member_now { () => { $crate::account::current().is_some() } }' \
             'macro_rules! local_only { () => { 1 } }' '#[macro_use] mod helpers;' 'macro_rules! add { ($t:ty) => { impl $t { fn account(&self) {} } } }' \
-            'pub macro member_now() { 1 }'; do
+            'pub macro member_now() { 1 }' '#[macro_export] pub use inner::member_now;'; do
   fresh
   named "$d" 'pub struct Card;' "$body"
   expect "named module macro: $body" 1 "account/mod.rs:2: a named account module may not define or export a macro" "$d"
@@ -482,6 +482,62 @@ s = open(p).read().replace("            ipc::commands::list_accounts,", "       
 open(p, "w").write(s)
 PY
 expect "bare account_commands entries in the registration list stay allowed" 0 "ok" "$d"
+
+echo "a TypeScript screen may not call an account command (04c's X8, derived from account_commands.rs)"
+commands_file() {  # commands_file DIR: a command file with three commands and a helper
+  mkdir -p "$1/$DESK/ipc"
+  cat > "$1/$DESK/ipc/account_commands.rs" <<'RS'
+#[tauri::command]
+#[specta::specta]
+pub fn account_card_get(state: State<X>) -> Y { todo!() }
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn account_sign_in_begin(email: String) -> Z { todo!() }
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn account_sign_out() {}
+
+pub fn account_card_impl() {}
+RS
+}
+for line in "const c = await commands.accountCardGet();" "const c = await commands.accountSignInBegin(email);" "await commands.accountSignOut();" \
+            "const f = commands['accountCardGet'];" 'const c = await invoke("account_card_get");' "const { accountSignOut } = commands;" \
+            "const names = [\"account_sign_in_begin\"];"; do
+  fresh
+  commands_file "$d"
+  mkdir -p "$d/apps/desktop/src/backup"
+  printf '%s\n' 'import { commands } from "../bindings";' "$line" > "$d/apps/desktop/src/backup/probe.ts"
+  expect "ts screen: $line" 1 "backup/probe.ts:2: references the account command" "$d"
+done
+fresh
+commands_file "$d"
+mkdir -p "$d/apps/desktop/src/backup" "$d/apps/desktop/src/account"
+printf '%s\n' 'import { commands } from "../bindings";' 'export const a = commands.accountCardGet; export const b = "accountCardGetter"; export const c = myaccountCardGet;' \
+  'export const d = accountCardGetAll; export const e = commands.vaultStatus(); export const f = account_card_impl;' > "$d/apps/desktop/src/backup/probe.ts"
+sed -i.bak '2s/export const a = commands.accountCardGet; //' "$d/apps/desktop/src/backup/probe.ts" && unlink "$d/apps/desktop/src/backup/probe.ts.bak"
+expect "ts: a longer identifier, a different command and a Rust helper name are not the command" 0 "ok" "$d"
+printf '%s\n' 'import { commands } from "../bindings";' 'export const a = commands.accountCardGet();' 'export const b = commands.accountSignOut();' > "$d/apps/desktop/src/account/card.tsx"
+expect "ts: the named account directory may call them" 0 "ok" "$d"
+printf '%s\n' 'export const a = commands.accountCardGet; export const n = "account_card_get";' > "$d/apps/desktop/src/bindings.ts"
+expect "ts: the generated bindings.ts still declares them" 0 "ok" "$d"
+fresh
+printf '%s\n' 'const c = await commands.accountCardGet();' > "$d/apps/desktop/src/main.ts"
+expect "ts: with no account command file there is nothing to fence" 0 "ok" "$d"
+fresh
+commands_file "$d"
+printf '%s\n' '// accountCardGet is not called here' '/* commands.accountSignOut */' >> "$d/apps/desktop/src/main.ts"
+expect "ts: a command name in a comment passes" 0 "ok" "$d"
+fresh
+mkdir -p "$d/$DESK/account"
+printf '%s\n' '#[tauri::command]' 'pub fn account_in_the_module_dir() {}' > "$d/$DESK/account/mod.rs"
+printf '%s\n' 'const c = commands.accountInTheModuleDir();' > "$d/apps/desktop/src/main.ts"
+expect "ts: a command defined anywhere in the named Rust modules is fenced" 1 "references the account command 'accountInTheModuleDir'" "$d"
+fresh
+mkdir -p "$d/$DESK/ipc"
+printf '%s\n' '#[tauri::command] pub fn account_one() {}' '#[cfg(test)] fn account_two() {}' '// #[tauri::command] pub fn account_three() {}' '/* #[tauri::command] pub fn account_four() {} */' > "$d/$DESK/ipc/account_commands.rs"
+printf '%s\n' 'const a = accountTwo; const b = accountThree; const c = accountFour;' > "$d/apps/desktop/src/main.ts"
+expect "ts: only real command functions are fenced, not a comment's or a plain fn" 0 "ok" "$d"
 
 echo "TypeScript is held to the same rule"
 for tok in "import { PlatformClient } from 'platform-client';" 'const s = accountState();' 'const w = waitlistStatus();' 'const p = planPhase;' \

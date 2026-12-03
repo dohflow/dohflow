@@ -445,13 +445,49 @@ def check_ts_imports(path, code, report):
             report(path, line_of(code, m.start()), f"imports {spec!r} from the named account directory (only a listed importer may)")
 
 
+COMMAND_FN = re.compile(
+    r"#\s*\[\s*(?:tauri\s*::\s*)?command\b[^\]]*\]"
+    r"(?:\s*#\s*\[[^\]]*\])*"
+    r"\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)"
+)
+
+
+def camel(name):
+    """tauri-specta's generated spelling of a command: `account_card_get` -> `accountCardGet`."""
+    first, *rest = name.split("_")
+    return first + "".join(part[:1].upper() + part[1:] for part in rest)
+
+
+def account_command_names(named_rust):
+    """The snake_case names of the `#[tauri::command]` functions the named Rust modules define,
+    derived from the source so a new account command is fenced the moment it is written."""
+    names = set()
+    for _path, text in named_rust:
+        names.update(m.group(1) for m in COMMAND_FN.finditer(blank(text, keep_strings=True)))
+    return sorted(names)
+
+
+def check_ts_commands(path, code, names, report):
+    """A TypeScript reference to an account command, by its generated name or its invoke name, fails
+    outside the named directories and the importer list (a screen that gates on the account would
+    otherwise make a local feature change with account state)."""
+    if not names or path in TS_ACCOUNT_IMPORTERS:
+        return
+    pattern = re.compile(r"\b(?:" + "|".join(re.escape(x) for n in names for x in {camel(n), n}) + r")\b")
+    for m in pattern.finditer(code):
+        report(path, line_of(code, m.start()), f"references the account command {m.group(0)!r} outside the named account directories (only a listed importer may)")
+
+
 def check_broad(root, report):
     """Default-deny: account code only in the named account modules."""
     named_rust = []
-    for path, kind, where in broad_files(root):
+    files = list(broad_files(root))
+    for path, kind, _where in files:
+        if kind == "rust" and under(path, ACCOUNT_MODULES):
+            named_rust.append((path, read(root, path)))
+    command_names = account_command_names(named_rust)
+    for path, kind, where in files:
         if under(path, ACCOUNT_MODULES):
-            if kind == "rust":
-                named_rust.append((path, read(root, path)))
             continue
         text = read(root, path)
         if kind == "ts":
@@ -464,6 +500,7 @@ def check_broad(root, report):
                 patterns.append(DESKTOP_FORBIDDEN)
         if kind == "ts":
             check_ts_imports(path, code, report)
+            check_ts_commands(path, code, command_names, report)
         elif kind == "rust" and where == "desktop":
             check_appstate_methods(path, code, report)
         exempt = registration_spans(code) if path == REGISTRATION_FILE else []
