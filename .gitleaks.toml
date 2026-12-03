@@ -55,9 +55,11 @@ regexes = [
   '''fc9bee5ab472d6afc355b6f6e943f0877b7bc3799b9e9e8836a106bc89e21f8c''',
   # The frozen synthetic corpus written by the pre-7ie.22 RustCrypto generation
   # (crates/vault-crypto/tests/fixtures/rustcrypto-old/corpus.json, personal-cfo-7ie.22).
-  # Every key and ciphertext in it is derived from patterned test seeds and is known-answer
-  # material, never a credential. Exact values only; the file is frozen (its hash is pinned
-  # in old_stack_corpus.rs), so this list changes only if the corpus is deliberately recaptured:
+  # The keys, nonces and ciphertexts in it are random values the old stack generated once for
+  # this synthetic corpus; they protect no real vault, account or credential. (Only the vault
+  # and device ids and the passphrase are patterned.) Exact values only; the file is frozen
+  # (its hash is pinned in old_stack_corpus.rs), so this list changes only if the corpus is
+  # deliberately recaptured:
   #   gitleaks detect --config .gitleaks.toml --no-banner
   '''7ef3d704262f934ae8278b04af0a40784ec9c868c077cc14276867c7b1db63219a3fc9db8d8cd571a7f28dcce4c8e957''',
   '''80dd5dec710ca0604a955766ac6b7aeac0dc11fc36b3b9205d52bb948fd82a8b''',

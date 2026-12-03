@@ -217,7 +217,12 @@ fn sha256_file(path: &Path) -> Result<String, KernelError> {
     let mut hasher = Sha256::new();
     let mut buf = [0_u8; 65536];
     loop {
-        let n = std::io::Read::read(&mut file, &mut buf).map_err(io("hashing rekey file"))?;
+        // Retry an interrupted read, as `io::copy` did before the sha2 0.11 move.
+        let n = match std::io::Read::read(&mut file, &mut buf) {
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(io("hashing rekey file")(error)),
+        };
         if n == 0 {
             break;
         }
