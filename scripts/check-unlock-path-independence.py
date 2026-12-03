@@ -123,6 +123,9 @@ BROAD_FORBIDDEN = re.compile(
 # the account field of the managed state.
 DESKTOP_FORBIDDEN = re.compile(
     r"\baccount_commands\b"
+    r"|#\s*\[\s*macro_use\b"
+    r"|#\s*\[\s*path\s*=\s*\"[^\"]*\baccount\b"
+    r"|\binclude(?:_str|_bytes)?!\s*\([^)]*\baccount\b"
     r"|\bmod\s+account\b(?!_)"
     r"|\baccount\s*::"
     r"|\b(?:crate|super|self)\s*::\s*(?:\{[^}]*)?\baccount\b(?!_)"
@@ -345,7 +348,11 @@ def broad_files(root):
                         yield path, "ts", "desktop"
 
 
-TYPE_DEF = re.compile(r"\b(?:struct|enum|union|type|trait)\s+([A-Za-z_]\w*)")
+# What a named module DEFINES. A `type` alias is deliberately not here: `type Shared = AppState;` then
+# `impl Shared { ... }` would add a method to AppState under another name.
+TYPE_DEF = re.compile(r"\b(?:struct|enum|union|trait)\s+([A-Za-z_]\w*)")
+# Macros are how a named module could hand unlock code a call with no name to scan for.
+MACRO_IN_NAMED = re.compile(r"\bmacro_rules\b|#\s*\[\s*macro_(?:export|use)\b|\bmacro\s+\w+\s*[({]")
 TS_SPECIFIER = re.compile(r"""(['"])(\.\.?(?:/[^'"\n]*)?|@/[^'"\n]*|src/[^'"\n]*)\1""")
 TS_NAMED_DIRS = [m for m in ACCOUNT_MODULES if m.startswith(DESKTOP_TS + "/")]
 # Files outside the named TypeScript directories that may import from them. EMPTY today: the account
@@ -403,6 +410,8 @@ def check_named_rust(files, report):
     codes = {path: blank(text, keep_strings=True) for path, text in files}
     local = {m.group(1) for code in codes.values() for m in TYPE_DEF.finditer(code)}
     for path, code in codes.items():
+        for m in MACRO_IN_NAMED.finditer(code):
+            report(path, line_of(code, m.start()), "a named account module may not define or export a macro (a macro reaches account code with no name to scan for)")
         for target, start, _ in impl_blocks(code):
             segments = [x for x in target.split("::") if x]
             pathed = len(segments) > 1 and segments[0] != "self"

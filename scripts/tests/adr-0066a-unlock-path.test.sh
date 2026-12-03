@@ -397,14 +397,17 @@ for body in 'impl AppState { pub fn account(&self) {} }' 'impl crate::state::App
             'struct Card; impl<T> Marker for T {}' 'struct Card; impl std::fmt::Display for crate::x::Other {}' \
             'struct Card; impl Tr for Vec<Card> {}' 'struct Card; impl Tr for &Kernel {}' 'struct Card; impl Tr for Box<dyn Kernel> {}' \
             'struct Card; impl Tr for crate::account::Other {}' 'unsafe impl Send for AppState {}' \
-            'struct AppState; impl crate::state::AppState {}' 'struct Card; impl crate::elsewhere::Card {}'; do
+            'struct AppState; impl crate::state::AppState {}' 'struct Card; impl crate::elsewhere::Card {}' \
+            'struct Card; pub type Shared = crate::state::AppState; impl Shared { pub fn account(&self) -> Card { Card } }' \
+            'struct Card; use crate::state::AppState as Shared; impl Shared { pub fn account(&self) {} }' \
+            'pub type Shared = AppState; trait Ext { fn account(&self); } impl Ext for Shared { fn account(&self) {} }'; do
   fresh
   named "$d" "$body"
   expect "named module: $body" 1 "account/mod.rs:1: impl on" "$d"
 done
 for body in 'pub struct Card; impl Card { pub fn new() -> Self { Card } }' 'struct Card; impl Default for Card { fn default() -> Self { Card } }' \
             'struct Card; impl Tr for &Card {} impl Tr for &mut Card {} impl<T> Tr2<T> for Card {}' 'struct Card; #[cfg(test)] impl Card {}' \
-            'struct Card; unsafe impl Send for Card {}' 'struct Card; impl self::Card {}' 'enum E { A } impl E {}' 'type Alias = u8; trait T {} impl T for Alias {}' \
+            'struct Card; unsafe impl Send for Card {}' 'struct Card; impl self::Card {}' 'enum E { A } impl E {}' \
             'struct Card; fn make() -> impl Iterator<Item = Card> { std::iter::empty() }' 'struct Card; fn take(x: impl Fn(Card)) {}' \
             'struct Card; impl<T: Clone> Wrapper<T> for Card where T: Send { }' 'struct Card<T>(T); impl<T> Card<T> { fn get(&self) {} }'; do
   fresh
@@ -420,6 +423,26 @@ fresh
 mkdir -p "$d/$DESK/account" "$d/$DESK/ipc"
 printf '%s\n' 'impl Unknown {}' > "$d/$DESK/ipc/account_commands.rs"
 expect "the named command file is held to it too" 1 "ipc/account_commands.rs:1: impl on 'Unknown'" "$d"
+
+echo "a named module defines no macro, and nothing outside reaches it with an attribute or an include"
+for body in '#[macro_export] macro_rules! member_now { () => { $crate::account::current().is_some() } }' \
+            'macro_rules! local_only { () => { 1 } }' '#[macro_use] mod helpers;' 'macro_rules! add { ($t:ty) => { impl $t { fn account(&self) {} } } }' \
+            'pub macro member_now() { 1 }'; do
+  fresh
+  named "$d" 'pub struct Card;' "$body"
+  expect "named module macro: $body" 1 "account/mod.rs:2: a named account module may not define or export a macro" "$d"
+done
+fresh
+named "$d" 'pub struct Card;' 'pub type Out = Result<Card, u8>;' 'fn macro_rules_are_not_here() {}'
+expect "a type alias of a local or std type, and a name that merely contains the word, are fine" 0 "ok" "$d"
+for line in '#[macro_use] mod x;' '#[path = "account/mod.rs"] mod y;' '#[path = "../account/mod.rs"] mod z;' 'include!("account/part.rs");' 'include_str!("../account/x.txt");'; do
+  fresh
+  printf '%s\n' "$line" > "$d/$DESK/backup_job.rs"
+  expect "outside the named modules: $line" 1 "backup_job.rs:1" "$d"
+done
+fresh
+printf '%s\n' '#[path = "support/capability_audit.rs"] mod audit;' 'include!("generated/table.rs");' > "$d/$DESK/backup_job.rs"
+expect "a path attribute or include that names no account file is fine" 0 "ok" "$d"
 
 echo "outside the named modules AppState has no account method, and the command module has one declaration"
 for m in 'fn account(&self) {}' 'pub fn account_state_ref(&self) {}' 'pub(crate) fn account_card(&self) {}'; do
