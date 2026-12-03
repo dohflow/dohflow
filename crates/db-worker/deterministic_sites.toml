@@ -50,6 +50,12 @@ bead = "personal-cfo-0g528.3"
 note = "The identity a CommitImportedTransaction claims for its row: the id is the components' derived id (ADR 0013-A sections 9 and 12), the components are the row's own (the source record and its batch, class 1b), a provider row's ledger id is its derived id and a file row's is the id of its batch and ordinal. Every check reads the payload and class-1 and class-1b state only; what import_identities holds decides the outcome (a no-op, a recorded revision or conflict) and never raises."
 
 [[site]]
+module = "apply/restore_question.rs"
+statements = 1
+bead = "personal-cfo-0g528.3"
+note = "The restore question and its five commands (RaiseRestoreQuestion, ConfirmRestore, DismissRestore, ClaimImportAnyway, RepointImportIdentities). A verdict is a malformed file fingerprint, a question id that is not the file's derived id (a content id of the decoded fingerprint), a generation of zero, or a claim whose record is in no file batch or whose batch carries another file's fingerprint: every one reads the payload and the class-1b source record and batch only. Whether a question is there, pending and at the carried generation decides the effect and never raises (a stale, unknown or already answered question is a no-op), and so does everything the raise, the restore and the repoint read from class-1 identity, transaction and provenance rows."
+
+[[site]]
 module = "apply/mod.rs"
 statements = 1
 bead = "personal-cfo-g3m.26"

@@ -21,13 +21,14 @@ use crate::{
 };
 
 const CONNECTION: u128 = 0x0198_c2c1_5f0a_7c3d_8a4e_9b1d_0000_0c01;
-const FINGERPRINT: &str = "sha256:2c30d6d4f9c6954bfc4f2e31460da5660e8d4aa9d893b6228eddc467516a6830";
+pub(super) const FINGERPRINT: &str =
+    "sha256:2c30d6d4f9c6954bfc4f2e31460da5660e8d4aa9d893b6228eddc467516a6830";
 
-fn when() -> DateTime<Utc> {
+pub(super) fn when() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 3, 4, 12, 0, 0).unwrap()
 }
 
-fn key(worker: &DbWorker) -> core_ids::DerivedIdKey {
+pub(super) fn key(worker: &DbWorker) -> core_ids::DerivedIdKey {
     core_ids::DerivedIdKey::for_vault(&worker.vault_id().unwrap())
 }
 
@@ -140,6 +141,7 @@ fn provider_row_posted(
                 provider_txn_id: txn.to_owned(),
             },
         }),
+        authorization: None,
     };
     (staged, commit)
 }
@@ -193,11 +195,12 @@ fn file_row_at(
                 row_ordinal: ordinal,
             },
         }),
+        authorization: None,
     };
     (batch, commit)
 }
 
-fn count(worker: &DbWorker, sql: &str) -> i64 {
+pub(super) fn count(worker: &DbWorker, sql: &str) -> i64 {
     worker
         .read_connection()
         .unwrap()
@@ -205,7 +208,7 @@ fn count(worker: &DbWorker, sql: &str) -> i64 {
         .unwrap()
 }
 
-fn imported_transactions(worker: &DbWorker) -> i64 {
+pub(super) fn imported_transactions(worker: &DbWorker) -> i64 {
     count(
         worker,
         "SELECT COUNT(*) FROM ledger_transactions lt WHERE EXISTS (
@@ -214,7 +217,7 @@ fn imported_transactions(worker: &DbWorker) -> i64 {
     )
 }
 
-fn rejected(result: Result<crate::Outcome, DbError>) -> RejectCode {
+pub(super) fn rejected(result: Result<crate::Outcome, DbError>) -> RejectCode {
     match result {
         Err(DbError::Rejected { code, .. }) => code,
         other => panic!("expected a deterministic rejection, got {other:?}"),
@@ -464,6 +467,7 @@ fn a_claim_that_is_not_its_rows_own_is_refused_and_writes_nothing() {
             category_id: None,
             forced: false,
             identity: Some(identity),
+            authorization: None,
         };
     let own = derived(&connection, "ACT-9", "TXN-1");
     let other_row = derived(&connection, "ACT-9", "TXN-2");
@@ -542,6 +546,7 @@ fn a_claim_that_is_not_its_rows_own_is_refused_and_writes_nothing() {
             category_id: None,
             forced: false,
             identity: Some(claim(own, connection, "ACT-9", "TXN-1")),
+            authorization: None,
         };
         assert_eq!(
             rejected(worker.dispatch(meta(), command)),
@@ -574,6 +579,7 @@ fn a_claim_that_is_not_its_rows_own_is_refused_and_writes_nothing() {
                     row_ordinal: ordinal,
                 },
             }),
+            authorization: None,
         }
     };
     let other = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
@@ -747,7 +753,7 @@ fn a_meeting_that_differs_only_in_its_posted_date_is_a_conflict_for_both_kinds()
     );
 }
 
-fn engine() -> EngineVersion {
+pub(super) fn engine() -> EngineVersion {
     EngineVersion::new("dohflow-engine-1").unwrap()
 }
 

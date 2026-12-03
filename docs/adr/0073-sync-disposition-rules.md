@@ -305,7 +305,12 @@ receives semantic auto-merge treatment.
 | `UpdateBatchState` | Reshape first | reshape to class-1b artifact envelope in SYNC-2c |
 | `CommitStaged` | Never ships | retired; replaced by CommitImportedTransaction, decodable and never produced (Addendum L) |
 | `SkipStaged` | Never ships | never enters an envelope; device-local staging only |
-| `CommitImportedTransaction` | Create | base-dependent: a transaction that already exists is left alone, so a re-delivery and a voided transaction write nothing (Addendum L) |
+| `CommitImportedTransaction` | Create | base-dependent: a transaction that already exists is left alone, so a re-delivery and a voided transaction write nothing; a row whose identity points at a voided transaction commits only under a matching authorization (Addenda L and M) |
+| `RaiseRestoreQuestion` | Base-dependent | auto after re-evaluation: no question opens generation 1, a pending one is left, a resolved one reopens at stored + 1 (apply computes the generation); a no-op while a file row is active or an interim copy stands (Addendum M) |
+| `ConfirmRestore` | Base-dependent | auto iff the question is pending at the carried generation, else an auto no-op; ADR 0074 Addendum J item 9 settles every race by the generation rule (Addendum M) |
+| `DismissRestore` | Base-dependent | auto iff the question is pending at the carried generation, else an auto no-op; ADR 0074 Addendum J item 9 settles every race by the generation rule (Addendum M) |
+| `ClaimImportAnyway` | Base-dependent | auto iff the question is pending at the carried generation, else an auto no-op; ADR 0074 Addendum J item 9 settles every race by the generation rule (Addendum M) |
+| `RepointImportIdentities` | Base-dependent | auto after re-evaluation; apply checks every condition against the base and an identity on an active transaction is not touched (Addendum M) |
 
 ## Consequences
 
@@ -708,3 +713,57 @@ currency other than the account's, a zero amount, a date outside the supported y
 **Engine-version rule.** Once the engine version is pinned (`personal-cfo-32fmp.4`), a change to the checks
 apply makes or to the rows it writes changes what a logged command does and must bump `engine_version`.
 The rule is in the variant's doc comment.
+
+## Addendum M — The restore question's commands (2026-12-03, `personal-cfo-0g528.3`, S3c part 1)
+
+Five commands are added at version 1 for the question a re-uploaded file asks when every committed row of
+it was voided (ADR 0074 Addendum J items 5 and 9): `RaiseRestoreQuestion`, `ConfirmRestore`,
+`DismissRestore`, `ClaimImportAnyway` and `RepointImportIdentities`. That makes **Base-dependent 13** and 89
+appendix rows (**Create 15**, **Set 31**, **Toggle 25**, **Reshape first 3**, **Never ships 2** unchanged).
+The counts of the original text above are not edited: this addendum carries the current ones.
+
+**What the commands carry.** `RaiseRestoreQuestion` carries the file's fingerprint only (apply derives the
+question id and computes the generation, so a re-upload made from a stale view is never a silent no-op).
+`ConfirmRestore` carries the question id, the file's fingerprint and the generation it answers (the
+question row names no file, so apply derives the id from the fingerprint and refuses a mismatch).
+`DismissRestore` carries the question id and the generation. `ClaimImportAnyway` carries the question id,
+the generation and a source record of the claimant's batch (a class-1b reference, so the artifact closure
+delivers the batch ahead of the claim; apply derives the batch from the record and the question id from
+that batch's fingerprint, and refuses a mismatch). `RepointImportIdentities` carries the file's fingerprint.
+`CommitImportedTransaction` gains an optional `authorization` (question id and generation), absent from the
+payload when unset.
+
+**Disposition: Base-dependent, auto, never queue-choose.** Each command's effect is decided by the question
+or identity row in the base it applies to, not by its payload alone. `ConfirmRestore`, `DismissRestore` and
+`ClaimImportAnyway` are **auto iff the question is pending at the carried generation, and otherwise an auto
+no-op**: ADR 0074 Addendum J item 9 already settles every race by the generation rule (a restore or dismiss
+applied between a claim and its rows makes the rows no-ops; two devices that both claim commit only the first
+claimant's batch; a restore that wins makes the claim and every row no-ops), so a command rebased onto a base
+where another device already answered is never a conflict and never a queued choice. `RaiseRestoreQuestion`
+is auto after re-evaluation: it computes its generation from the stored row (no row opens generation 1, a
+pending one is left alone, a resolved one reopens at stored + 1) and does nothing while a file row is active
+or an interim copy stands. `RepointImportIdentities` is auto after re-evaluation: it re-checks every
+condition against the base and leaves an identity that already points at an active transaction alone.
+Malformed input is a deterministic `PayloadInvalid` (a function of the payload and the class-1b record and
+batch only): a malformed fingerprint, a generation of 0, a question id that is not the file's derived id,
+and a claim whose record is in no file batch or whose batch carries another file's fingerprint.
+
+**`CommitImportedTransaction` stays Create.** Its cell gains one clause: a row whose identity points at a
+voided transaction commits only under a matching `authorization`, which the row gate reads from the one
+question row (resolved, `import_anyway`, at that generation, for the row's own batch). Without one it is the
+no-op of a voided identity.
+
+**No silent drop.** A `ConfirmRestore`, `DismissRestore` or `ClaimImportAnyway` that loses its race is an
+applied no-op, so it stays in the operation log with its question id and generation, on the device that
+issued it. A device that held no batch of the file therefore still has the means to show that its answer was
+overtaken: the "answered on another device" state is derived on read from the class-1 question row (its
+`status`, `outcome` and generation) and the device's own losing command in the log (its `rebased_from` when
+it was rebased), with no new column. The commands only make sure the loser stays logged; the file layer
+derives the state and the desktop app renders it, in later parts.
+
+**A claim and its rows.** The issuing device gives a claim and the row commits of its batch one
+`correlation_id`, and each row commit carries the claim's `command_id` as its `causation_id`, so the log reads
+as one action. What no-ops a row after a lost claim is the row gate in apply (above), never the metadata.
+
+**Engine-version rule.** The five commands and the `authorization` member apply under `dohflow-engine-6`
+(vault-format C.13).
