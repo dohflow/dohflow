@@ -150,6 +150,7 @@ variants=(
   LinkBillToLoan UnlinkBillFromLoan SetBillNotLoanPayment
   CreateConnectorConnection UpsertConnectorLink SetConnectorLinkAccount DeleteConnectorConnection
   RecordBalanceAssertion RecordConnectorBalance CommitImportedTransaction
+  RaiseRestoreQuestion ConfirmRestore DismissRestore ClaimImportAnyway RepointImportIdentities
   SetHouseholdName AddHouseholdMember RenameHouseholdMember SetMemberProfile
   TransferPrimary RemoveHouseholdMember RestoreHouseholdMember
 )
@@ -162,7 +163,7 @@ require_text "test parses the ADR table" "$TEST" "fn parse_adr_appendix"
 require_text "test compares every ADR cell" "$TEST" "fn compare_adr_appendix"
 require_text "test proves one-cell drift fails" "$TEST" "adr_appendix_comparison_rejects_one_cell_outcome_drift"
 require_text "test asserts live enum count" "$TEST" "variants.len(),"
-require_text "test pins the current enum count" "$TEST" "        84,"
+require_text "test pins the current enum count" "$TEST" "        89,"
 require_text "test asserts shape counts" "$TEST" "assert_eq!(shape_count(Shape::Create), 15"
 require_text "test rejects unmapped variants" "$TEST" "exactly one disposition row"
 require_text "two-vault toggle strict test" "$TEST" "two_vault_strict_rebase_queues_equal_end_state_toggle_when_touched"

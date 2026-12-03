@@ -852,14 +852,17 @@ const UNEXERCISED: &[(&str, &[&str])] = &[
     ("credit_card_cycles", &["bi", "bu", "bd"]),
     ("credit_card_statements", &["bu", "bd"]),
     ("debt_terms", &["bu", "bd"]),
-    ("dedupe_decisions", &["bu", "bd"]),
+    // Updated by the supersede of a restore, a claimed row and a repoint (it takes `identity_id` off the
+    // identity's previous committed decision); nothing deletes one.
+    ("dedupe_decisions", &["bd"]),
     ("forecast_assumption_events", &["bd"]),
     ("household_members", &["bd"]),
     ("households", &["bi", "bd"]),
-    // No command writes the two import tables yet (personal-cfo-0g528.3, S3b part 1: the schema and
-    // the backfill); the commit rule of part 2 exercises them, and these rows shrink then.
-    ("import_dispositions", &["bi", "bu", "bd"]),
-    ("import_identities", &["bi", "bu", "bd"]),
+    // The commit rule (a new identity, a replaced one) and the restore question's commands insert and
+    // update rows of the two import tables (personal-cfo-0g528.3); nothing deletes one: a void keeps
+    // the identity row, and a question is reopened, never removed.
+    ("import_dispositions", &["bd"]),
+    ("import_identities", &["bd"]),
     // The map is insert-only: a command meets a (role, currency) pair no seed created (a euro
     // account with an opening balance) and inserts it; nothing updates or deletes a row.
     ("system_ledger_accounts", &["bu", "bd"]),
@@ -941,6 +944,7 @@ mod all_variants {
             primary: Some(db_worker::households::primary_member_id(
                 &worker.vault_metadata().unwrap().vault_id,
             )),
+            vault: Some(worker.vault_metadata().unwrap().vault_id),
             ..Runtime::default()
         };
         let mut by_name: std::collections::BTreeMap<&str, WriteCommand> =
@@ -958,7 +962,7 @@ mod all_variants {
             nonempty += usize::from(run_checked(&worker, name, command, &mut exercised));
             checked += 1;
         }
-        assert_eq!(checked, 84, "every variant ran");
+        assert_eq!(checked, 89, "every variant ran");
         assert!(by_name.is_empty());
         assert!(
             nonempty >= 40,

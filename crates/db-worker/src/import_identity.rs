@@ -38,3 +38,16 @@ pub struct ImportIdentityClaim {
     /// The components it derives from.
     pub components: ImportIdentityComponents,
 }
+
+/// The restore question's answer a file row commits under (`personal-cfo-0g528.3`, S3c part 1; ADR
+/// 0074 Addendum J item 9(b)). Only a row of a batch that **claimed** the question carries one. The
+/// row gate in apply reads the one question row of the file: it lets the row commit over a voided
+/// identity only when that row is resolved `import_anyway` at `generation` with the row's own batch
+/// as the claimed one.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RestoreAuthorization {
+    /// The file's question id; apply recomputes it from the claimed fingerprint and refuses another.
+    pub question_id: Uuid,
+    /// The generation the claim answered.
+    pub generation: u32,
+}

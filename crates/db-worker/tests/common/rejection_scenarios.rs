@@ -138,6 +138,7 @@ pub fn imported(n: u128, account_id: AccountId, amount: Money) -> WriteCommand {
         category_id: None,
         forced: false,
         identity: None,
+        authorization: None,
     }
 }
 
@@ -168,6 +169,7 @@ fn claiming(command: WriteCommand, claim: db_worker::ImportIdentityClaim) -> Wri
             category_id,
             forced,
             identity: Some(claim),
+            authorization: None,
         },
         _ => unreachable!("imported builds a CommitImportedTransaction"),
     }
@@ -797,6 +799,7 @@ pub fn scenarios() -> Vec<Step> {
                     category_id,
                     forced,
                     identity: None,
+                    authorization: None,
                 },
                 _ => unreachable!("imported builds a CommitImportedTransaction"),
             },
@@ -830,6 +833,7 @@ pub fn scenarios() -> Vec<Step> {
                     category_id,
                     forced,
                     identity: None,
+                    authorization: None,
                 },
                 _ => unreachable!("imported builds a CommitImportedTransaction"),
             },
@@ -871,6 +875,7 @@ pub fn scenarios() -> Vec<Step> {
                     category_id: Some(category(96)),
                     forced,
                     identity: None,
+                    authorization: None,
                 },
                 _ => unreachable!("imported builds a CommitImportedTransaction"),
             },
@@ -902,6 +907,7 @@ pub fn scenarios() -> Vec<Step> {
                     category_id,
                     forced,
                     identity: None,
+                    authorization: None,
                 },
                 _ => unreachable!("imported builds a CommitImportedTransaction"),
             },
@@ -1083,7 +1089,104 @@ pub fn scenarios() -> Vec<Step> {
             ),
             Reject(PayloadInvalid),
         ),
+        // ---- apply/restore_question.rs (personal-cfo-0g528.3, S3c part 1): an answer is checked
+        // against the file's own question, from the payload and the class-1 and class-1b base alone;
+        // a stale or unknown answer is not a verdict, it is a no-op ----
+        step(
+            "raising the restore question of a malformed file fingerprint",
+            WriteCommand::RaiseRestoreQuestion {
+                file_fingerprint: "sha256:ABC".to_owned(),
+            },
+            Reject(PayloadInvalid),
+        ),
+        step(
+            "restoring under another file's question id",
+            WriteCommand::ConfirmRestore {
+                question_id: u(170),
+                file_fingerprint: FILE_FINGERPRINT.to_owned(),
+                generation: 1,
+            },
+            Reject(PayloadInvalid),
+        ),
+        step(
+            "dismissing generation zero",
+            WriteCommand::DismissRestore {
+                question_id: u(171),
+                generation: 0,
+            },
+            Reject(PayloadInvalid),
+        ),
+        step(
+            "claiming through a record that is in no file batch",
+            WriteCommand::ClaimImportAnyway {
+                question_id: u(172),
+                generation: 1,
+                source_record_id: core_ledger::SourceRecordId::from_uuid(u(173)),
+            },
+            Reject(PayloadInvalid),
+        ),
+        step(
+            "an import commit that carries an authorization and claims no identity",
+            authorized(imported(174, account(1), Money::new(-500, Currency::Usd))),
+            Reject(PayloadInvalid),
+        ),
+        step(
+            "raising the question of a file nothing was imported from is a no-op",
+            WriteCommand::RaiseRestoreQuestion {
+                file_fingerprint: FILE_FINGERPRINT.to_owned(),
+            },
+            Fine,
+        ),
+        step(
+            "dismissing a question that does not exist is a no-op",
+            WriteCommand::DismissRestore {
+                question_id: u(175),
+                generation: 1,
+            },
+            Fine,
+        ),
     ]
+}
+
+/// A well-formed file fingerprint no scenario imports from.
+const FILE_FINGERPRINT: &str =
+    "sha256:00000000000000000000000000000000000000000000000000000000000000aa";
+
+/// `command` with a restore authorization and no identity.
+fn authorized(command: WriteCommand) -> WriteCommand {
+    match command {
+        WriteCommand::CommitImportedTransaction {
+            transaction_id,
+            account_id,
+            source_record_id,
+            occurred_at,
+            amount,
+            counterparty,
+            memo,
+            transaction_date,
+            category_id,
+            forced,
+            identity,
+            ..
+        } => WriteCommand::CommitImportedTransaction {
+            transaction_id,
+            account_id,
+            source_record_id,
+            occurred_at,
+            amount,
+            counterparty,
+            memo,
+            transaction_date,
+            category_id,
+            forced,
+            identity,
+            authorization: Some(db_worker::RestoreAuthorization {
+                question_id: u(176),
+                generation: 1,
+            }),
+        },
+        other => other,
+    }
 }
 
 pub fn set_user_setting(key: &str, value: &str) -> WriteCommand {

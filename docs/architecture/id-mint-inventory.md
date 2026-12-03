@@ -83,6 +83,11 @@ derivation added there are scanned like any other crate.
 | `seed_default_categories` (`lib.rs`), in the vault-creating transaction only, never reached from `apply` | content | `category.seed` | group name, or group name and leaf name (never recomputed to find a row: users rename and move seeded categories) |
 | `apply/ingestion_cmds.rs` retired `apply_commit_staged` provenance link | keyed | `provenance-link` | staged transaction id, relationship |
 | `apply/ingestion_cmds.rs` `apply_commit_imported_transaction` provenance link | content | `import.provenance-link` | the transaction id, relationship |
+| `apply/restore_question.rs` the question id (in `RaiseRestoreQuestion`, `ConfirmRestore`'s and `ClaimImportAnyway`'s checks, and the row gate) | content | `import.restore-question` | the decoded 32-byte file fingerprint (a function of the file alone, so every device names one question) |
+| `apply/restore_question.rs` the question's `import_dispositions` row | content | `import.disposition` | the question id, `restore_question` |
+| `apply/restore_question.rs` `ConfirmRestore`'s copy of a voided transaction | content | `import.restore-copy` | the decoded fingerprint, the ordinal, the generation (independent of the command; a generation is a new set of copies) |
+| `apply/restore_question.rs` a copy's split line | content | `import.restore-split` | the copy id, the original split line id |
+| `apply/restore_question.rs` a copy's provenance link and committed decision | content | `import.provenance-link`, `import.dedupe-decision` | the copy id and relationship, the copy id and `committed` |
 | `apply/household.rs` `SetHouseholdTimezone` audit row (class 3, written once per command: `INSERT OR IGNORE`) | keyed | `audit.household-timezone` | none (the command id is in every keyed id) |
 | `apply/recurring.rs` `apply_dismiss_recurring_suggestion` | none | | the suppression row has a natural key; the affected entity recorded with the command is the command id |
 

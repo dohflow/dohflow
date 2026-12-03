@@ -783,6 +783,7 @@ fn import_commands(account: core_ledger::AccountId) -> Vec<(db_worker::CommandMe
                 category_id: None,
                 forced: false,
                 identity: None,
+                authorization: None,
             },
         ),
     ]

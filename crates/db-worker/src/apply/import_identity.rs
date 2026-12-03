@@ -1,5 +1,6 @@
 //! The commit rule of `CommitImportedTransaction` for a row that claims a cross-device identity
-//! (`personal-cfo-0g528.3`, ADR 0074 Addendum J items 3 and 4; `dohflow-engine-5`).
+//! (`personal-cfo-0g528.3`, ADR 0074 Addendum J items 3, 4 and 9; `dohflow-engine-5`, and `-6` for the
+//! authorization).
 //!
 //! The claim is **checked, never trusted**: apply recomputes the id from the components and refuses a
 //! mismatch, binds the components to the row being committed (the source record and its batch, which
@@ -14,6 +15,7 @@
 //! | Identity present, provider fields differ | nothing is committed; one `provider_revision` disposition is recorded or its detail updated |
 //! | Identity present, file fields differ | nothing is committed; one `file_row_conflict` disposition is recorded |
 //! | The identity's transaction is voided | a no-op; a refresh never resurrects it |
+//! | The identity's transaction is voided, the row carries an `authorization` and the question it names is resolved `import_anyway` at that generation for this row's own batch | the row commits as an ordinary commit and the identity is **replaced** (its transaction and snapshot; the committed decision moves with it) |
 
 use chrono::{DateTime, Utc};
 use core_ids::{DerivedIds, FileFingerprint};
@@ -22,8 +24,10 @@ use core_money::Money;
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
+use crate::apply::restore_question;
 use crate::{
     ingestion, CommandMeta, DbError, ImportIdentityClaim, ImportIdentityComponents, RejectCode,
+    RestoreAuthorization,
 };
 
 /// The audit event recorded when two commits of one identity meet.
@@ -42,6 +46,9 @@ pub(crate) struct NewIdentity {
     id: Uuid,
     components: ImportIdentityComponents,
     snapshot: Snapshot,
+    /// The identity row exists and points at a voided transaction: the commit replaces its
+    /// transaction and snapshot instead of inserting it (an authorized row of a claimed batch).
+    supersede: bool,
 }
 
 impl NewIdentity {
@@ -81,6 +88,46 @@ impl Snapshot {
             provider_description,
         }
     }
+
+    /// The snapshot of a committed import row, read from its class-1 ledger rows: the user's posting
+    /// (its account, signed amount and currency) and the UTC day of the instant it is dated. For a
+    /// file row this is what [`Snapshot::of`] gave when it committed, so a row repointed at an
+    /// existing transaction (a restore's copy, an interim active copy) compares like the row itself.
+    /// `None` when the transaction has no posting on a user account. Provider rows carry the
+    /// record's own description, which is not on the ledger, so this is the file-row derivation.
+    pub(crate) fn of_transaction(
+        tx: &Connection,
+        transaction_id: Uuid,
+    ) -> rusqlite::Result<Option<Self>> {
+        let row: Option<(Uuid, i64, String, String)> = tx
+            .query_row(
+                "SELECT a.id, lp.minor_units, lp.currency, lt.occurred_at
+                   FROM ledger_postings lp
+                   JOIN accounts a ON a.ledger_account_id = lp.ledger_account_id
+                   JOIN ledger_transactions lt ON lt.id = lp.transaction_id
+                  WHERE lp.transaction_id = ?1
+                  ORDER BY a.id LIMIT 1",
+                [transaction_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        Ok(
+            row.and_then(|(account_id, amount_minor, currency, occurred_at)| {
+                let day = DateTime::parse_from_rfc3339(&occurred_at)
+                    .ok()?
+                    .with_timezone(&Utc)
+                    .date_naive()
+                    .to_string();
+                Some(Self {
+                    account_id,
+                    amount_minor,
+                    currency,
+                    posted_date: day,
+                    provider_description: None,
+                })
+            }),
+        )
+    }
 }
 
 /// What `import_identities` holds for an identity: its transaction, its snapshot and whether that
@@ -119,6 +166,12 @@ pub(crate) fn held(tx: &Connection, identity_id: Uuid) -> rusqlite::Result<Optio
 
 fn invalid(message: &str) -> DbError {
     DbError::reject(RejectCode::PayloadInvalid, message.to_owned())
+}
+
+/// The refusal of a restore authorization on a row that claims no identity: it has nothing to be
+/// authorized against.
+pub(crate) fn authorization_without_identity() -> DbError {
+    invalid("a restore authorization needs an import identity")
 }
 
 /// The fields of the claimed row's source record and batch that bind the identity to it.
@@ -163,6 +216,7 @@ pub(crate) fn resolve(
     source_record_id: &SourceRecordId,
     occurred_at: &DateTime<Utc>,
     amount: &Money,
+    authorization: &Option<RestoreAuthorization>,
 ) -> Result<Resolution, DbError> {
     let source = read_source(tx, source_record_id.as_uuid())?;
     let mut provider_snapshot: Option<(String, Option<String>)> = None;
@@ -179,6 +233,9 @@ pub(crate) fn resolve(
                 .map_err(|_| invalid("an import identity component is not a valid provider id"))?;
             if derived != claim.identity_id {
                 return Err(invalid("the import identity does not match its components"));
+            }
+            if authorization.is_some() {
+                return Err(invalid("only a file row may carry a restore authorization"));
             }
             // Only a SimpleFIN transaction has a provider identity (a LunchFlow row has none until its
             // account-key function is verified).
@@ -220,6 +277,15 @@ pub(crate) fn resolve(
             if derived != claim.identity_id {
                 return Err(invalid("the import identity does not match its components"));
             }
+            if let Some(authorization) = authorization {
+                // The question id is derived from the file, so an authorization cannot name another
+                // file's question.
+                if authorization.question_id != restore_question::question_id(ids, &fingerprint)? {
+                    return Err(invalid(
+                        "the restore authorization names another file's question",
+                    ));
+                }
+            }
             if source.file_fingerprint.as_deref() != Some(file_fingerprint.as_str()) {
                 return Err(invalid(
                     "the import identity is not the identity of its source batch",
@@ -256,10 +322,20 @@ pub(crate) fn resolve(
             id: claim.identity_id,
             components: claim.components.clone(),
             snapshot,
+            supersede: false,
         })));
     };
-    // A refresh never resurrects what the person voided.
+    // A refresh never resurrects what the person voided: only a row of the batch the person claimed
+    // through the restore question (`import_anyway`, at that generation) commits over it.
     if voided {
+        if row_is_authorized(tx, ids, claim, authorization, source.batch_id)? {
+            return Ok(Resolution::Commit(Box::new(NewIdentity {
+                id: claim.identity_id,
+                components: claim.components.clone(),
+                snapshot,
+                supersede: true,
+            })));
+        }
         return Ok(Resolution::Settled(held_transaction));
     }
     let changed = changed_fields(&claim.components, &held_snapshot, &snapshot);
@@ -280,6 +356,33 @@ pub(crate) fn resolve(
     };
     record_disposition(tx, meta, ids, claim.identity_id, kind, &changed)?;
     Ok(Resolution::Settled(held_transaction))
+}
+
+/// The row gate (ADR 0074 Addendum J item 9(b)): the row carries an authorization, and the one
+/// question row of its file says `resolved`, `import_anyway`, at the authorization's generation, with
+/// this row's own batch as the claimed one. It reads `status`, `outcome`, `generation` and
+/// `claimed_source_batch_id` and never `detail`. A file row only: a provider claim never carries one.
+fn row_is_authorized(
+    tx: &Connection,
+    ids: &DerivedIds,
+    claim: &ImportIdentityClaim,
+    authorization: &Option<RestoreAuthorization>,
+    batch_id: Uuid,
+) -> Result<bool, DbError> {
+    let (Some(authorization), ImportIdentityComponents::File { .. }) =
+        (authorization, &claim.components)
+    else {
+        return Ok(false);
+    };
+    let disposition = restore_question::disposition_id(ids, authorization.question_id)?;
+    Ok(tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM import_dispositions
+                         WHERE disposition_id = ?1 AND kind = 'restore_question'
+                           AND status = 'resolved' AND outcome = 'import_anyway'
+                           AND generation = ?2 AND claimed_source_batch_id = ?3)",
+        params![disposition, i64::from(authorization.generation), batch_id],
+        |r| r.get(0),
+    )?)
 }
 
 /// The names of the compared fields that differ: the provider's amount, currency, posted date and
@@ -403,6 +506,9 @@ pub(crate) fn record_identity(
     new: &NewIdentity,
 ) -> Result<(), DbError> {
     let s = &new.snapshot;
+    if new.supersede {
+        return point_identity_at(tx, new.id, transaction_id, s);
+    }
     let at = crate::apply::issued_at_text(meta);
     match &new.components {
         ImportIdentityComponents::Provider {
@@ -456,5 +562,38 @@ pub(crate) fn record_identity(
             )?;
         }
     }
+    Ok(())
+}
+
+/// Point an existing identity at another transaction with that transaction's snapshot, and take the
+/// identity off the committed decision it had (a restore's copy, a claimed row, an interim repoint):
+/// at any time exactly one `committed` decision carries a given `identity_id` (the superseded one
+/// keeps its transaction, so the trail of the voided original survives). The caller then puts the
+/// identity on the new transaction's committed decision.
+pub(crate) fn point_identity_at(
+    tx: &Connection,
+    identity_id: Uuid,
+    transaction_id: Uuid,
+    snapshot: &Snapshot,
+) -> Result<(), DbError> {
+    tx.execute(
+        "UPDATE import_identities
+            SET transaction_id = ?2, account_id = ?3, amount_minor = ?4, currency = ?5,
+                posted_date = ?6
+          WHERE identity_id = ?1",
+        params![
+            identity_id,
+            transaction_id,
+            snapshot.account_id,
+            snapshot.amount_minor,
+            snapshot.currency,
+            snapshot.posted_date
+        ],
+    )?;
+    tx.execute(
+        "UPDATE dedupe_decisions SET identity_id = NULL
+          WHERE identity_id = ?1 AND decision = 'committed'",
+        [identity_id],
+    )?;
     Ok(())
 }
