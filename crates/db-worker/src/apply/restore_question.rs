@@ -714,6 +714,8 @@ pub(crate) struct QuestionRow {
     pub(crate) pending: bool,
     pub(crate) outcome: Option<String>,
     pub(crate) claimed_batch: Option<Uuid>,
+    /// When the question was first raised (the row's `created_at`): a stable surfacing time.
+    pub(crate) raised_at: String,
 }
 
 /// The question row of a file, if one was ever raised.
@@ -726,7 +728,7 @@ pub(crate) fn question_row(
     let disposition = disposition_id(ids, question_id)?;
     Ok(conn
         .query_row(
-            "SELECT status, generation, outcome, claimed_source_batch_id
+            "SELECT status, generation, outcome, claimed_source_batch_id, created_at
                FROM import_dispositions
               WHERE disposition_id = ?1 AND kind = 'restore_question'",
             [disposition],
@@ -737,6 +739,7 @@ pub(crate) fn question_row(
                     generation: u32::try_from(r.get::<_, i64>(1)?).unwrap_or(u32::MAX),
                     outcome: r.get(2)?,
                     claimed_batch: r.get(3)?,
+                    raised_at: r.get(4)?,
                 })
             },
         )

@@ -12,7 +12,7 @@
 //! is derived on read by [`DbWorker::restore_questions`] from the class-1 question row, the class-3
 //! staging this device holds and its own logged answers, and never stored.
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 use uuid::Uuid;
 
 use crate::apply::restore_question::{self, FileStanding, QuestionRow};
@@ -65,16 +65,11 @@ impl DbWorker {
 /// An allocator for reads: content ids ignore the instant and the command, so the vault's key is all
 /// the derivation needs.
 pub(crate) fn derived_ids(conn: &rusqlite::Connection) -> Result<core_ids::DerivedIds, DbError> {
-    let vault_id: Option<Uuid> = conn
-        .query_row(
-            "SELECT vault_id FROM vault_metadata WHERE singleton = 1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let vault_id = vault_id.ok_or_else(|| {
-        DbError::InvalidCommand("the vault has no id yet, so no id can be derived".to_owned())
-    })?;
+    let vault_id: Uuid = conn.query_row(
+        "SELECT vault_id FROM vault_metadata WHERE singleton = 1",
+        [],
+        |r| r.get(0),
+    )?;
     Ok(core_ids::DerivedIds::new(
         core_ids::DerivedIdKey::for_vault(&vault_id),
         crate::IssuedAt::now(),
@@ -140,8 +135,10 @@ pub struct RestoreQuestionInfo {
     pub question_id: Uuid,
     /// The file's fingerprint, in the form the batches store.
     pub file_fingerprint: String,
-    /// The generation the question stands at now (0 if nobody raised it yet).
+    /// The generation the question stands at now.
     pub generation: u32,
+    /// When the question was first raised: a stable time for the Money Inbox to surface it at.
+    pub raised_at: String,
     /// The derived machine state.
     pub state: RestoreQuestionState,
     /// This device's batches of the file that are held: their rows are staged and not yet committed or
@@ -157,27 +154,35 @@ impl DbWorker {
     /// # Errors
     /// [`DbError`] on a storage failure.
     pub fn restore_questions(&self) -> Result<Vec<RestoreQuestionInfo>, DbError> {
-        let conn = self.read_connection()?;
-        let ids = derived_ids(&conn)?;
-        let mut out = Vec::new();
-        for (fingerprint, held_batches) in held_batches_by_fingerprint(&conn)? {
-            let Ok(parsed) = core_ids::FileFingerprint::parse(&fingerprint) else {
-                continue;
-            };
-            let Some(row) = restore_question::question_row(&conn, &ids, &parsed)? else {
-                continue;
-            };
-            let state = derive_state(&conn, &row, &held_batches)?;
-            out.push(RestoreQuestionInfo {
-                question_id: row.question_id,
-                file_fingerprint: fingerprint,
-                generation: row.generation,
-                state,
-                held_batches,
-            });
-        }
-        Ok(out)
+        restore_questions_on(&self.read_connection()?)
     }
+}
+
+/// [`DbWorker::restore_questions`] on a connection the caller already holds, so the Money Inbox read
+/// derives its card without keying a second connection.
+pub(crate) fn restore_questions_on(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<RestoreQuestionInfo>, DbError> {
+    let ids = derived_ids(conn)?;
+    let mut out = Vec::new();
+    for (fingerprint, held_batches) in held_batches_by_fingerprint(conn)? {
+        let Ok(parsed) = core_ids::FileFingerprint::parse(&fingerprint) else {
+            continue;
+        };
+        let Some(row) = restore_question::question_row(conn, &ids, &parsed)? else {
+            continue;
+        };
+        let state = derive_state(conn, &row, &held_batches)?;
+        out.push(RestoreQuestionInfo {
+            question_id: row.question_id,
+            file_fingerprint: fingerprint,
+            generation: row.generation,
+            raised_at: row.raised_at.clone(),
+            state,
+            held_batches,
+        });
+    }
+    Ok(out)
 }
 
 /// This device's held batches, grouped by file fingerprint: a batch with at least one staged row that

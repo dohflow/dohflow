@@ -488,3 +488,60 @@ fn an_interim_a_vault_holds_is_settled_by_the_next_upload_and_nothing_is_asked()
         .unwrap();
     assert_eq!(active_identities, 2, "the identities are active");
 }
+
+#[test]
+fn a_claim_for_a_batch_held_here_reads_as_importing_here_until_its_rows_land() {
+    let (_dir, kernel, _account, again, question) = voided_and_uploaded_again(&TWO_ROWS);
+    let batch = again.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    // The claim won, and the process stopped before any row was sent (the lost-claimant window).
+    let candidate = kernel
+        .worker
+        .restore_claim_candidates(batch)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    kernel
+        .worker
+        .dispatch(
+            meta(),
+            WriteCommand::ClaimImportAnyway {
+                question_id: question.question_id,
+                generation: 1,
+                source_record_id: candidate.source_record_id,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        kernel.restore_questions().unwrap()[0].state,
+        RestoreQuestionState::ImportingHere { batch },
+        "resolved import_anyway for a batch this device holds, no row landed yet"
+    );
+}
+
+#[test]
+fn the_money_inbox_carries_a_pending_question_and_drops_it_once_answered() {
+    let (_dir, kernel, _account, _again, question) = voided_and_uploaded_again(&TWO_ROWS);
+    let kinds = |kernel: &Kernel| -> Vec<String> {
+        kernel
+            .money_inbox_list()
+            .unwrap()
+            .into_iter()
+            .filter(|item| item.item_kind == "restore_question")
+            .map(|item| item.payload_json)
+            .collect()
+    };
+    let pending = kinds(&kernel);
+    assert_eq!(pending.len(), 1, "one item per question, read-time");
+    let payload: serde_json::Value = serde_json::from_str(&pending[0]).unwrap();
+    assert_eq!(payload["state"], "pending");
+    assert_eq!(payload["generation"], 1);
+
+    kernel
+        .answer_restore_question(meta(), question.question_id, 1, RestoreAnswer::Dismiss)
+        .unwrap();
+    assert!(
+        kinds(&kernel).is_empty(),
+        "an answered question is no longer an inbox item"
+    );
+}

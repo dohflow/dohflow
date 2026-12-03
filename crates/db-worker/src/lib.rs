@@ -2961,6 +2961,7 @@ impl DbWorker {
             })
             .collect();
         items.extend(money_inbox::connector_error_items(&conn)?);
+        items.extend(money_inbox::restore_question_items(&conn)?);
         // Durable jobs are canonical local state (class 3), so a terminal
         // failure can be derived into the same triage surface without a
         // second hand-written queue.  The payload contains only the safe job

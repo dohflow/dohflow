@@ -442,6 +442,86 @@ pub(crate) fn connector_error_items(conn: &Connection) -> Result<Vec<MoneyInboxI
     Ok(out)
 }
 
+/// Priority of the restore-question kind: a person's own voided rows are waiting on an answer.
+const PRIORITY_RESTORE_QUESTION: i64 = 15;
+
+/// Derived-on-read generator (`personal-cfo-0g528.3`, S3c part 2): one item per restore question a held
+/// re-upload on this device is waiting on. The question's rows are class 1, and which upload this
+/// device holds is class-3 staging, so a materialized item would have no rebuild trigger on a replica:
+/// the item is derived on read, and resolution is intrinsic (the held rows are committed or skipped
+/// and the question drops out). The payload carries the machine state only (`pending`,
+/// `importing_here`, `being_imported_elsewhere`, `answered`); every user-visible string belongs to the
+/// design route (S3c part 3).
+pub(crate) fn restore_question_items(conn: &Connection) -> Result<Vec<MoneyInboxItem>, DbError> {
+    use crate::file_import::{RestoreOutcome, RestoreQuestionState};
+    let mut out = Vec::new();
+    for question in crate::file_import::restore_questions_on(conn)? {
+        let (state, outcome, claimed, own_lost) = match question.state {
+            RestoreQuestionState::Pending => ("pending", None, None, false),
+            RestoreQuestionState::ImportingHere { batch } => {
+                ("importing_here", None, Some(batch), false)
+            }
+            RestoreQuestionState::BeingImportedElsewhere { batch } => {
+                ("being_imported_elsewhere", None, Some(batch), false)
+            }
+            RestoreQuestionState::Answered {
+                outcome,
+                claimed_batch,
+                own_answer_lost,
+            } => (
+                "answered",
+                Some(match outcome {
+                    RestoreOutcome::Restored => "restored",
+                    RestoreOutcome::Dismissed => "dismissed",
+                    RestoreOutcome::ImportAnyway => "import_anyway",
+                }),
+                claimed_batch,
+                own_answer_lost,
+            ),
+        };
+        let mut held = Vec::new();
+        for batch in &question.held_batches {
+            let (name, staged): (Option<String>, i64) = conn.query_row(
+                "SELECT sb.source_name,
+                        (SELECT COUNT(*) FROM staged_transactions st
+                           JOIN source_records sr ON sr.id = st.source_record_id
+                          WHERE sr.source_batch_id = sb.id AND st.commit_status = 'staged')
+                   FROM source_batches sb WHERE sb.id = ?1",
+                [batch],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            held.push(format!(
+                "{{\"batch_id\":{},\"source_name\":{},\"held_rows\":{staged}}}",
+                json_str(&batch.to_string()),
+                json_opt(name.as_deref()),
+            ));
+        }
+        let payload = format!(
+            "{{\"question_id\":{},\"generation\":{},\"state\":{},\"outcome\":{},\"claimed_batch_id\":{},\"own_answer_lost\":{},\"held_batches\":[{}]}}",
+            json_str(&question.question_id.to_string()),
+            question.generation,
+            json_str(state),
+            json_opt(outcome),
+            json_opt(claimed.map(|batch| batch.to_string()).as_deref()),
+            own_lost,
+            held.join(","),
+        );
+        out.push(MoneyInboxItem {
+            item_id: question.question_id,
+            item_kind: "restore_question".to_owned(),
+            target_table: "import_dispositions".to_owned(),
+            target_id: question.question_id,
+            priority: PRIORITY_RESTORE_QUESTION,
+            surfaced_at: question.raised_at,
+            snoozed_until: None,
+            dismissed_at: None,
+            resolved_at: None,
+            payload_json: payload,
+        });
+    }
+    Ok(out)
+}
+
 /// The freshness threshold (days) for an account role: liquid cash should be
 /// confirmed often; debt and slower-moving assets less so (ADR 0014 §7 addendum).
 fn stale_threshold_days(role: &str) -> i64 {
