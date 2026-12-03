@@ -545,3 +545,43 @@ fn the_money_inbox_carries_a_pending_question_and_drops_it_once_answered() {
         "an answered question is no longer an inbox item"
     );
 }
+
+#[test]
+fn an_import_anyway_answer_for_a_batch_the_question_is_not_holding_is_refused_and_changes_nothing()
+{
+    let (_dir, kernel, account, _again, question) = voided_and_uploaded_again(&TWO_ROWS);
+    // A different file, imported and left alone: a real staged batch, but not one of this
+    // question's held uploads.
+    let other = ingest(&kernel, &TWO_ROWS, "b", account).unwrap();
+    let other_batch =
+        SourceBatchId::from_uuid(other.source_batch_id.unwrap().parse::<Uuid>().unwrap());
+    let before = balance(&kernel, account);
+    let answered = kernel.answer_restore_question(
+        meta(),
+        question.question_id,
+        1,
+        RestoreAnswer::ImportAnyway { batch: other_batch },
+    );
+    assert!(
+        matches!(answered, Err(KernelError::Validation(_))),
+        "refused before any command is sent"
+    );
+    // A batch id that exists nowhere is refused the same way.
+    let unknown = kernel.answer_restore_question(
+        meta(),
+        question.question_id,
+        1,
+        RestoreAnswer::ImportAnyway {
+            batch: SourceBatchId::new(),
+        },
+    );
+    assert!(matches!(unknown, Err(KernelError::Validation(_))));
+    assert_eq!(balance(&kernel, account), before);
+    let after = kernel.restore_questions().unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        after[0].state,
+        RestoreQuestionState::Pending,
+        "the question is still pending: no claim was written"
+    );
+}
