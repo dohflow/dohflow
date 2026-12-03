@@ -80,10 +80,19 @@ pub struct HouseholdLink {
     pub role: Role,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub(crate) struct HouseholdWire {
     pub household_id: String,
     pub role: Role,
+}
+
+impl std::fmt::Debug for HouseholdWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HouseholdWire")
+            .field("household_id", &"[redacted]")
+            .field("role", &self.role)
+            .finish()
+    }
 }
 
 /// `GET /v1/account`.
@@ -147,4 +156,28 @@ pub(crate) struct ErrorEnvelope {
 #[derive(Debug, Deserialize)]
 pub(crate) struct ErrorBody {
     pub code: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wire_household_prints_its_id_redacted() {
+        let wire: HouseholdWire = serde_json::from_str(
+            r#"{"household_id":"5b0f7c1e-3a44-4d8e-9a21-0c6e2f9d7a11","role":"primary"}"#,
+        )
+        .unwrap();
+        let alone = format!("{wire:?}");
+        let inside = format!(
+            "{:?}",
+            AccountWire {
+                account_id: "a".to_owned(),
+                household: Some(wire)
+            }
+        );
+        let shown = format!("{alone} | {inside}");
+        assert!(!shown.contains("5b0f7c1e"), "{shown}");
+        assert!(shown.contains("[redacted]"), "{shown}");
+    }
 }

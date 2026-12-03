@@ -5,12 +5,13 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use platform_client::{
-    Account, ActiveSession, CallError, Collected, HouseholdLink, Loaded, Method, PlatformClient,
-    PlatformHouseholdId, Request, Response, Role, Secret, ServerSignOut, SessionStore,
-    StorageFailure, StorageProblem, Transport, TransportError, SESSION_ACCOUNT, SESSION_SERVICE,
+    Account, ActiveSession, CallError, Collected, HouseholdLink, Loaded, Method, PendingRevoke,
+    PlatformClient, PlatformHouseholdId, Request, Response, Role, Secret, ServerSignOut,
+    SessionStore, StorageProblem, Transport, TransportError, SESSION_ACCOUNT, SESSION_SERVICE,
 };
 use platform_mock::MockSecretStore;
 use platform_traits::{
@@ -93,6 +94,8 @@ struct Keychain {
     inner: Arc<MockSecretStore>,
     faults: Arc<Mutex<Faults>>,
     writes: Arc<Mutex<Vec<Write>>>,
+    /// Every store call, including the ones a fault rejected before they were recorded as writes.
+    store_attempts: Arc<AtomicUsize>,
     log: Log,
 }
 
@@ -104,6 +107,7 @@ impl SecretStore for Keychain {
         policy: AccessPolicy,
         tag: Option<&PublicTag>,
     ) -> Result<(), SecretError> {
+        self.store_attempts.fetch_add(1, Ordering::SeqCst);
         if let Some(error) = self.faults.lock().unwrap().store.clone() {
             return Err(error);
         }
@@ -158,6 +162,7 @@ struct Rig {
     log: Log,
     faults: Arc<Mutex<Faults>>,
     writes: Arc<Mutex<Vec<Write>>>,
+    store_attempts: Arc<AtomicUsize>,
     mock_probe: Arc<MockSecretStore>,
 }
 
@@ -168,10 +173,12 @@ fn rig(script: Vec<Result<Response, TransportError>>) -> Rig {
     let writes = Arc::new(Mutex::new(Vec::new()));
     let inner = Arc::new(MockSecretStore::new());
     let mock_probe = Arc::clone(&inner);
+    let store_attempts = Arc::new(AtomicUsize::new(0));
     let keychain = Keychain {
         inner,
         faults: Arc::clone(&faults),
         writes: Arc::clone(&writes),
+        store_attempts: Arc::clone(&store_attempts),
         log: Arc::clone(&log),
     };
     let service = Service {
@@ -186,6 +193,7 @@ fn rig(script: Vec<Result<Response, TransportError>>) -> Rig {
         log,
         faults,
         writes,
+        store_attempts,
         mock_probe,
     }
 }
@@ -231,6 +239,14 @@ fn only_a_clean_not_found_is_signed_out_every_other_failure_is_unknown() {
         ),
         (SecretError::AuthCancelled, StorageProblem::Authentication),
         (SecretError::AuthFailed, StorageProblem::Authentication),
+        (
+            SecretError::BiometryNotEnrolled,
+            StorageProblem::Authentication,
+        ),
+        (
+            SecretError::BiometryLockedOut,
+            StorageProblem::Authentication,
+        ),
     ] {
         let r = rig(vec![]);
         r.faults.lock().unwrap().load = Some(error.clone());
@@ -325,7 +341,7 @@ fn keychain_fail_signs_the_new_session_out_at_once_and_keeps_nothing() {
             .sessions
             .finish_sign_in(&r.client, collected(TOKEN))
             .expect_err("a session that cannot be stored is not a sign-in");
-        assert!(failure.server_revoked, "{error:?}");
+        assert!(failure.server_revoked(), "{error:?}");
         assert_eq!(
             r.mock_probe.len(),
             0,
@@ -354,10 +370,154 @@ fn keychain_fail_reports_when_the_sign_out_did_not_land_either() {
             .sessions
             .finish_sign_in(&r.client, collected(TOKEN))
             .unwrap_err();
-        assert!(!failure.server_revoked);
+        assert!(!failure.server_revoked());
+        assert!(failure.pending_revoke.is_some());
         assert_eq!(failure.problem, StorageProblem::Platform { code: -1 });
-        assert_eq!(r.seen.borrow().len(), 1, "one attempt, no retry loop");
+        assert_eq!(
+            r.seen.borrow().len(),
+            1,
+            "finish_sign_in makes one attempt; the retry is the pending handle's"
+        );
     }
+}
+
+// ---- bridge contract 6(b): a failed revoke is retried in memory while the process lives ---------
+
+/// Whether `$t` implements `$tr`: an inherent method shadows the trait's default only when it does.
+macro_rules! implements {
+    ($t:ty, $tr:path) => {{
+        struct W<T>(std::marker::PhantomData<T>);
+        #[allow(dead_code)]
+        trait No {
+            fn go(&self) -> bool {
+                false
+            }
+        }
+        impl<T> No for W<T> {}
+        #[allow(dead_code)]
+        impl<T: $tr> W<T> {
+            fn go(&self) -> bool {
+                true
+            }
+        }
+        W::<$t>(std::marker::PhantomData).go()
+    }};
+}
+
+#[test]
+fn the_probe_macro_sees_what_it_should() {
+    assert!(implements!(String, Clone));
+    assert!(implements!(String, std::fmt::Display));
+    assert!(!implements!(Secret, Clone));
+}
+
+#[test]
+fn a_failed_revoke_yields_a_pending_handle_that_cannot_be_copied_printed_or_serialized() {
+    for script in [vec![Err(TransportError("connect"))], vec![server_error()]] {
+        let r = rig(script);
+        r.faults.lock().unwrap().store = Some(SecretError::Platform { code: -1 });
+        let failure = r
+            .sessions
+            .finish_sign_in(&r.client, collected(TOKEN))
+            .unwrap_err();
+        let pending = failure
+            .pending_revoke
+            .as_ref()
+            .expect("a revoke that did not land leaves a handle");
+        let shown = format!("{pending:?} | {failure:?}");
+        assert!(!shown.contains(TOKEN), "{shown}");
+        assert_eq!(format!("{pending:?}"), "PendingRevoke { .. }");
+    }
+    assert!(!implements!(PendingRevoke, Clone));
+    assert!(!implements!(PendingRevoke, Copy));
+    assert!(!implements!(PendingRevoke, serde::Serialize));
+    assert!(!implements!(PendingRevoke, std::fmt::Display));
+    assert!(!implements!(PendingRevoke, Default));
+}
+
+#[test]
+fn a_confirmed_revoke_leaves_no_handle() {
+    let r = rig(vec![signed_out_ok()]);
+    r.faults.lock().unwrap().store = Some(SecretError::Platform { code: -1 });
+    let failure = r
+        .sessions
+        .finish_sign_in(&r.client, collected(TOKEN))
+        .unwrap_err();
+    assert!(failure.pending_revoke.is_none());
+    assert!(failure.server_revoked());
+}
+
+#[test]
+fn a_retry_sends_the_same_bearer_with_no_body_and_a_success_consumes_the_handle() {
+    let r = rig(vec![Err(TransportError("connect")), signed_out_ok()]);
+    r.faults.lock().unwrap().store = Some(SecretError::Platform { code: -1 });
+    let failure = r
+        .sessions
+        .finish_sign_in(&r.client, collected(TOKEN))
+        .unwrap_err();
+    let pending = failure.pending_revoke.unwrap();
+    assert_eq!(r.seen.borrow().len(), 1, "the first attempt");
+
+    // `retry` takes the handle by value: a success leaves nothing to retry again.
+    pending.retry(&r.client).expect("the second attempt lands");
+
+    let seen = r.seen.borrow().clone();
+    assert_eq!(seen.len(), 2, "exactly one more call");
+    for call in &seen {
+        assert_eq!(call.method, Method::Post);
+        assert!(call.url.ends_with("/v1/auth/sign-out"));
+        assert_eq!(
+            call.authorization.as_deref(),
+            Some(&*format!("Bearer {TOKEN}")),
+            "the same token both times"
+        );
+        assert!(call.body.is_none());
+        assert!(!call.url.contains(TOKEN));
+    }
+}
+
+#[test]
+fn a_retry_that_fails_gives_the_handle_back_and_the_keychain_is_never_written() {
+    let r = rig(vec![
+        Err(TransportError("connect")),
+        server_error(),
+        Err(TransportError("connect")),
+        signed_out_ok(),
+    ]);
+    r.faults.lock().unwrap().store = Some(SecretError::Platform { code: -1 });
+    let failure = r
+        .sessions
+        .finish_sign_in(&r.client, collected(TOKEN))
+        .unwrap_err();
+    let mut pending = failure.pending_revoke.unwrap();
+    for _ in 0..2 {
+        pending = pending
+            .retry(&r.client)
+            .expect_err("the service is still unreachable");
+        assert_eq!(format!("{pending:?}"), "PendingRevoke { .. }");
+    }
+    pending.retry(&r.client).expect("the fourth call lands");
+    let seen = r.seen.borrow().clone();
+    assert_eq!(seen.len(), 4);
+    for call in &seen {
+        assert_eq!(
+            call.authorization.as_deref(),
+            Some(&*format!("Bearer {TOKEN}")),
+            "every attempt, retries included, carries the same token"
+        );
+        assert!(call.body.is_none());
+    }
+    assert_eq!(
+        r.store_attempts.load(Ordering::SeqCst),
+        1,
+        "the one failed save, and no other attempt to keep the session"
+    );
+    assert!(r.writes.lock().unwrap().is_empty());
+    assert_eq!(r.mock_probe.len(), 0, "nothing was persisted");
+    assert!(
+        matches!(r.sessions.load(), Loaded::SignedOut),
+        "and the app is signed out throughout"
+    );
 }
 
 #[test]
@@ -382,12 +542,11 @@ fn dev_build_is_refused_before_a_link_and_never_falls_back_to_memory() {
         .finish_sign_in(&r.client, collected(TOKEN))
         .unwrap_err();
     assert_eq!(
-        failure,
-        StorageFailure {
-            problem: StorageProblem::Unavailable(UnavailableReason::MissingEntitlement),
-            server_revoked: true,
-        }
+        failure.problem,
+        StorageProblem::Unavailable(UnavailableReason::MissingEntitlement)
     );
+    assert!(failure.server_revoked());
+    assert!(failure.pending_revoke.is_none());
     assert_eq!(r.mock_probe.len(), 0);
 }
 
@@ -522,7 +681,10 @@ fn redaction_no_debug_display_or_report_carries_a_token_or_the_household_id() {
     };
 
     // Every value the session code can produce, printed every way a log line could.
-    let r = rig(vec![signed_out_ok(), Err(TransportError("connect"))]);
+    let r = rig(vec![
+        Err(TransportError("connect")),
+        Err(TransportError("connect")),
+    ]);
     r.faults.lock().unwrap().store = Some(SecretError::Platform { code: -9 });
     let failure = r
         .sessions
@@ -544,6 +706,7 @@ fn redaction_no_debug_display_or_report_carries_a_token_or_the_household_id() {
 
     let mut printed = vec![
         format!("{failure:?} | {failure}"),
+        format!("{:?}", failure.pending_revoke),
         format!("{loaded:?}"),
         format!("{poll:?} {shown_code:?}"),
         format!("{report:?}"),

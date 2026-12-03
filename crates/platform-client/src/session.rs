@@ -6,7 +6,10 @@
 //!   ([`AccessPolicy::DeviceOnly`]): it never syncs, never restores to another device.
 //! - A session that cannot be stored is NOT kept in memory: the sign-in fails, and the session the
 //!   service just issued is signed out at once (`POST /v1/auth/sign-out` with that token) so no
-//!   live credential is left that this app cannot find again.
+//!   live credential is left that this app cannot find again. When that sign-out call fails too,
+//!   the failure carries a [`PendingRevoke`]: the app retries it while the process lives (bridge
+//!   contract section 6(b)), in memory only. The handle is never stored, never cloned, never
+//!   printed, and its token is zeroed when it drops.
 //! - At launch only a clean `NotFound` means signed out. An unavailable store, a platform error, a
 //!   cancelled prompt or an item that does not read as a session is [`Loaded::Unknown`]: never
 //!   "signed out", so a locked Keychain is not mistaken for a sign-out.
@@ -109,15 +112,55 @@ impl std::fmt::Debug for ActiveSession {
     }
 }
 
-/// A sign-in that finished at the service but could not be kept. Nothing was stored and nothing is
-/// held in memory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+/// A session the service issued that this app could not keep and whose sign-out call has not yet
+/// landed. It holds the one token, in memory only, so the caller can retry the revoke while the
+/// process lives (bridge contract section 6(b)); when the process ends the session simply expires.
+///
+/// It has no `Clone`, no `Serialize` and no way to read the token back out, its `Debug` prints
+/// nothing, and the token is zeroed when it drops. [`PendingRevoke::retry`] consumes it on success.
+#[must_use = "dropping this forgets a live session that was never revoked"]
+pub struct PendingRevoke {
+    token: Secret,
+}
+
+impl PendingRevoke {
+    /// Sends the sign-out again (`POST /v1/auth/sign-out`, this token as the Bearer, no body).
+    ///
+    /// # Errors
+    /// Gives the handle back when the call fails again (offline, a server error), so the caller
+    /// can keep it and try later. On success the handle is consumed and its token zeroed.
+    pub fn retry<T: Transport>(self, client: &PlatformClient<T>) -> Result<(), Self> {
+        match client.sign_out(&self.token) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(self),
+        }
+    }
+}
+
+impl std::fmt::Debug for PendingRevoke {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingRevoke { .. }")
+    }
+}
+
+/// A sign-in that finished at the service but could not be kept. Nothing was stored and no session
+/// is held in memory; at most a [`PendingRevoke`] for the sign-out that did not land.
+#[derive(Debug, thiserror::Error)]
 #[error("the session could not be stored")]
 pub struct StorageFailure {
     pub problem: StorageProblem,
-    /// Whether the service confirmed it signed the just-issued session out. `false` means the
-    /// sign-out call itself failed (offline, a server error): the session lives until it expires.
-    pub server_revoked: bool,
+    /// `None` when the service confirmed it signed the just-issued session out. `Some` when the
+    /// sign-out call itself failed (offline, a server error): retry it while the process lives;
+    /// otherwise the session lives until it expires.
+    pub pending_revoke: Option<PendingRevoke>,
+}
+
+impl StorageFailure {
+    /// Whether the service confirmed it signed the just-issued session out.
+    #[must_use]
+    pub fn server_revoked(&self) -> bool {
+        self.pending_revoke.is_none()
+    }
 }
 
 /// What the service said to a sign-out.
@@ -210,8 +253,12 @@ impl<S: SecretStore> SessionStore<S> {
     }
 
     /// Finishes a sign-in: the session is stored FIRST and only then held in memory. When it cannot
-    /// be stored it is not kept: the service is told to sign it out at once and the failure says
-    /// whether that worked.
+    /// be stored it is not kept: the service is told to sign it out at once, and when that call
+    /// fails too the failure carries the [`PendingRevoke`] to retry.
+    ///
+    /// Storing replaces any earlier session in the Keychain without telling the service, so the
+    /// CALLER signs out first ([`SessionStore::sign_out`]) when a session already exists; otherwise
+    /// the replaced session stays live at the service until it expires.
     ///
     /// # Errors
     /// [`StorageFailure`] when the Keychain would not keep the session.
@@ -231,10 +278,13 @@ impl<S: SecretStore> SessionStore<S> {
                 account_id,
             }),
             Err(problem) => {
-                let server_revoked = client.sign_out(&session).is_ok();
+                let pending_revoke = match client.sign_out(&session) {
+                    Ok(()) => None,
+                    Err(_) => Some(PendingRevoke { token: session }),
+                };
                 Err(StorageFailure {
                     problem,
-                    server_revoked,
+                    pending_revoke,
                 })
             }
         }
@@ -269,5 +319,23 @@ impl<S: SecretStore> SessionStore<S> {
             server,
             local_deleted,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pending handle's token is a `Secret`, which zeroes its bytes on drop. Retyping the field
+    /// (to a plain `String`, say) stops this compiling.
+    #[test]
+    fn the_pending_handle_holds_its_token_as_a_zeroizing_secret() {
+        fn token_of(pending: &PendingRevoke) -> &Secret {
+            &pending.token
+        }
+        let pending = PendingRevoke {
+            token: Secret::new("tok".to_owned()),
+        };
+        assert_eq!(token_of(&pending).expose(), "tok");
     }
 }

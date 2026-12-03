@@ -34,8 +34,8 @@ pub use client::{CallError, PlatformClient};
 pub use endpoint::{InvalidPlatformId, PlatformHouseholdId, PINNED_BASE};
 pub use secret::Secret;
 pub use session::{
-    ActiveSession, Loaded, ServerSignOut, SessionStore, SignOutReport, StorageFailure,
-    StorageProblem, SESSION_ACCOUNT, SESSION_SERVICE,
+    ActiveSession, Loaded, PendingRevoke, ServerSignOut, SessionStore, SignOutReport,
+    StorageFailure, StorageProblem, SESSION_ACCOUNT, SESSION_SERVICE,
 };
 pub use transport::{
     Method, Request, Response, Transport, TransportError, UreqTransport, MAX_RESPONSE_BYTES,
