@@ -19,6 +19,25 @@ Two scopes:
   `state.rs` of the desktop app. Those files also hold commands that MAY read account state (the
   account card), so only the unlock-named functions are held to the rule.
 
+THE BROAD TIER (planning's ruling of 2026-12-03 on 04c's review of #375, option A: fail closed). A
+name-scoped scan misses an unlock path that reaches account code through a helper, an alias, a
+re-export or another file, so the real guard is default-deny: EVERY Rust source of the desktop app
+(`src`, `tests`, `tools`, `build.rs`), EVERY crate except `platform-client` itself, and every
+TypeScript source of the desktop app is scanned, and a reference to the platform client, the
+account-state or session types, the plan phase, the waitlist, an account-service address or the
+desktop's `account` module path fails wherever it is, EXCEPT:
+
+  - inside the NAMED ACCOUNT MODULES below (the only places account code may live; adding one is a
+    planning sign-off, never a casual edit), or
+  - a bare entry in the IPC command registration list (`collect_commands![ ... ]` in `lib.rs`: a
+    path and a comma, no call and no field access), or
+  - the one-line `mod account;` declaration in `lib.rs`.
+
+Names that bank-account code also uses (`sign_in` for a connector's re-auth, `account::` inside the
+ledger) are only held to the rule in the strict tier above and in the desktop's own sources, where
+the account module is the only thing called `account`. `AppState` may not grow an `account...`
+field: the account's state is managed beside it, inside a named module.
+
 Comments are ignored; string literals are NOT (an address in an error message is still a smell).
 The scan also fails when it could not do its job: a listed path is missing, or an anchor function
 (`unlock_vault_impl`, `create_vault_impl`, `restore_backup_impl`) is not found in `commands.rs`, so
@@ -51,7 +70,23 @@ FILE_SCOPES = [f"{DESKTOP}/touch_id", f"{DESKTOP}/vault_registry.rs", f"{DESKTOP
 FUNCTION_FILES = [f"{DESKTOP}/ipc/commands.rs", f"{DESKTOP}/lib.rs", f"{DESKTOP}/state.rs"]
 ANCHORS = ["unlock_vault_impl", "create_vault_impl", "restore_backup_impl"]
 ANCHOR_FILE = f"{DESKTOP}/ipc/commands.rs"
-SKIP_DIRS = {".git", "target", "node_modules", ".beads"}
+SKIP_DIRS = {".git", "target", "node_modules", ".beads", "dist"}
+
+# --- the broad tier -------------------------------------------------------------------------
+DESKTOP_RUST_ROOTS = [f"{DESKTOP}", "apps/desktop/src-tauri/tests", "apps/desktop/src-tauri/tools", "apps/desktop/src-tauri/build.rs"]
+CRATES_DIR = "crates"
+FENCED_CRATE = "crates/platform-client"  # the thing being fenced off; it is not scanned
+DESKTOP_TS = "apps/desktop/src"
+GENERATED_TS = {"apps/desktop/src/bindings.ts"}  # a generated declaration list; its consumers are scanned
+REGISTRATION_FILE = f"{DESKTOP}/lib.rs"
+STATE_FILE = f"{DESKTOP}/state.rs"
+# The named account modules: the only places account code may live. EMPTY of files today (slice d
+# creates them); a new entry is a planning sign-off. A directory covers everything beneath it.
+ACCOUNT_MODULES = [
+    f"{DESKTOP}/account",
+    f"{DESKTOP}/ipc/account_commands.rs",
+    "apps/desktop/src/account",
+]
 
 # Names of the functions that are an unlock-path step.
 UNLOCK_FN = re.compile(
@@ -72,6 +107,38 @@ FORBIDDEN = re.compile(
     r"|subscription_(?:state|phase|status)"
     r"|account\.dohflow\.app|/v1/(?:auth|account|households|waitlist)"
 )
+
+# Broad tier, every Rust file and manifest: names no other code uses.
+BROAD_FORBIDDEN = re.compile(
+    r"platform[_-]client|PlatformClient"
+    r"|account_state|AccountState|account_store|AccountStore"
+    r"|session_token|SessionToken"
+    r"|[Ww]aitlist"
+    r"|entitlement_(?:phase|state)|EntitlementPhase|plan_phase|PlanPhase"
+    r"|subscription_(?:state|phase|status)"
+    r"|account\.dohflow\.app|/v1/(?:auth|account|households|waitlist)"
+)
+# Broad tier, the desktop's own Rust only: the `account` module path, however it is imported, and
+# the account field of the managed state.
+DESKTOP_FORBIDDEN = re.compile(
+    r"\bmod\s+account\b(?!_)"
+    r"|\baccount\s*::"
+    r"|\b(?:crate|super|self)\s*::\s*(?:\{[^}]*)?\baccount\b(?!_)"
+    r"|\.account\s*\.\s*(?:lock|read|write|try_lock|load|plan_phase|phase|session)\b"
+)
+# The desktop's TypeScript: the same names in their JavaScript spellings.
+TS_FORBIDDEN = re.compile(
+    r"platform[_-]client|PlatformClient"
+    r"|[Aa]ccountState|account_state|[Aa]ccountStore"
+    r"|session_token|[Ss]essionToken"
+    r"|[Ww]aitlist"
+    r"|[Ee]ntitlementPhase|entitlement_phase|[Pp]lanPhase|plan_phase"
+    r"|account\.dohflow\.app|/v1/(?:auth|account|households|waitlist)"
+)
+# A bare registration entry: a path and a comma on a line of its own.
+REGISTRATION_TOKEN = re.compile(r"^\s*(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*\s*,?\s*$")
+TYPE_NAMES = re.compile(r"platform[_-]client|PlatformClient|AccountState|account_state|AccountStore|account_store")
+MOD_DECL = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+account\s*;\s*$")
 FN_DEF = re.compile(r"\bfn\s+(\w+)")
 
 
@@ -180,8 +247,140 @@ def read(root, path):
         return handle.read()
 
 
+def blank_ts(text):
+    """`text` with `//` and `/* */` comments replaced by spaces and strings kept, offsets unchanged.
+    Single-quoted, double-quoted and template strings are skipped over, so a `//` inside a URL string
+    is not mistaken for a comment."""
+    out = list(text)
+    n, i = len(text), 0
+    while i < n:
+        two = text[i : i + 2]
+        c = text[i]
+        if two == "//":
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            for k in range(i, j):
+                out[k] = " "
+            i = j
+        elif two == "/*":
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            for k in range(i, j):
+                if out[k] != "\n":
+                    out[k] = " "
+            i = j
+        elif c in "\"'`":
+            j = i + 1
+            while j < n and text[j] != c:
+                if text[j] == "\n" and c != "`":
+                    break
+                j += 2 if text[j] == "\\" else 1
+            i = j + 1
+        else:
+            i += 1
+    return "".join(out)
+
+
+def under(path, scopes):
+    return any(path == s or path.startswith(s.rstrip("/") + "/") for s in scopes)
+
+
+def registration_spans(code):
+    """(start, end) of each `collect_commands![ ... ]` list in `code`."""
+    spans = []
+    for m in re.finditer(r"collect_commands!\s*\[", code):
+        depth, j = 1, m.end()
+        while j < len(code) and depth:
+            depth += {"[": 1, "]": -1}.get(code[j], 0)
+            j += 1
+        spans.append((m.end(), j))
+    return spans
+
+
+def line_text(code, offset):
+    a = code.rfind("\n", 0, offset) + 1
+    b = code.find("\n", offset)
+    return code[a : len(code) if b < 0 else b]
+
+
+def struct_fields(code, struct):
+    """(field_name, offset) for each field in the body of `struct NAME { ... }`, nested braces skipped."""
+    found = []
+    for m in re.finditer(r"\bstruct\s+" + struct + r"\b[^;{]*\{", code):
+        depth, j, start = 1, m.end(), m.end()
+        while j < len(code) and depth:
+            depth += {"{": 1, "}": -1}.get(code[j], 0)
+            j += 1
+        for f in re.finditer(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(\w+)\s*:(?!:)", code[start : j - 1]):
+            found.append((f.group(1), start + f.start(1)))
+    return found
+
+
+def broad_files(root):
+    """(path, kind) for every file the broad tier reads: kind is rust, manifest or ts."""
+    seen = set()
+    scopes = [(r, "desktop") for r in DESKTOP_RUST_ROOTS]
+    crates = os.path.join(root, CRATES_DIR)
+    if os.path.isdir(crates):
+        scopes += [(f"{CRATES_DIR}/{d}", "crate") for d in sorted(os.listdir(crates)) if f"{CRATES_DIR}/{d}" != FENCED_CRATE]
+    for scope, kind in scopes:
+        if not os.path.exists(os.path.join(root, scope)):
+            continue
+        for path in rust_and_manifest_files(root, scope):
+            if path not in seen:
+                seen.add(path)
+                yield path, ("manifest" if path.endswith("Cargo.toml") else "rust"), kind
+    ts_root = os.path.join(root, DESKTOP_TS)
+    if os.path.isdir(ts_root):
+        for base, dirs, files in os.walk(ts_root):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            for name in sorted(files):
+                if name.endswith((".ts", ".tsx")):
+                    path = os.path.relpath(os.path.join(base, name), root).replace(os.sep, "/")
+                    if path not in GENERATED_TS:
+                        yield path, "ts", "desktop"
+
+
+def check_broad(root, report):
+    """Default-deny: account code only in the named account modules."""
+    for path, kind, where in broad_files(root):
+        if under(path, ACCOUNT_MODULES):
+            continue
+        text = read(root, path)
+        if kind == "ts":
+            code, patterns = blank_ts(text), [TS_FORBIDDEN]
+        elif kind == "manifest":
+            code, patterns = text, [BROAD_FORBIDDEN]
+        else:
+            code, patterns = blank(text, keep_strings=True), [BROAD_FORBIDDEN]
+            if where == "desktop":
+                patterns.append(DESKTOP_FORBIDDEN)
+        exempt = registration_spans(code) if path == REGISTRATION_FILE else []
+        for pattern in patterns:
+            for m in pattern.finditer(code):
+                line = line_text(code, m.start())
+                if any(a <= m.start() < b for a, b in exempt) and REGISTRATION_TOKEN.match(line) and not TYPE_NAMES.search(line):
+                    continue  # a bare command in the registration list
+                if path == REGISTRATION_FILE and MOD_DECL.match(line):
+                    continue  # the `mod account;` declaration
+                report(path, line_of(code, m.start()), f"names {m.group(0)!r} outside the named account modules")
+        if path == STATE_FILE:
+            if not re.search(r"\bstruct\s+AppState\b", code):
+                report(path, 1, "struct AppState not found (a rename must update this scan)")
+            for name, offset in struct_fields(code, "AppState"):
+                if name.startswith("account"):
+                    report(path, line_of(code, offset), f"AppState has an {name!r} field (account state is managed inside a named account module)")
+    return None
+
+
 def check(root):
     problems = []
+    reported = set()
+
+    def report(path, line, what):
+        if (path, line) not in reported:  # the strict tier already named it
+            reported.add((path, line))
+            problems.append(f"{path}:{line}: {what}")
 
     for scope in UNLOCK_CRATES + FILE_SCOPES + FUNCTION_FILES:
         if not os.path.exists(os.path.join(root, scope)):
@@ -194,7 +393,7 @@ def check(root):
             text = read(root, path)
             code = blank(text, keep_strings=True) if path.endswith(".rs") else text
             for m in FORBIDDEN.finditer(code):
-                problems.append(f"{path}:{line_of(code, m.start())}: names {m.group(0)!r} on an unlock path")
+                report(path, line_of(code, m.start()), f"names {m.group(0)!r} on an unlock path")
 
     for path in FUNCTION_FILES:
         if not os.path.exists(os.path.join(root, path)):
@@ -208,13 +407,15 @@ def check(root):
             if not UNLOCK_FN.search(name):
                 continue
             for m in FORBIDDEN.finditer(code, start, end):
-                problems.append(
-                    f"{path}:{line_of(code, m.start())}: names {m.group(0)!r} inside unlock-path function {name}"
-                )
+                report(path, line_of(code, m.start()), f"names {m.group(0)!r} inside unlock-path function {name}")
         if path == ANCHOR_FILE:
             for anchor in ANCHORS:
                 if anchor not in names:
                     problems.append(f"{path}: anchor function {anchor} not found (a rename must update this scan)")
+    for path in [STATE_FILE, CRATES_DIR, DESKTOP_TS, *DESKTOP_RUST_ROOTS[:1]]:
+        if not os.path.exists(os.path.join(root, path)):
+            problems.append(f"{path}: the broad scan reads it but it was not found (a rename must update this scan)")
+    check_broad(root, report)
     return problems
 
 
@@ -233,7 +434,7 @@ def main():
         for problem in problems:
             print(f"  - {problem}")
         return 1
-    print("check-unlock-path-independence: ok (no unlock path names the account or the platform client)")
+    print("check-unlock-path-independence: ok (account code stays inside the named account modules)")
     return 0
 
 

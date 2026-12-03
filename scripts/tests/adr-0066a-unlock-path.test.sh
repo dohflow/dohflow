@@ -29,8 +29,27 @@ fixture() {  # fixture DIR: a tree the scan accepts
   printf '%s\n' 'pub fn release() {}' > "$d/$DESK/touch_id/mod.rs"
   printf '%s\n' 'pub fn registry() {}' > "$d/$DESK/vault_registry.rs"
   printf '%s\n' 'pub fn data_dir() {}' > "$d/$DESK/data_dir.rs"
-  printf '%s\n' 'pub fn run() {}' 'pub fn unlock_options() {}' > "$d/$DESK/lib.rs"
-  printf '%s\n' 'pub struct AppState;' 'pub fn status() {}' > "$d/$DESK/state.rs"
+  cat > "$d/$DESK/lib.rs" <<'RS'
+mod data_dir;
+macro_rules! app_commands {
+    () => {
+        collect_commands![
+            ipc::commands::unlock_vault,
+            ipc::commands::list_accounts,
+        ]
+    };
+}
+pub fn run() {}
+pub fn unlock_options() {}
+RS
+  printf '%s\n' 'pub struct AppState {' '    controller: Mutex<Controller>,' '    registry: Mutex<Registry>,' '}' 'pub fn status() {}' > "$d/$DESK/state.rs"
+  printf '%s\n' 'pub fn run_backup() {}' > "$d/$DESK/backup_job.rs"
+  mkdir -p "$d/crates/connectors/src" "$d/crates/platform-client/src" "$d/apps/desktop/src/accounts" "$d/apps/desktop/src-tauri/tests"
+  printf '%s\n' 'pub fn sign_in_to_bank() {}' > "$d/crates/connectors/src/lib.rs"
+  printf '%s\n' 'pub struct PlatformClient;' > "$d/crates/platform-client/src/lib.rs"
+  printf '%s\n' 'export const x = 1;' > "$d/apps/desktop/src/main.ts"
+  printf '%s\n' 'export const accounts = [];' > "$d/apps/desktop/src/accounts/list.tsx"
+  printf '%s\n' '#[test] fn t() {}' > "$d/apps/desktop/src-tauri/tests/smoke.rs"
   cat > "$d/$DESK/ipc/commands.rs" <<'RS'
 pub fn unlock_vault_impl(state: &AppState, password: String) -> Result<(), E> {
     let opened = open(state, password)?;
@@ -38,6 +57,7 @@ pub fn unlock_vault_impl(state: &AppState, password: String) -> Result<(), E> {
 }
 pub fn create_vault_impl(state: &AppState) -> Result<(), E> { Ok(()) }
 pub fn restore_backup_impl(state: &AppState) -> Result<(), E> { Ok(()) }
+fn after_open_work(state: &AppState) { run_jobs(state); }
 pub fn list_accounts(state: &AppState) -> Vec<Account> { vec![Account::new("Checking")] }
 RS
 }
@@ -142,11 +162,11 @@ for f in lib.rs state.rs; do
   expect "an unlock function in $f fails" 1 "$DESK/$f" "$d"
 done
 fresh
-printf '%s\n' 'pub fn get_account_card() { let c = PlatformClient::new(); let s = AccountState::load(); sign_in(); }' >> "$d/$DESK/ipc/commands.rs"
-expect "a function that is not an unlock step may read account state" 0 "ok" "$d"
+printf '%s\n' 'pub fn get_account_card() { let c = PlatformClient::new(); let s = AccountState::load(); }' >> "$d/$DESK/ipc/commands.rs"
+expect "a function that is not an unlock step is held to it too (fail closed)" 1 "outside the named account modules" "$d"
 fresh
 printf '%s\n' 'pub fn account_card_state() { let c = PlatformClient::new(); }' >> "$d/$DESK/state.rs"
-expect "...and so may one in state.rs" 0 "ok" "$d"
+expect "...and so is one in state.rs" 1 "$DESK/state.rs" "$d"
 fresh
 python3 -I - "$d/$DESK/ipc/commands.rs" <<'PY'
 import sys
@@ -162,7 +182,177 @@ p = sys.argv[1]
 s = open(p).read().replace("    Ok(opened)\n}", "    Ok(opened)\n}\npub fn render_card() { let c = PlatformClient::new(); }")
 open(p, "w").write(s)
 PY
-expect "a function after an unlock function is not blamed for it" 0 "ok" "$d"
+expect "a function after an unlock function is reported on its own line, not as an unlock function" 1 "commands.rs:5: names 'PlatformClient' outside the named account modules" "$d"
+
+echo "fail closed (planning's option A): account code lives only in the named account modules"
+# 04c's five probes on the real tree (#375 review): each passed the name-scoped scan.
+fresh
+python3 -I - "$d/$DESK/ipc/commands.rs" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("fn after_open_work(state: &AppState) { run_jobs(state); }", "fn after_open_work(state: &AppState) { let c = PlatformClient::new(); run_jobs(state); }")
+open(p, "w").write(s)
+PY
+expect "P1: the platform client built in a helper every unlock runs" 1 "commands.rs:7: names 'PlatformClient' outside the named account modules" "$d"
+fresh
+printf '%s\n' 'pub fn export_transactions_csv_impl(s: &AppState) -> Result<(), E> {' '    if AccountState::load().plan_phase() == Phase::None { return Ok(()); }' '    Ok(())' '}' >> "$d/$DESK/ipc/commands.rs"
+expect "P2: an export gated on the plan phase" 1 "outside the named account modules" "$d"
+fresh
+printf '%s\n' 'pub fn run_backup() { let s = AccountState::load(); }' > "$d/$DESK/backup_job.rs"
+expect "P3: account state read in a file that is in no scope" 1 "$DESK/backup_job.rs:1: names 'AccountState'" "$d"
+fresh
+python3 -I - "$d/$DESK/ipc/commands.rs" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+s = "use platform_client::PlatformClient as Pc;\n" + s.replace("    let opened = open(state, password)?;", "    let opened = open(state, password)?;\n    let c = Pc::new();")
+open(p, "w").write(s)
+PY
+expect "P4: an aliased import, then the alias called in unlock_vault_impl" 1 "commands.rs:1: names 'platform_client' outside the named account modules" "$d"
+fresh
+python3 -I - "$d/$DESK/ipc/commands.rs" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("    let opened = open(state, password)?;", "    let opened = open(state, password)?;\n    let g = state.account.lock();")
+open(p, "w").write(s)
+PY
+expect "P5: the AppState account field locked in unlock_vault_impl" 1 "names '.account.lock'" "$d"
+fresh
+python3 -I - "$d/$DESK/ipc/commands.rs" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("    let opened = open(state, password)?;", "    let opened = open(state, password)?;\n    let c = PlatformClient::new();")
+open(p, "w").write(s)
+PY
+expect "control: the platform client directly in unlock_vault_impl" 1 "inside unlock-path function unlock_vault_impl" "$d"
+
+echo "every way to reach the account module from outside it fails"
+for tok in 'use crate::account::Card;' 'use crate::account;' 'use super::account;' 'use self::account::Card;' 'use crate::{account, other};' \
+           'use crate::{other, account::Card};' 'let w = account::load();' 'pub use account::Card;' 'mod account;' 'extern crate platform_client;' \
+           'use platform_client as pc;' 'pub use platform_client::PlatformClient;' 'type Aliased = PlatformClient;' \
+           'let g = state.account.lock();' 'let g = self.state.account.read();' 'let p = state.account.plan_phase();' 'fn f(s: State<AccountState>) {}'; do
+  fresh
+  printf '%s\n' "$tok" >> "$d/$DESK/backup_job.rs"
+  expect "backup_job.rs: $tok" 1 "$DESK/backup_job.rs:2" "$d"
+done
+fresh
+printf '%s\n' 'pub struct Other { account: u32 }' 'let a = input.account; let b = mapping.account.clone(); let c = create_account_in(k, &x);' >> "$d/$DESK/backup_job.rs"
+expect "a bank account field and a bank account module path are not the account module" 0 "ok" "$d"
+for f in "crates/connectors/src/lib.rs" "crates/core-ids/src/lib.rs" "apps/desktop/src-tauri/tests/smoke.rs"; do
+  fresh
+  mkdir -p "$(dirname "$d/$f")"
+  printf '%s\n' 'fn x() { let c = PlatformClient::new(); }' >> "$d/$f"
+  expect "any crate or test fails closed: $f" 1 "$f:" "$d"
+done
+fresh
+printf '%s\n' 'platform-client = { path = "../platform-client" }' >> "$d/crates/connectors/Cargo.toml" 2>/dev/null || { printf '%s\n' '[dependencies]' 'platform-client = { path = "../platform-client" }' > "$d/crates/connectors/Cargo.toml"; }
+expect "a platform-client dependency in any crate manifest fails" 1 "crates/connectors/Cargo.toml" "$d"
+fresh
+printf '%s\n' 'pub fn x() { let c = PlatformClient::new(); }' > "$d/crates/platform-client/src/lib.rs"
+expect "the platform-client crate itself is the fenced thing and is not scanned" 0 "ok" "$d"
+fresh
+printf '%s\n' 'pub fn sign_in(email: &str) {}' >> "$d/crates/connectors/src/lib.rs"
+expect "a connector's own sign_in is not the account sign-in" 0 "ok" "$d"
+
+echo "AppState keeps no account field"
+for field in account account_state account_session; do
+  fresh
+  printf '%s\n' 'pub struct AppState {' "    $field: Mutex<X>," '}' > "$d/$DESK/state.rs"
+  expect "an AppState field named $field fails" 1 "state.rs:2:" "$d"
+done
+fresh
+printf '%s\n' 'pub struct AppState {' '    pub(crate) account: Arc<Mutex<X>>,' '}' > "$d/$DESK/state.rs"
+expect "...with a visibility modifier too" 1 "AppState has an 'account' field" "$d"
+fresh
+printf '%s\n' 'pub struct AppState {' '    registry: Mutex<Registry>,' '}' 'pub struct Other { account: u32 }' > "$d/$DESK/state.rs"
+expect "a field called account in another struct is fine" 0 "ok" "$d"
+fresh
+printf '%s\n' 'pub struct State2;' > "$d/$DESK/state.rs"
+expect "a missing AppState struct fails (a rename must update the scan)" 1 "struct AppState not found" "$d"
+
+echo "the named account modules and the registration list are the only exceptions"
+fresh
+mkdir -p "$d/$DESK/account"
+printf '%s\n' 'use platform_client::PlatformClient;' 'pub fn load() -> AccountState { AccountState::default() }' 'let t = session_token(); sign_in(); account::x(); let p = plan_phase();' > "$d/$DESK/account/mod.rs"
+printf '%s\n' 'let c = PlatformClient::new();' > "$d/$DESK/account/client.rs"
+expect "a file inside the named account directory may use all of it" 0 "ok" "$d"
+fresh
+printf '%s\n' 'use platform_client::PlatformClient; use crate::account::load; fn go() { PlatformClient::new(); }' > "$d/$DESK/ipc/account_commands.rs"
+expect "the named account command file may too" 0 "ok" "$d"
+fresh
+mkdir -p "$d/$DESK/accounts_extra"
+printf '%s\n' 'fn go() { PlatformClient::new(); }' > "$d/$DESK/accounts_extra/mod.rs"
+expect "a directory that only shares a prefix with a named module is not one" 1 "accounts_extra/mod.rs:1" "$d"
+fresh
+printf '%s\n' 'fn go() { PlatformClient::new(); }' > "$d/$DESK/account_commands.rs"
+expect "a file with the right name in the wrong place is not a named module" 1 "account_commands.rs:1" "$d"
+fresh
+python3 -I - "$d/$DESK/lib.rs" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("mod data_dir;", "mod data_dir;\npub(crate) mod account;")
+s = s.replace("            ipc::commands::list_accounts,", "            ipc::commands::list_accounts,\n            ipc::account_commands::begin_waitlist_check,\n            ipc::account_commands::account_sign_in_status")
+open(p, "w").write(s)
+PY
+expect "lib.rs: the 'mod account;' declaration and bare commands in the registration list pass" 0 "ok" "$d"
+fresh
+python3 -I - "$d/$DESK/lib.rs" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("            ipc::commands::list_accounts,", "            ipc::commands::list_accounts,\n            ipc::account_commands::begin_waitlist_check(),")
+open(p, "w").write(s)
+PY
+expect "a registration entry that calls something is not a bare token" 1 "lib.rs:" "$d"
+fresh
+python3 -I - "$d/$DESK/lib.rs" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("            ipc::commands::list_accounts,", "            ipc::commands::list_accounts,\n            platform_client::PlatformClient,")
+open(p, "w").write(s)
+PY
+expect "naming the platform client in the registration list is not a command" 1 "lib.rs:" "$d"
+fresh
+printf '%s\n' 'collect_commands![' '    ipc::account_commands::begin_waitlist_check,' ']' > "$d/$DESK/backup_job.rs"
+expect "a bare token in a collect_commands list outside lib.rs is not the registration list" 1 "backup_job.rs:2" "$d"
+fresh
+printf '%s\n' 'fn go() { let w = waitlist_status(); }' >> "$d/$DESK/lib.rs"
+expect "the same name outside the registration list fails in lib.rs" 1 "lib.rs:" "$d"
+fresh
+printf '%s\n' 'mod account;' >> "$d/$DESK/state.rs"
+expect "'mod account;' outside lib.rs fails" 1 "state.rs" "$d"
+fresh
+printf '%s\n' 'fn go() { let x = 1; }' 'mod account { pub fn f() { platform_client::go() } }' >> "$d/$DESK/lib.rs"
+expect "an inline 'mod account { }' block in lib.rs is not the declaration" 1 "lib.rs" "$d"
+
+echo "TypeScript is held to the same rule"
+for tok in "import { PlatformClient } from 'platform-client';" 'const s = accountState();' 'const w = waitlistStatus();' 'const p = planPhase;' \
+           'const u = "https://account.dohflow.app/v1/auth/magic-link";' "const u = 'https://account.dohflow.app/v1/account';" 'const t = sessionToken;' \
+           'const u = `https://account.dohflow.app/${x}`;'; do
+  fresh
+  printf '%s\n' "$tok" >> "$d/apps/desktop/src/accounts/list.tsx"
+  expect "ts: $tok" 1 "apps/desktop/src/accounts/list.tsx:2" "$d"
+done
+fresh
+printf '%s\n' '// no PlatformClient here, no https://account.dohflow.app' '/* waitlistStatus */ export const y = "a // b";' >> "$d/apps/desktop/src/main.ts"
+expect "ts: names in comments pass" 0 "ok" "$d"
+fresh
+printf '%s\n' "export const u = 'see https://example.test'; export const v = \"https://account.dohflow.app/v1/account\";" >> "$d/apps/desktop/src/main.ts"
+expect "ts: a // inside a string does not hide what follows it" 1 "apps/desktop/src/main.ts:2" "$d"
+fresh
+printf '%s\n' 'export const s = accountState();' > "$d/apps/desktop/src/bindings.ts"
+expect "ts: the generated bindings.ts is a declaration list, not a use" 0 "ok" "$d"
+fresh
+mkdir -p "$d/apps/desktop/src/account"
+printf '%s\n' 'export const s = accountState(); export const p = planPhase;' > "$d/apps/desktop/src/account/card.tsx"
+expect "ts: the named account directory may use it" 0 "ok" "$d"
+fresh
+printf '%s\n' 'it("x", () => { accountState(); });' > "$d/apps/desktop/src/main.test.tsx"
+expect "ts: a test file outside the named module fails too" 1 "apps/desktop/src/main.test.tsx:1" "$d"
+for p in apps/desktop/src crates "$DESK"; do
+  fresh
+  mv "$d/$p" "$d/$p.gone"
+  expect "the broad scan fails closed when $p is missing" 1 "$p: " "$d"
+done
 
 echo "comments are ignored, strings and attributes are not, the Rust lexer keeps its place"
 fresh
