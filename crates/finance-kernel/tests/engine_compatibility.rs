@@ -1,5 +1,7 @@
-//! Frozen outgoing-engine corpus. Capture BEFORE changing the engine; consumers
-//! always open new temporary copies through the production password path.
+//! Frozen outgoing-engine corpora. Capture BEFORE changing the engine; consumers
+//! always open new temporary copies through the production password path. There is one corpus
+//! per engine generation the project has shipped (see [`GENERATIONS`]); each one is immutable
+//! evidence and every generation's tests run against every build.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use finance_kernel::{
     Account, AccountFlags, AccountId, ActorType, AttachmentId, CashflowRole, CommandEnvelope,
@@ -14,10 +16,34 @@ use uuid::Uuid;
 
 const PASSWORD: &[u8] = b"synthetic outgoing engine compatibility password";
 const ATTACHMENT: &[u8] = b"%PDF-1.4\nsynthetic-engine-attachment\n%%EOF\n";
-const FIXTURE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/sqlcipher-4.5.7.json"
-);
+
+/// One shipped engine generation and the corpus frozen from it.
+struct Generation {
+    /// The linked engine the corpus was captured on (`PRAGMA cipher_version`, `sqlite_version()`).
+    sqlcipher: &'static str,
+    sqlite: &'static str,
+    /// The frozen corpus, relative to this crate's `tests/fixtures`.
+    fixture: &'static str,
+    /// The schema version the corpus was frozen at (see [`at_current_schema`]).
+    schema_version: i64,
+}
+
+/// Oldest first. A generation is appended when the engine moves; none is ever edited or removed.
+const GENERATIONS: [Generation; 2] = [
+    Generation {
+        sqlcipher: "4.5.7 community",
+        sqlite: "3.45.3",
+        fixture: "sqlcipher-4.5.7.json",
+        schema_version: 53,
+    },
+    // Frozen by personal-cfo-5vto5 before the move to SQLCipher 4.20.0 / SQLite 3.54.1.
+    Generation {
+        sqlcipher: "4.14.0 community",
+        sqlite: "3.51.3",
+        fixture: "sqlcipher-4.14.0.json",
+        schema_version: 78,
+    },
+];
 
 #[derive(Serialize, Deserialize)]
 struct Artifact {
@@ -77,20 +103,20 @@ fn canonical(kernel: &Kernel) -> Value {
     })
 }
 
-/// The schema version the outgoing corpus was frozen at. Opening it on a newer
-/// build runs the supported forward migrations, so the expected state is the
-/// frozen one with only `schema_version` advanced to the current version.
-const CORPUS_SCHEMA_VERSION: i64 = 53;
-const _: () = assert!(CURRENT_SCHEMA_VERSION >= CORPUS_SCHEMA_VERSION);
+// Opening a corpus on a newer build runs the supported forward migrations, so the expected state
+// is the frozen one with only `schema_version` advanced to the current version.
+const _: () = assert!(CURRENT_SCHEMA_VERSION >= GENERATIONS[0].schema_version);
+const _: () = assert!(CURRENT_SCHEMA_VERSION >= GENERATIONS[1].schema_version);
 
 /// The frozen canonical state carried forward to the current schema: every
 /// field must still match byte-for-byte, and `schema_version` must equal
 /// [`CURRENT_SCHEMA_VERSION`] (proving the forward migrations ran on the
 /// outgoing engine's vault rather than being skipped).
-fn at_current_schema(frozen: &Value) -> Value {
+fn at_current_schema(generation: &Generation, frozen: &Value) -> Value {
+    let corpus_schema_version = generation.schema_version;
     let mut expected = frozen.clone();
     let metadata = frozen["metadata"].as_str().unwrap();
-    let captured = format!("schema_version: {CORPUS_SCHEMA_VERSION},");
+    let captured = format!("schema_version: {corpus_schema_version},");
     assert_eq!(metadata.matches(&captured).count(), 1, "{metadata}");
     expected["metadata"] = Value::String(metadata.replace(
         &captured,
@@ -99,8 +125,11 @@ fn at_current_schema(frozen: &Value) -> Value {
     expected
 }
 
-fn corpus() -> Corpus {
-    serde_json::from_slice(&fs::read(FIXTURE).expect("frozen outgoing corpus must exist")).unwrap()
+fn corpus(generation: &Generation) -> Corpus {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(generation.fixture);
+    serde_json::from_slice(&fs::read(path).expect("frozen outgoing corpus must exist")).unwrap()
 }
 
 fn install(corpus: &Corpus, root: &Path, with_wal: bool) {
@@ -120,15 +149,15 @@ fn install(corpus: &Corpus, root: &Path, with_wal: bool) {
     }
 }
 
-#[test]
-#[ignore = "manual outgoing-engine capture; requires G3M5_CAPTURE_PATH, never replaces a corpus"]
-fn capture_outgoing_engine_corpus() {
-    let output = std::env::var_os("G3M5_CAPTURE_PATH").expect("explicit output path required");
+/// Build the synthetic vault on the linked engine, which must be `generation`'s, and write the
+/// corpus to a NEW file at `output` (never replacing one).
+fn capture_corpus(generation: &Generation, output: std::ffi::OsString, provenance: Value) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault.db");
     let kernel = Kernel::create_vault(&path, PASSWORD).unwrap();
-    assert_eq!(kernel.cipher_version().unwrap(), "4.5.7 community");
-    assert_eq!(finance_kernel::sqlite_version(), "3.45.3");
+    assert_eq!(kernel.cipher_version().unwrap(), generation.sqlcipher);
+    assert_eq!(finance_kernel::sqlite_version(), generation.sqlite);
+    assert_eq!(CURRENT_SCHEMA_VERSION, generation.schema_version);
     let id = AccountId::from_uuid(Uuid::from_bytes([1; 16]));
     kernel
         .dispatch(CommandEnvelope::new(
@@ -216,15 +245,7 @@ fn capture_outgoing_engine_corpus() {
     assert!(wal.len() > 32);
     files.insert("vault.db-wal".into(), Artifact::from_bytes(&wal));
     let corpus = Corpus {
-        provenance: json!({
-            "sqlcipher": "4.5.7 community", "sqlite": "3.45.3",
-            "rusqlite": "0.32.1", "libsqlite3_sys": "0.30.1",
-            "sqlite_source_id": "2024-04-15 13:34:05 8653b758870e6ef0c98d46b3ace27849054af85da891eb121e9aaa537f1ealt1",
-            "amalgamation_sha256": "943812115199728aee17b9c0a740b692be9337b5e59693333158bf4755df18fe",
-            "decision_commit": "e1bd6790ac8a3444d0a5beeecfec991f022101b6",
-            "features": "bundled-sqlcipher-vendored-openssl,uuid",
-            "wal_capture": "committed after backup checkpoint; before writer close; no SHM retained"
-        }),
+        provenance,
         files,
         settled,
         committed_wal,
@@ -241,94 +262,153 @@ fn capture_outgoing_engine_corpus() {
 }
 
 #[test]
+#[ignore = "manual outgoing-engine capture; requires G3M5_CAPTURE_PATH, never replaces a corpus"]
+fn capture_outgoing_engine_corpus() {
+    let output = std::env::var_os("G3M5_CAPTURE_PATH").expect("explicit output path required");
+    capture_corpus(
+        &GENERATIONS[0],
+        output,
+        json!({
+            "sqlcipher": "4.5.7 community", "sqlite": "3.45.3",
+            "rusqlite": "0.32.1", "libsqlite3_sys": "0.30.1",
+            "sqlite_source_id": "2024-04-15 13:34:05 8653b758870e6ef0c98d46b3ace27849054af85da891eb121e9aaa537f1ealt1",
+            "amalgamation_sha256": "943812115199728aee17b9c0a740b692be9337b5e59693333158bf4755df18fe",
+            "decision_commit": "e1bd6790ac8a3444d0a5beeecfec991f022101b6",
+            "features": "bundled-sqlcipher-vendored-openssl,uuid",
+            "wal_capture": "committed after backup checkpoint; before writer close; no SHM retained"
+        }),
+    );
+}
+
+/// The 4.14.0 / 3.51.3 corpus (personal-cfo-5vto5). Run on the commit BEFORE the engine moved.
+#[test]
+#[ignore = "manual outgoing-engine capture; requires G3M5_CAPTURE_PATH, never replaces a corpus"]
+fn capture_outgoing_engine_corpus_4_14_0() {
+    let output = std::env::var_os("G3M5_CAPTURE_PATH").expect("explicit output path required");
+    capture_corpus(
+        &GENERATIONS[1],
+        output,
+        json!({
+            "sqlcipher": "4.14.0 community", "sqlite": "3.51.3",
+            "rusqlite": "0.40.2", "libsqlite3_sys": "0.38.2",
+            "sqlite_source_id": "2026-03-13 10:38:09 737ae4a34738ffa0c3ff7f9bb18df914dd1cad163f28fd6b6e114a344fe6alt1",
+            "amalgamation_sha256": "ea0bf0b08f688ca5d9312b2e33e7f81b3f4ae54b5016fb062ae1f2632a30a1b9",
+            "capture_base_commit": std::env::var("G3M5_CAPTURE_BASE_COMMIT")
+                .expect("G3M5_CAPTURE_BASE_COMMIT: the commit the capture runs on"),
+            "schema_version": CURRENT_SCHEMA_VERSION,
+            "features": "bundled-sqlcipher-vendored-openssl,uuid",
+            "wal_capture": "committed after backup checkpoint; before writer close; no SHM retained"
+        }),
+    );
+}
+
+#[test]
 fn outgoing_settled_vault_and_attachment_open_repeatedly() {
-    let corpus = corpus();
-    assert_eq!(corpus.provenance["sqlite"], "3.45.3");
-    let dir = tempfile::tempdir().unwrap();
-    install(&corpus, dir.path(), false);
-    for _ in 0..2 {
-        let mut controller = VaultController::open(dir.path().join("vault.db"));
-        controller.unlock(PASSWORD).unwrap();
-        assert_eq!(
-            canonical(controller.kernel().unwrap()),
-            at_current_schema(&corpus.settled)
-        );
-        assert_eq!(
-            controller
-                .kernel()
-                .unwrap()
-                .read_attachment_bytes(corpus.attachment_id)
-                .unwrap(),
-            ATTACHMENT
-        );
-        assert!(controller.health_check().unwrap().is_healthy());
-        controller.lock().unwrap();
+    for generation in &GENERATIONS {
+        let corpus = corpus(generation);
+        assert_eq!(corpus.provenance["sqlite"], generation.sqlite);
+        let dir = tempfile::tempdir().unwrap();
+        install(&corpus, dir.path(), false);
+        for _ in 0..2 {
+            let mut controller = VaultController::open(dir.path().join("vault.db"));
+            controller.unlock(PASSWORD).unwrap();
+            assert_eq!(
+                canonical(controller.kernel().unwrap()),
+                at_current_schema(generation, &corpus.settled),
+                "{}",
+                generation.sqlcipher
+            );
+            assert_eq!(
+                controller
+                    .kernel()
+                    .unwrap()
+                    .read_attachment_bytes(corpus.attachment_id)
+                    .unwrap(),
+                ATTACHMENT
+            );
+            assert!(controller.health_check().unwrap().is_healthy());
+            controller.lock().unwrap();
+        }
     }
 }
 
 #[test]
 fn outgoing_committed_wal_recovers_without_a_shared_memory_index() {
-    let corpus = corpus();
-    let dir = tempfile::tempdir().unwrap();
-    install(&corpus, dir.path(), true);
-    assert!(!dir.path().join("vault.db-shm").exists());
-    let path = dir.path().join("vault.db");
-    let kernel = Kernel::unlock_vault(&path, PASSWORD).unwrap();
-    assert_eq!(canonical(&kernel), at_current_schema(&corpus.committed_wal));
-    assert_eq!(
-        kernel.read_attachment_bytes(corpus.attachment_id).unwrap(),
-        ATTACHMENT
-    );
-    // The normal backup checkpoint must retain every recovered commit.
-    let package = dir.path().join("checkpoint.pcfobk");
-    kernel
-        .export_unattended(
-            &package,
-            "synthetic-incoming",
-            "2026-09-28T00:00:00Z".into(),
-            Uuid::from_bytes([10; 16]),
-        )
-        .unwrap();
-    drop(kernel);
-    let reopened = Kernel::unlock_vault(&path, PASSWORD).unwrap();
-    assert_eq!(
-        canonical(&reopened),
-        at_current_schema(&corpus.committed_wal)
-    );
-    let target = tempfile::tempdir().unwrap();
-    let restored =
-        Kernel::restore_backup(&package, PASSWORD, &target.path().join("vault.db")).unwrap();
-    assert_eq!(
-        canonical(&restored),
-        at_current_schema(&corpus.committed_wal)
-    );
+    for generation in &GENERATIONS {
+        let corpus = corpus(generation);
+        let dir = tempfile::tempdir().unwrap();
+        install(&corpus, dir.path(), true);
+        assert!(!dir.path().join("vault.db-shm").exists());
+        let path = dir.path().join("vault.db");
+        let kernel = Kernel::unlock_vault(&path, PASSWORD).unwrap();
+        assert_eq!(
+            canonical(&kernel),
+            at_current_schema(generation, &corpus.committed_wal),
+            "{}",
+            generation.sqlcipher
+        );
+        assert_eq!(
+            kernel.read_attachment_bytes(corpus.attachment_id).unwrap(),
+            ATTACHMENT
+        );
+        // The normal backup checkpoint must retain every recovered commit.
+        let package = dir.path().join("checkpoint.pcfobk");
+        kernel
+            .export_unattended(
+                &package,
+                "synthetic-incoming",
+                "2026-09-28T00:00:00Z".into(),
+                Uuid::from_bytes([10; 16]),
+            )
+            .unwrap();
+        drop(kernel);
+        let reopened = Kernel::unlock_vault(&path, PASSWORD).unwrap();
+        assert_eq!(
+            canonical(&reopened),
+            at_current_schema(generation, &corpus.committed_wal)
+        );
+        let target = tempfile::tempdir().unwrap();
+        let restored =
+            Kernel::restore_backup(&package, PASSWORD, &target.path().join("vault.db")).unwrap();
+        assert_eq!(
+            canonical(&restored),
+            at_current_schema(generation, &corpus.committed_wal)
+        );
+    }
 }
 
 #[test]
 fn outgoing_v2_package_restores_with_original_key_and_state() {
-    let corpus = corpus();
-    let dir = tempfile::tempdir().unwrap();
-    let package = dir.path().join("outgoing.pcfobk");
-    fs::write(&package, corpus.files["backup-v2.pcfobk"].bytes()).unwrap();
-    let destination = dir.path().join("restored").join("vault.db");
-    assert!(matches!(
-        Kernel::restore_backup(&package, b"wrong", &destination),
-        Err(finance_kernel::KernelError::VaultUnlockFailed)
-    ));
-    assert!(!destination.exists());
-    fs::create_dir_all(destination.parent().unwrap()).unwrap();
-    let restored = Kernel::restore_backup(&package, PASSWORD, &destination).unwrap();
-    assert_eq!(canonical(&restored), at_current_schema(&corpus.settled));
-    assert_eq!(
-        restored
-            .read_attachment_bytes(corpus.attachment_id)
-            .unwrap(),
-        ATTACHMENT
-    );
-    assert_eq!(
-        fs::read(destination.with_extension("db.envelope")).unwrap(),
-        corpus.files["vault.db.envelope"].bytes()
-    );
+    for generation in &GENERATIONS {
+        let corpus = corpus(generation);
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("outgoing.pcfobk");
+        fs::write(&package, corpus.files["backup-v2.pcfobk"].bytes()).unwrap();
+        let destination = dir.path().join("restored").join("vault.db");
+        assert!(matches!(
+            Kernel::restore_backup(&package, b"wrong", &destination),
+            Err(finance_kernel::KernelError::VaultUnlockFailed)
+        ));
+        assert!(!destination.exists());
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        let restored = Kernel::restore_backup(&package, PASSWORD, &destination).unwrap();
+        assert_eq!(
+            canonical(&restored),
+            at_current_schema(generation, &corpus.settled),
+            "{}",
+            generation.sqlcipher
+        );
+        assert_eq!(
+            restored
+                .read_attachment_bytes(corpus.attachment_id)
+                .unwrap(),
+            ATTACHMENT
+        );
+        assert_eq!(
+            fs::read(destination.with_extension("db.envelope")).unwrap(),
+            corpus.files["vault.db.envelope"].bytes()
+        );
+    }
 }
 
 /// Child half of [`incoming_engine_recovers_committed_wal_after_an_abrupt_exit`]:
