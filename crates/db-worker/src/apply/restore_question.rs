@@ -668,3 +668,82 @@ pub(crate) fn apply_repoint(
     }
     Ok(question)
 }
+
+/// What a file's identities say about uploading it again (read-only, class 1 and 1b only). The file
+/// layer decides from this which of "already imported", "ask", "settle the interim first" or "new"
+/// applies, so the decision is the one apply itself uses for the raise and the repoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileStanding {
+    /// The file has no identities: it was never imported here, or is under a fallback fingerprint.
+    NoIdentities,
+    /// At least one identity points at an active transaction: the file is already imported.
+    Active,
+    /// Every identity points at a voided transaction, and an active copy of at least one row exists
+    /// in a batch of the same fingerprint (C4): the identities are to be repointed, not asked about.
+    Interim,
+    /// Every identity points at a voided transaction and nothing active stands in for them: the
+    /// restore question is asked.
+    AllVoided,
+}
+
+pub(crate) fn file_standing(
+    conn: &Connection,
+    ids: &DerivedIds,
+    fingerprint: &FileFingerprint,
+) -> Result<FileStanding, DbError> {
+    let identities = file_identities(conn, fingerprint)?;
+    if identities.is_empty() {
+        return Ok(FileStanding::NoIdentities);
+    }
+    if identities.iter().any(|i| !i.voided) {
+        return Ok(FileStanding::Active);
+    }
+    if interim_copies(conn, ids, fingerprint, &identities)?.is_empty() {
+        Ok(FileStanding::AllVoided)
+    } else {
+        Ok(FileStanding::Interim)
+    }
+}
+
+/// A file's question row as stored: what the file layer reads to authorize a claimed batch's rows and
+/// to derive the question's machine state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QuestionRow {
+    pub(crate) question_id: Uuid,
+    pub(crate) generation: u32,
+    pub(crate) pending: bool,
+    pub(crate) outcome: Option<String>,
+    pub(crate) claimed_batch: Option<Uuid>,
+}
+
+/// The question row of a file, if one was ever raised.
+pub(crate) fn question_row(
+    conn: &Connection,
+    ids: &DerivedIds,
+    fingerprint: &FileFingerprint,
+) -> Result<Option<QuestionRow>, DbError> {
+    let question_id = question_id(ids, fingerprint)?;
+    let disposition = disposition_id(ids, question_id)?;
+    Ok(conn
+        .query_row(
+            "SELECT status, generation, outcome, claimed_source_batch_id
+               FROM import_dispositions
+              WHERE disposition_id = ?1 AND kind = 'restore_question'",
+            [disposition],
+            |r| {
+                Ok(QuestionRow {
+                    question_id,
+                    pending: r.get::<_, String>(0)? == "pending",
+                    generation: u32::try_from(r.get::<_, i64>(1)?).unwrap_or(u32::MAX),
+                    outcome: r.get(2)?,
+                    claimed_batch: r.get(3)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Whether any transaction was made from a record of `batch`: its rows have landed.
+pub(crate) fn claimed_rows_landed(conn: &Connection, batch: Uuid) -> Result<bool, DbError> {
+    Ok(rows_landed_from(conn, batch)?)
+}
