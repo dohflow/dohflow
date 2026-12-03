@@ -10,12 +10,13 @@ use sha2::{Digest, Sha256};
 use std::{fs, io::Write, path::Path};
 use vault_crypto::{derive_kek, unwrap_dek, VaultEnvelope};
 
-/// The linked engine's `sqlite_source_id()` — SQLite 3.51.3 as packaged in
-/// SQLCipher 4.14.0 community (`libsqlite3-sys` 0.38.2; amalgamation SHA-256
-/// `ea0bf0b08f688ca5d9312b2e33e7f81b3f4ae54b5016fb062ae1f2632a30a1b9`). Must
+/// The linked engine's `sqlite_source_id()` — SQLite 3.54.1 as packaged in
+/// SQLCipher 4.20.0 community (`libsqlite3-sys` 0.40.0, `sqlcipher-src` 420.0.0; amalgamation
+/// `sqlcipher/sqlcipher.c` SHA-256
+/// `8cd2347d18886fee4651153fabeeeffb7cec008700987dab1c00261febc4220f`). Must
 /// match `docs/architecture/stack.md`.
 const SOURCE_ID: &str =
-    "2026-03-13 10:38:09 737ae4a34738ffa0c3ff7f9bb18df914dd1cad163f28fd6b6e114a344fe6alt1";
+    "2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6alt1";
 
 /// One shipped engine generation: its frozen corpus (in `finance-kernel`) and the complete logical
 /// state read from that corpus on that engine (in this crate). Oldest first; appended when the
@@ -108,8 +109,7 @@ fn sql_state(conn: &Connection) -> Value {
         let mut stmt = conn.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
         let columns = stmt
             .column_names()
-            .iter()
-            .map(|name| (*name).to_owned())
+            .map(|name| name.to_owned())
             .collect::<Vec<_>>();
         let mut records: Vec<Value> = stmt
             .query_map([], |row| {

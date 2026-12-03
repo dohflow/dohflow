@@ -23,14 +23,14 @@ fails CI. The [table-class manifest](../../crates/db-worker/table_classes.toml)
 and its real-SQLCipher test are the exhaustive table and field inventory; this
 document defines the meaning and compatibility of those bytes.
 
-<!-- vault-format: spec-version=52 -->
+<!-- vault-format: spec-version=53 -->
 <!-- vault-format: schema-version=78 -->
 <!-- vault-format: envelope-version=1 -->
 <!-- vault-format: backup-write-version=2 -->
 <!-- vault-format: backup-read-versions=1,2 -->
 <!-- vault-format: backup-manifest-version=1 -->
-<!-- vault-format: engine-sqlcipher=4.14.0 community -->
-<!-- vault-format: engine-sqlite=3.51.3 -->
+<!-- vault-format: engine-sqlcipher=4.20.0 community -->
+<!-- vault-format: engine-sqlite=3.54.1 -->
 
 ## Local vault files and key hierarchy
 
@@ -272,6 +272,7 @@ synthetic no-app recovery test before any such public claim.
   door, and that a client MUST run the receiver checks on the exact bytes it uploads), binds the
   receiver-check rule set to `engine_version`, and adds the typed failure
   `AuthenticatedEnvelopeInvalid` to C.11. No wire layout or vector changes.
+- `spec-version = 53` (personal-cfo-5vto5; provisional: it settles at merge) moves the engine markers to SQLCipher 4.20.0 community / SQLite 3.54.1, the engine that carries SQLite's fix for RUSTSEC-2026-0459 (a `-wal` whose page size differs from the database's no longer leaves uninitialized page-cache memory in a page read). No vault, envelope, backup, wire layout, write-set rule, vector, `engine_version` or schema change: every vault and backup package the 4.14.0 engine wrote opens unchanged, shown by the frozen corpus in `crates/finance-kernel/tests/fixtures/sqlcipher-4.14.0.json`.
 - `spec-version = 52` (personal-cfo-0g528.3, S3b part 3a, no schema change, `dohflow-engine-5`; provisional: it settles at merge) gives `CommitImportedTransaction` an OPTIONAL payload member `identity` (the cross-device identity the row claims: its derived id and its components, externally tagged `provider` or `file`; absent when the row has none, so every payload written before it is byte for byte unchanged and decodes). **Apply decides a claimed row by what `import_identities` holds** (ADR 0074 Addendum J item 3): it recomputes the id from the components (ADR 0013-A section 9 or 12) and refuses a mismatch, binds the components to the row (a provider row's connection is its batch's `connector_connection_id`, its transaction id its record's `external_id`, its account key the record's own, and its ledger id the derived id; a file row's fingerprint is its batch's and its ledger id the id of the batch and ordinal), looks the identity up by identity (never by ledger id), and computes the comparison snapshot itself, so a payload cannot forge one. No identity row: the commit proceeds, the identity is recorded with its snapshot and the committed decision names it. Equal: a no-op, one `merged` decision (its id a content id of the identity and `merged`) and an audit line. Differing: nothing is committed, and one pending `provider_revision` or `file_row_conflict` disposition is recorded or its `detail` (the names of the fields that differ) updated, never surfaced. The identity's transaction voided: a no-op. Every refusal is a deterministic `PayloadInvalid`. The engine moves to `dohflow-engine-5` (C.13): a replica of engine 4 would commit the row without the identity. The payload schema version stays 1.
 - `spec-version = 51` (personal-cfo-0g528.3, S3b part 2, schema version 78, `dohflow-engine-4`; provisional: it settles at merge) makes `dedupe_decisions` a class-1 table keyed to what a decision is about (B.2): it gains `identity_id` and `transaction_id`, and loses `staged_transaction_id` and the `flagged` decision, which becomes two class-3 columns on the staged row (`flag_reason`, `flag_matched_transaction_id`; they are in neither format). `CommitImportedTransaction` (and the retired `CommitStaged`'s replay) write a committed decision with its `transaction_id`; a replayed `CommitStaged` writes a flag on the staged row and no flagged or skipped decision, and the skip of a staged row writes none either, until `personal-cfo-5ymg8.6` makes it a command. Migration 78 converts the rows (a decision it cannot key stays, with NULL keys, and is counted) and, like 77, **refuses, atomically and before it writes anything, on a vault that holds a `sync_base` or a `sync_genesis` row**; it is a row-writing migration, so a replica refuses a snapshot below it (C.8). The write set of those three variants changes, so the engine moves to `dohflow-engine-4` (C.13).
 - `spec-version = 50` (personal-cfo-0g528.3, S3b part 1, schema version 77; provisional: it settles at merge) adds the two class-1 tables of ADR 0074 Addendum J (B.2 `import_identities`, `import_dispositions`): the cross-device identity of a committed import row, with the snapshot a later commit of it is compared against, and the decisions about an identity or a file. Both are in both formats and carry no class-3 reference. The migration **refuses, atomically and before it writes anything, on a vault that holds a `sync_base` or a `sync_genesis` row**, because it backfills identities for what the vault imported before, and a write to class-1 rows outside a command is in no log row and no envelope; a vault that never enabled Sync backfills, and a later genesis carries the rows to every replica. A replica **refuses a snapshot below that migration** (C.8). No wire layout, write-set rule, vector or `engine_version` change; the tables stay empty of new rows until the commit rule of a later part.
@@ -571,8 +572,9 @@ synthetic no-app recovery test before any such public claim.
   refuses a newer or unrecognized schema as described above. No version of the
   app promises to open a vault written by a later one.
 - The SQLCipher/SQLite engine pair is pinned in
-  [stack.md](stack.md) (SQLCipher 4.14.0 community, SQLite 3.51.3, which carry
-  the WAL-reset fix from `personal-cfo-g3m.5`), mirrored by the markers above,
+  [stack.md](stack.md) (SQLCipher 4.20.0 community, SQLite 3.54.1, which carry
+  the WAL-reset fix from `personal-cfo-g3m.5` and the fix for RUSTSEC-2026-0459 from
+  `personal-cfo-5vto5`), mirrored by the markers above,
   and exercised by the cross-version vault test. A compatible reader must honor
   the exact engine and migration policy, not just parse the outer envelope.
 - No real financial records, vault paths, credentials, or keys appear in this

@@ -62,9 +62,24 @@ allow = [
 # (replace the dependency, document an explicit exception, or block),
 # never silently added to `exceptions` by an agent.
 confidence-threshold = 0.8
-# No [[licenses.exceptions]] entries exist at review time — see the review
-# doc (docs/security/release-review-v0.1.md, item 3) for whether any were
-# needed. Do not add one here without an owner decision recorded in that doc.
+# One [[licenses.exceptions]] entry exists (below), added by an owner decision
+# recorded in docs/security/release-review-v0.1.md, item 3b. Do not add another
+# without an owner decision recorded in that doc.
+
+# Owner decision 2026-12-02 (personal-cfo-5vto5, through 05-decisions; the owner's words:
+# "we can allow both (1) for the license question"; option 1 was a scoped exception for this one
+# crate, not a global allow). `sqlcipher-src`, the SQLCipher source bundle that `libsqlite3-sys`
+# 0.40 builds, declares `MIT AND BSD-3-Clause AND blessing AND WTFPL`. MIT is the crate's own build
+# wrapper and BSD-3-Clause is SQLCipher. `blessing` is SQLite's own public-domain dedication in the
+# SQLite source it bundles. `WTFPL` is the second license offered by the bundled LibTomCrypt (dual
+# public domain / WTFPL), whose source ships in the crate while this build uses OpenSSL as the
+# provider (asserted by crates/db-worker/tests/engine_contract.rs). All are permissive, with no
+# copyleft or source-disclosure obligation, and none conflicts with AGPL-3.0-only. Recorded in
+# docs/security/release-review-v0.1.md item 3b. Do not widen this entry or copy it for another crate
+# without a new owner decision.
+[[licenses.exceptions]]
+crate = "sqlcipher-src"
+allow = ["blessing", "WTFPL"]
 
 [licenses.private]
 ignore = true
