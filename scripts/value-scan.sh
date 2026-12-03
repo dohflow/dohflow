@@ -164,7 +164,13 @@ done
 #     card-number-shaped by construction, in every case's prefix. The file is synthetic (built from
 #     public values by `crates/sync-core/tests/container_peek.rs`, which fails if the committed
 #     file drifts; personal-cfo-v98vd AC29).
-value_fixture_exceptions='docs/architecture/vectors/check-envelope-v1.json|docs/architecture/vectors/container-peek-v1.json|crates/observability/src/lib.rs|crates/finance-kernel/tests/log_redaction.rs|crates/finance-kernel/tests/side_file_leak.rs|crates/db-worker/tests/payload_v1.rs|crates/db-worker/tests/fixtures/payload_v1/set_debt_terms.json'
+#   - crates/db-worker/tests/fixtures/sqlcipher-4.14.0-state.json — the frozen logical state of the
+#     outgoing engine's synthetic corpus (personal-cfo-5vto5). Its created_at/updated_at columns hold
+#     epoch-microsecond integers, which are sixteen digits and so card-number-shaped by construction
+#     (e.g. 1796256527051583). The data is synthetic (built by the capture test from fixed fake
+#     inputs, never a real vault) and the file was checked by hand; it is immutable evidence and is
+#     never regenerated or edited, so the timestamps cannot be changed to dodge the scan.
+value_fixture_exceptions='docs/architecture/vectors/check-envelope-v1.json|docs/architecture/vectors/container-peek-v1.json|crates/observability/src/lib.rs|crates/finance-kernel/tests/log_redaction.rs|crates/finance-kernel/tests/side_file_leak.rs|crates/db-worker/tests/payload_v1.rs|crates/db-worker/tests/fixtures/payload_v1/set_debt_terms.json|crates/db-worker/tests/fixtures/sqlcipher-4.14.0-state.json'
 
 check "SSN-shaped string" "$SSN_RE" "$value_fixture_exceptions"
 check "card-number-shaped string" "$CARD_RE" "$value_fixture_exceptions"
