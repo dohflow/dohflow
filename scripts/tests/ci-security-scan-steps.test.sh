@@ -41,6 +41,7 @@ ALWAYS=(
   "Secret scan is scoped to the change (real gitleaks)"
   "Real-value scan (bank names, SSN/card shapes)"
   "ADR tier check (business phrases in docs/adr, docs/research)"
+  "Curve25519 backend guard (RUSTSEC-2026-0620)"
   "Dependency license scan — Rust (cargo deny)"
   "Install frontend dependencies"
   "Dependency license scan — frontend"
