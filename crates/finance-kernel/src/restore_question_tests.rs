@@ -762,3 +762,42 @@ fn an_interrupted_import_anyway_is_resumed_without_a_second_claim() {
         assert_eq!(causation, Some(claim_meta.command_id));
     }
 }
+
+#[test]
+fn settling_a_question_answered_without_this_devices_upload_skips_what_it_held() {
+    let (_dir, kernel, account, _again, question) = voided_and_uploaded_again(&TWO_ROWS);
+    // The question is answered by a command this call did not send (another device's, in a synced
+    // vault): the held upload is still staged and the question reads as answered.
+    kernel
+        .worker
+        .dispatch(
+            meta(),
+            WriteCommand::DismissRestore {
+                question_id: question.question_id,
+                generation: 1,
+            },
+        )
+        .unwrap();
+    let listed = kernel.restore_questions().unwrap().remove(0);
+    assert!(matches!(
+        listed.state,
+        RestoreQuestionState::Answered {
+            outcome: RestoreOutcome::Dismissed,
+            ..
+        }
+    ));
+    assert_eq!(
+        listed.held_batches.len(),
+        1,
+        "the held upload is still here"
+    );
+    assert_eq!(
+        kernel
+            .settle_answered_restore_question(question.question_id)
+            .unwrap(),
+        2,
+        "its two rows are skipped"
+    );
+    assert!(kernel.restore_questions().unwrap().is_empty());
+    assert_eq!(balance(&kernel, account), 0, "nothing was imported");
+}

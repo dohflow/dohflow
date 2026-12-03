@@ -987,3 +987,52 @@ fn a_row_the_planner_never_authorized_is_a_no_op_through_the_row_gate_alone() {
     );
     let _ = winner_row;
 }
+
+#[test]
+fn a_staged_row_marked_committed_against_a_transaction_that_never_exists_is_reset_to_skipped() {
+    // What a claim that won here and lost on a rebase leaves: rows marked committed, with the id of a
+    // transaction the rebase never creates (the replayed claim and rows no-op through the row gate).
+    let (_dir, worker) = worker();
+    let account = account(&worker, "Checking");
+    let (_, rows) = file_rows(&worker, account, &[(1, -700), (2, -900), (3, -1100)]);
+    let dangling = Uuid::now_v7();
+    worker
+        .lock()
+        .conn
+        .execute(
+            "UPDATE staged_transactions
+                SET commit_status = 'committed', committed_transaction_id = ?2
+              WHERE id = ?1",
+            rusqlite::params![rows[0].as_uuid(), dangling],
+        )
+        .unwrap();
+    // A row that really committed, and one still waiting.
+    worker.commit_staged(meta(), rows[1], false).unwrap();
+    let real = committed_to(&worker, rows[1]).expect("the second row committed to a transaction");
+
+    assert_eq!(worker.skip_dangling_staged_rows(FINGERPRINT).unwrap(), 1);
+    assert_eq!(staged_status(&worker, rows[0]).0, "skipped");
+    assert_eq!(
+        staged_status(&worker, rows[1]).0,
+        "committed",
+        "a committed row whose transaction exists is left alone"
+    );
+    assert_eq!(committed_to(&worker, rows[1]), Some(real));
+    assert_eq!(
+        staged_status(&worker, rows[2]).0,
+        "staged",
+        "a waiting row is not touched"
+    );
+    assert_eq!(
+        worker.skip_dangling_staged_rows(FINGERPRINT).unwrap(),
+        0,
+        "once reset there is nothing left to reset"
+    );
+    assert_eq!(
+        worker
+            .skip_dangling_staged_rows("sha256:other-file")
+            .unwrap(),
+        0,
+        "only the file's own rows"
+    );
+}

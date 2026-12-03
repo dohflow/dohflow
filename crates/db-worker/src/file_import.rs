@@ -289,15 +289,16 @@ struct LoggedAnswer {
 
 /// Every confirm, dismiss and claim in the operation log, in log order, decoded.
 ///
-/// A command is **this device's own** when the log shows it was issued here: a rebase replayed it
-/// (`rebased_from`), it is still in this device's outbox, or Sync was never on so every row is local
-/// (`applied_base_seq` is NULL). A pulled envelope has none of the three. `node_id` is no help: it is
-/// this device's id on every row.
+/// A command is **this device's own** by the rule the rebase itself uses to tell its own accepted
+/// envelopes from pulled ones: it has a `sync_outbox` row (every local apply while Sync is on writes
+/// one in the same transaction, and nothing deletes one except the rebase's rebuild), or its log row
+/// carries `rebased_from` (the rebuild re-applies the device's own commands with it). A pulled
+/// envelope has neither. `node_id` is no help: it is this vault's id on every row. With Sync off no
+/// command has either, so nothing reads as this device's loss; the call's own result covers that case.
 fn logged_answers(conn: &rusqlite::Connection) -> Result<Vec<LoggedAnswer>, DbError> {
     let mut stmt = conn.prepare(
         "SELECT ol.payload, ol.command_id, ol.correlation_id, ol.actor_type, ol.actor_id,
                 (ol.rebased_from IS NOT NULL
-                  OR ol.applied_base_seq IS NULL
                   OR EXISTS (SELECT 1 FROM sync_outbox so WHERE so.command_id = ol.command_id))
            FROM operation_log ol
           WHERE ol.operation_type IN ('confirm_restore', 'dismiss_restore', 'claim_import_anyway')
@@ -428,5 +429,33 @@ impl DbWorker {
                 issued_at: crate::IssuedAt::now(),
             })
         }))
+    }
+}
+
+impl DbWorker {
+    /// Reset this device's staged rows of a file that name a transaction that does not exist to
+    /// `skipped`, and return how many. A claim that won here and lost on a rebase leaves its rows
+    /// marked committed against transactions the rebase never creates (the replayed claim and rows
+    /// no-op through the row gate); the import was lost, so those rows are not imported. Device-local
+    /// (class 3): no command, nothing replicates. A committed row whose transaction exists is left
+    /// alone.
+    ///
+    /// # Errors
+    /// [`DbError`] on a storage failure.
+    pub fn skip_dangling_staged_rows(&self, file_fingerprint: &str) -> Result<u32, DbError> {
+        let guard = self.lock();
+        let reset = guard.conn.execute(
+            "UPDATE staged_transactions SET commit_status = 'skipped'
+              WHERE commit_status = 'committed'
+                AND committed_transaction_id IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM ledger_transactions lt
+                                 WHERE lt.id = staged_transactions.committed_transaction_id)
+                AND source_record_id IN (
+                      SELECT sr.id FROM source_records sr
+                        JOIN source_batches sb ON sb.id = sr.source_batch_id
+                       WHERE sb.file_fingerprint = ?1)",
+            [file_fingerprint],
+        )?;
+        Ok(u32::try_from(reset).unwrap_or(u32::MAX))
     }
 }

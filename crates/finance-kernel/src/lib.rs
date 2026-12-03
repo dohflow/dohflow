@@ -4575,7 +4575,9 @@ impl Kernel {
     /// whose claim won but whose rows were never all sent is **resumed** (its held rows commit with the
     /// stored claim's correlation and cause, and no second claim is sent), and a question answered
     /// without this device's upload (on another device, or by a restore or a dismissal) has its held
-    /// rows skipped so nothing stays staged. Returns how many rows were committed or skipped. A
+    /// rows skipped so nothing stays staged. A row this device marked committed for a claim that lost
+    /// on a rebase (its transaction never exists) is reset to skipped too. Returns how many rows were
+    /// committed, skipped or reset. A
     /// question still pending, or whose claimed upload is being imported on another device, is left
     /// alone.
     ///
@@ -4602,6 +4604,9 @@ impl Kernel {
             }
             RestoreQuestionState::Answered { .. } => {
                 self.skip_held_rows(&info.held_batches, None)?
+                    + self
+                        .worker
+                        .skip_dangling_staged_rows(&info.file_fingerprint)?
             }
             _ => 0,
         };

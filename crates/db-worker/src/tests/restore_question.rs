@@ -1984,6 +1984,8 @@ fn own_answer_lost(worker: &DbWorker) -> bool {
     crate::file_import::own_answer_lost(&conn, &row).unwrap()
 }
 
+/// A vault with a voided file and a pending question, **with Sync on** (a base image at server seq 5),
+/// so a command issued here writes a `sync_outbox` row.
 fn voided_and_raised() -> (tempfile::TempDir, DbWorker) {
     let (dir, worker) = worker();
     let account = account(&worker, "Checking");
@@ -1991,13 +1993,15 @@ fn voided_and_raised() -> (tempfile::TempDir, DbWorker) {
     void(&worker, up.ledger_id(&worker, 1));
     void(&worker, up.ledger_id(&worker, 2));
     raise(&worker);
+    worker.initialize_base_image(5).unwrap();
     (dir, worker)
 }
 
 #[test]
 fn an_answer_another_device_sequenced_and_lost_does_not_read_as_this_devices_own() {
     let (_dir, worker) = voided_and_raised();
-    // Device B's dismiss wins; device C's confirm, at the same generation, is a pulled no-op.
+    // Device B's dismiss wins; device C's confirm, at the same generation, is a pulled no-op: both
+    // arrive with no `rebased_from` and no outbox row.
     pulled_dismiss(&worker, 5, 1);
     pulled_confirm(&worker, 6, 1);
     assert_eq!(
@@ -2011,11 +2015,43 @@ fn an_answer_another_device_sequenced_and_lost_does_not_read_as_this_devices_own
 }
 
 #[test]
-fn this_devices_answer_sent_after_the_winner_was_pulled_reads_as_lost() {
+fn this_devices_unpushed_answer_sent_after_the_winner_was_pulled_reads_as_lost() {
+    // Marker (a): the answer has a `sync_outbox` row, the rebase's own test for a local command.
     let (_dir, worker) = voided_and_raised();
     pulled_dismiss(&worker, 5, 1);
     confirm(&worker, 1).unwrap();
+    assert_eq!(
+        count(&worker, "SELECT COUNT(*) FROM sync_outbox"),
+        1,
+        "the local answer is in the outbox"
+    );
     assert!(own_answer_lost(&worker), "the winner is not this device's");
+}
+
+#[test]
+fn an_answer_a_rebase_re_applied_as_this_devices_own_reads_as_lost() {
+    // Marker (b): a rebase re-applies the device's own command after the pulled base with
+    // `rebased_from` set. (This is the unit-level proof; a real pull and rebase that leaves the loser
+    // in the log needs the rebase plan to stop queueing these commands, which is its own bead.)
+    let (_dir, worker) = voided_and_raised();
+    pulled_dismiss(&worker, 5, 1);
+    worker
+        .dispatch_rebase_step(
+            meta(),
+            &WriteCommand::ConfirmRestore {
+                question_id: question_id(&worker),
+                file_fingerprint: FINGERPRINT.to_owned(),
+                generation: 1,
+            },
+            StepContext {
+                applied_base_seq: Some(6),
+                rebased_from: Some(3),
+                record_outbox: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(count(&worker, "SELECT COUNT(*) FROM sync_outbox"), 0);
+    assert!(own_answer_lost(&worker));
 }
 
 #[test]
@@ -2024,6 +2060,19 @@ fn a_winner_of_this_device_is_not_a_loss_whatever_follows_it() {
     dismiss(&worker, 1);
     confirm(&worker, 1).unwrap();
     assert!(!own_answer_lost(&worker), "its own answer won");
+}
+
+#[test]
+fn with_sync_off_nothing_reads_as_this_devices_loss() {
+    let (_dir, worker) = worker();
+    let account = account(&worker, "Checking");
+    let up = imported(&worker, account, &[(1, -700)]);
+    void(&worker, up.ledger_id(&worker, 1));
+    raise(&worker);
+    pulled_dismiss(&worker, 5, 1);
+    confirm(&worker, 1).unwrap();
+    assert_eq!(count(&worker, "SELECT COUNT(*) FROM sync_outbox"), 0);
+    assert!(!own_answer_lost(&worker));
 }
 
 #[test]
