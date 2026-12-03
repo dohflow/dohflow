@@ -65,6 +65,7 @@ fn an_imported_transaction_references_the_record_it_was_imported_from() {
         category_id: None,
         forced: false,
         identity: None,
+        authorization: None,
     };
     assert_eq!(
         closure_references(&command),
@@ -98,7 +99,7 @@ fn the_local_import_path_names_no_existing_artifact() {
 
 #[test]
 fn every_variant_that_carries_a_batch_record_or_attachment_id_is_a_decision_made_here() {
-    // The four commands that carry such an id today. A new one fails this test until its author has
+    // The five commands that carry such an id today. A new one fails this test until its author has
     // decided what it references and added it to the match in `sync_references.rs`; the match itself
     // already fails to compile for any new variant.
     let expected: BTreeSet<String> = [
@@ -108,8 +109,11 @@ fn every_variant_that_carries_a_batch_record_or_attachment_id_is_a_decision_made
         "AttachSourceRecord",
         // Moves a batch's device-local state.
         "UpdateBatchState",
-        // Names the record it was imported from: the only one that references an artifact.
+        // Names the record it was imported from: references an artifact.
         "CommitImportedTransaction",
+        // Names a record of the claimant's batch (apply derives the batch from it): references an
+        // artifact, so the delta carries the batch ahead of the claim.
+        "ClaimImportAnyway",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -128,4 +132,40 @@ fn the_match_has_no_wildcard_arm() {
         !code.contains("_ =>") && !code.contains("_ if"),
         "a wildcard arm would turn a new variant into a silent default"
     );
+}
+
+#[test]
+fn a_claim_references_the_record_of_the_batch_it_names() {
+    let record = core_ledger::SourceRecordId::new();
+    let claim = WriteCommand::ClaimImportAnyway {
+        question_id: uuid::Uuid::from_u128(1),
+        generation: 1,
+        source_record_id: record,
+    };
+    assert_eq!(
+        closure_references(&claim),
+        vec![sync_core::artifact_closure::PayloadRef::Record(
+            *record.as_uuid().as_bytes()
+        )]
+    );
+    // The other four reference no artifact: they read class-1 identity and disposition rows.
+    for command in [
+        WriteCommand::RaiseRestoreQuestion {
+            file_fingerprint: String::new(),
+        },
+        WriteCommand::ConfirmRestore {
+            question_id: uuid::Uuid::from_u128(1),
+            file_fingerprint: String::new(),
+            generation: 1,
+        },
+        WriteCommand::DismissRestore {
+            question_id: uuid::Uuid::from_u128(1),
+            generation: 1,
+        },
+        WriteCommand::RepointImportIdentities {
+            file_fingerprint: String::new(),
+        },
+    ] {
+        assert!(closure_references(&command).is_empty());
+    }
 }

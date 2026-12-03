@@ -26,6 +26,103 @@ pub const PIN_VAULT_ID: u128 = 0x0198_c2c1_5f0a_7c3d_8a4e_9b1d_f000_0001;
 pub const ORACLE_FINGERPRINT: &str =
     "sha256:2c30d6d4f9c6954bfc4f2e31460da5660e8d4aa9d893b6228eddc467516a6830";
 
+/// The fingerprint of the file the restore-question samples import: their own, so they depend on
+/// nothing the import commit's setup stages (personal-cfo-0g528.3, S3c part 1).
+pub const RESTORE_FINGERPRINT: &str =
+    "sha256:0000000000000000000000000000000000000000000000000000000000000f01";
+/// The fingerprint of the file the repoint sample's interim state is built on.
+pub const REPOINT_FINGERPRINT: &str =
+    "sha256:0000000000000000000000000000000000000000000000000000000000000f02";
+
+/// The key a vault derives ids under.
+pub fn key_of(vault: Uuid) -> core_ids::DerivedIdKey {
+    core_ids::DerivedIdKey::for_vault(&vault)
+}
+
+/// The key the engine pin's vault derives ids under.
+pub fn pin_key() -> core_ids::DerivedIdKey {
+    key_of(Uuid::from_u128(PIN_VAULT_ID))
+}
+
+/// The restore question of a file: a content id of its decoded fingerprint.
+pub fn question_id_of(key: &core_ids::DerivedIdKey, fingerprint: &str) -> Uuid {
+    let fingerprint = core_ids::FileFingerprint::parse(fingerprint).unwrap();
+    key.content_id(
+        "import.restore-question",
+        &[fingerprint.as_bytes().as_slice()],
+    )
+    .unwrap()
+}
+
+/// The ledger id of an upload's row: a content id of its batch and ordinal.
+pub fn file_ledger_id(key: &core_ids::DerivedIdKey, batch: Uuid, ordinal: i64) -> TransactionId {
+    TransactionId::from_uuid(
+        key.content_id(
+            "txn.import",
+            &[
+                batch.as_bytes().as_slice(),
+                ordinal.to_be_bytes().as_slice(),
+            ],
+        )
+        .unwrap(),
+    )
+}
+
+/// The ledger id of a restore's copy of a file's row at `ordinal`, at `generation`.
+pub fn restore_copy_id(
+    key: &core_ids::DerivedIdKey,
+    fingerprint: &str,
+    ordinal: i64,
+    generation: i64,
+) -> TransactionId {
+    let fingerprint = core_ids::FileFingerprint::parse(fingerprint).unwrap();
+    TransactionId::from_uuid(
+        key.content_id(
+            "import.restore-copy",
+            &[
+                fingerprint.as_bytes().as_slice(),
+                ordinal.to_be_bytes().as_slice(),
+                generation.to_be_bytes().as_slice(),
+            ],
+        )
+        .unwrap(),
+    )
+}
+
+/// The commit of a file row of `batch` (whose record is `record`), claiming its identity when
+/// `identity` is set, under `authorization` when one is given.
+pub fn file_commit(
+    key: &core_ids::DerivedIdKey,
+    fingerprint: &str,
+    batch: u128,
+    record: u128,
+    ordinal: u32,
+    identity: bool,
+    authorization: Option<db_worker::RestoreAuthorization>,
+) -> WriteCommand {
+    let parsed = core_ids::FileFingerprint::parse(fingerprint).unwrap();
+    WriteCommand::CommitImportedTransaction {
+        transaction_id: file_ledger_id(key, u(batch), i64::from(ordinal)),
+        account_id: account(1),
+        source_record_id: SourceRecordId::from_uuid(u(record)),
+        occurred_at: instant(),
+        amount: usd(-2_450),
+        counterparty: Some("corner shop".into()),
+        memo: Some("CORNER SHOP 7".into()),
+        transaction_date: None,
+        category_id: None,
+        forced: false,
+        identity: identity.then(|| db_worker::ImportIdentityClaim {
+            identity_id: key.file_row_id(&parsed, ordinal).unwrap(),
+            components: db_worker::ImportIdentityComponents::File {
+                file_fingerprint: fingerprint.to_owned(),
+                row_ordinal: ordinal,
+            },
+        }),
+        authorization,
+    }
+}
+
 pub fn u(n: u128) -> Uuid {
     Uuid::from_u128(0x0198_c2c1_5f0a_7c3d_8a4e_9b1d_0000_0000 + n)
 }
@@ -406,6 +503,7 @@ pub fn samples() -> Vec<(&'static str, WriteCommand)> {
                 category_id: Some(category(25)),
                 forced: true,
                 identity: None,
+                authorization: None,
             },
         ),
         (
@@ -715,6 +813,44 @@ pub fn samples() -> Vec<(&'static str, WriteCommand)> {
             "reinstate_scenario",
             WriteCommand::ReinstateScenario { id: u(90) },
         ),
+        // The restore question (personal-cfo-0g528.3, S3c part 1): each runs, in `ORDER`, on the
+        // state the one before it left. The generation each carries is the one the pin vault's
+        // question has when the sample applies (the harness's `before` brings it there).
+        (
+            "raise_restore_question",
+            WriteCommand::RaiseRestoreQuestion {
+                file_fingerprint: RESTORE_FINGERPRINT.to_owned(),
+            },
+        ),
+        (
+            "confirm_restore",
+            WriteCommand::ConfirmRestore {
+                question_id: question_id_of(&pin_key(), RESTORE_FINGERPRINT),
+                file_fingerprint: RESTORE_FINGERPRINT.to_owned(),
+                generation: 1,
+            },
+        ),
+        (
+            "dismiss_restore",
+            WriteCommand::DismissRestore {
+                question_id: question_id_of(&pin_key(), RESTORE_FINGERPRINT),
+                generation: 2,
+            },
+        ),
+        (
+            "claim_import_anyway",
+            WriteCommand::ClaimImportAnyway {
+                question_id: question_id_of(&pin_key(), RESTORE_FINGERPRINT),
+                generation: 3,
+                source_record_id: SourceRecordId::from_uuid(u(951)),
+            },
+        ),
+        (
+            "repoint_import_identities",
+            WriteCommand::RepointImportIdentities {
+                file_fingerprint: REPOINT_FINGERPRINT.to_owned(),
+            },
+        ),
     ]
 }
 
@@ -725,6 +861,34 @@ pub fn samples() -> Vec<(&'static str, WriteCommand)> {
 /// `<variant>+<label>`. They are not payload fixtures: `payload_v1.rs` freezes `samples()` alone.
 pub fn alternates() -> Vec<(&'static str, &'static str, WriteCommand)> {
     vec![
+        (
+            // The raise while the question is pending: nothing changes (a re-upload does not raise
+            // the generation).
+            "raise_restore_question",
+            "while_pending",
+            WriteCommand::RaiseRestoreQuestion {
+                file_fingerprint: RESTORE_FINGERPRINT.to_owned(),
+            },
+        ),
+        (
+            // A row of the claimed batch (`u(950)`), committed under the claim's authorization over
+            // the identity that points at a voided row: the row commits and the identity moves
+            // (`dohflow-engine-6`). It runs after the claim, so it is pinned under the claim.
+            "claim_import_anyway",
+            "then_a_row_of_the_claimed_batch",
+            file_commit(
+                &pin_key(),
+                RESTORE_FINGERPRINT,
+                950,
+                951,
+                1,
+                true,
+                Some(db_worker::RestoreAuthorization {
+                    question_id: question_id_of(&pin_key(), RESTORE_FINGERPRINT),
+                    generation: 3,
+                }),
+            ),
+        ),
         (
             // A file row that claims its cross-device identity (`dohflow-engine-5`): on the batch the
             // pin vault stages (`u(920)`, with `ORACLE_FINGERPRINT`), its second source record, with
@@ -758,6 +922,7 @@ pub fn alternates() -> Vec<(&'static str, &'static str, WriteCommand)> {
                             row_ordinal: 2,
                         },
                     }),
+                    authorization: None,
                 }
             },
         ),

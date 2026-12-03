@@ -5,7 +5,9 @@
 mod common;
 
 use db_worker::payload::{decode_payload, encode_payload, PAYLOAD_SCHEMA_VERSION};
-use db_worker::{ImportIdentityClaim, ImportIdentityComponents, WriteCommand};
+use db_worker::{
+    ImportIdentityClaim, ImportIdentityComponents, RestoreAuthorization, WriteCommand,
+};
 
 use common::samples::{samples, u};
 
@@ -43,6 +45,7 @@ fn with(claim: ImportIdentityClaim) -> WriteCommand {
             category_id,
             forced,
             identity: Some(claim),
+            authorization: None,
         },
         _ => unreachable!(),
     }
@@ -122,5 +125,85 @@ fn an_unknown_member_in_a_claim_is_refused() {
         },
     });
     let json = text(&command).replace(r#""identity_id""#, r#""extra":"x","identity_id""#);
+    assert!(decode_payload(PAYLOAD_SCHEMA_VERSION, json.as_bytes()).is_err());
+}
+
+/// The restore authorization (`personal-cfo-0g528.3`, S3c part 1, `dohflow-engine-6`) travels in a second
+/// OPTIONAL member, frozen here. With it absent the payload is byte for byte what it was.
+fn with_authorization(authorization: Option<RestoreAuthorization>) -> WriteCommand {
+    match with(ImportIdentityClaim {
+        identity_id: u(704),
+        components: ImportIdentityComponents::File {
+            file_fingerprint: common::samples::ORACLE_FINGERPRINT.to_owned(),
+            row_ordinal: 3,
+        },
+    }) {
+        WriteCommand::CommitImportedTransaction {
+            transaction_id,
+            account_id,
+            source_record_id,
+            occurred_at,
+            amount,
+            counterparty,
+            memo,
+            transaction_date,
+            category_id,
+            forced,
+            identity,
+            ..
+        } => WriteCommand::CommitImportedTransaction {
+            transaction_id,
+            account_id,
+            source_record_id,
+            occurred_at,
+            amount,
+            counterparty,
+            memo,
+            transaction_date,
+            category_id,
+            forced,
+            identity,
+            authorization,
+        },
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn a_payload_without_an_authorization_has_no_member_for_it() {
+    let json = text(&with_authorization(None));
+    assert!(!json.contains("authorization"), "{json}");
+    // The identity's own encoding is the one the engine-5 fixtures froze, unchanged.
+    assert!(
+        json.contains(r#""identity":{"components":{"file":{"file_fingerprint":"#),
+        "{json}"
+    );
+}
+
+#[test]
+fn an_authorization_is_frozen_and_round_trips() {
+    let command = with_authorization(Some(RestoreAuthorization {
+        question_id: u(705),
+        generation: 3,
+    }));
+    let json = text(&command);
+    assert!(
+        json.contains(
+            r#""authorization":{"generation":"3","question_id":"0198c2c1-5f0a-7c3d-8a4e-9b1d000002c1"}"#
+        ),
+        "{json}"
+    );
+    let decoded = decode_payload(PAYLOAD_SCHEMA_VERSION, json.as_bytes()).unwrap();
+    assert_eq!(format!("{decoded:?}"), format!("{command:?}"));
+    assert_eq!(text(&decoded), json, "one canonical encoding");
+}
+
+#[test]
+fn an_unknown_member_in_an_authorization_is_refused() {
+    let json = text(&with_authorization(Some(RestoreAuthorization {
+        question_id: u(706),
+        generation: 1,
+    })))
+    .replace(r#""generation""#, r#""extra":"x","generation""#);
     assert!(decode_payload(PAYLOAD_SCHEMA_VERSION, json.as_bytes()).is_err());
 }
