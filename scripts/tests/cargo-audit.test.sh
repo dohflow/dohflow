@@ -89,6 +89,8 @@ expect "a clean report fails: the dalek exception matches nothing and must be re
 CASES=$((CASES + 1))
 python3 -I - "$SCRIPT" <<'PY' || { echo "    FAIL — the real exception is incomplete" >&2; exit 1; }
 import importlib.util, sys
+# Loading the script by path would otherwise leave scripts/__pycache__ in the working tree.
+sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("cargo_audit", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
