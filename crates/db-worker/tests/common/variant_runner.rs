@@ -101,6 +101,12 @@ pub const ORDER: &[&str] = &[
     "clone_scenario",
     "delete_scenario",
     "reinstate_scenario",
+    // The restore question, on the file the import commit staged (personal-cfo-0g528.3, S3c part 1).
+    "raise_restore_question",
+    "confirm_restore",
+    "dismiss_restore",
+    "claim_import_anyway",
+    "repoint_import_identities",
 ];
 
 /// Ids the setup learns at run time (staging mints its own).
@@ -113,6 +119,9 @@ pub struct Runtime {
     pub staged_pending: bool,
     /// The vault's first member, whose id derives from the vault id.
     pub primary: Option<Uuid>,
+    /// The vault's id, which the restore-question samples derive their ids under (the engine pin's
+    /// fixed id when `None`).
+    pub vault: Option<Uuid>,
 }
 
 pub fn account_cmd(n: u128, name: &str, role: CashflowRole) -> WriteCommand {
@@ -162,10 +171,43 @@ pub fn after_setup(worker: &DbWorker, rt: &mut Runtime) {
     }
 }
 
+/// The key the vault under test derives ids under.
+fn restore_key(worker: &DbWorker) -> core_ids::DerivedIdKey {
+    super::samples::key_of(worker.vault_id().expect("a vault id"))
+}
+
+/// A file batch of `fingerprint` with one record: the class-1b rows a file row commits from.
+fn file_batch(batch: u128, record: u128, fingerprint: &str) -> Vec<(&'static str, WriteCommand)> {
+    vec![
+        (
+            "setup: a batch of the file",
+            WriteCommand::CreateSourceBatch {
+                id: core_ledger::SourceBatchId::from_uuid(u(batch)),
+                source_type: "csv".to_owned(),
+                source_name: Some("restore".to_owned()),
+                file_fingerprint: Some(fingerprint.to_owned()),
+                parser_version: None,
+                connector_connection_id: None,
+            },
+        ),
+        (
+            "setup: its record",
+            WriteCommand::AttachSourceRecord {
+                id: core_ledger::SourceRecordId::from_uuid(u(record)),
+                batch_id: core_ledger::SourceBatchId::from_uuid(u(batch)),
+                external_id: None,
+                source_hash: format!("sha256:restore-{record}"),
+                normalized_json: "{}".to_owned(),
+                parse_confidence_bps: Some(10_000),
+            },
+        ),
+    ]
+}
+
 /// Commands that satisfy a variant's references, dispatched (and checked) just before it.
 pub fn before(
     name: &str,
-    _worker: &DbWorker,
+    worker: &DbWorker,
     rt: &mut Runtime,
 ) -> Vec<(&'static str, WriteCommand)> {
     match name {
@@ -386,6 +428,88 @@ pub fn before(
             "setup: apply the scenario again",
             WriteCommand::ApplyScenario { scenario_id: u(25) },
         )],
+        // The restore question (personal-cfo-0g528.3, S3c part 1). Its samples are self-contained:
+        // they import a file of their own (`RESTORE_FINGERPRINT`, batch `u(940)`), void its one row,
+        // and then raise, restore, dismiss and claim in turn, deriving every id under the runtime
+        // vault's key, so the oracle's random vault and the pin's fixed one both work.
+        "raise_restore_question" => {
+            let key = restore_key(worker);
+            let mut setup = file_batch(940, 941, super::samples::RESTORE_FINGERPRINT);
+            setup.push((
+                "setup: commit the file's row with its identity",
+                super::samples::file_commit(
+                    &key,
+                    super::samples::RESTORE_FINGERPRINT,
+                    940,
+                    941,
+                    1,
+                    true,
+                    None,
+                ),
+            ));
+            setup.push((
+                "setup: void it, so every committed row of the file is voided",
+                WriteCommand::VoidTransaction {
+                    transaction_id: super::samples::file_ledger_id(&key, u(940), 1),
+                },
+            ));
+            setup
+        }
+        // The restore's copy is voided in turn and the question is raised again: generation 2.
+        "dismiss_restore" => vec![
+            (
+                "setup: void the restored copy",
+                WriteCommand::VoidTransaction {
+                    transaction_id: super::samples::restore_copy_id(
+                        &restore_key(worker),
+                        super::samples::RESTORE_FINGERPRINT,
+                        1,
+                        1,
+                    ),
+                },
+            ),
+            (
+                "setup: raise the dismissed-to-be question again",
+                WriteCommand::RaiseRestoreQuestion {
+                    file_fingerprint: super::samples::RESTORE_FINGERPRINT.to_owned(),
+                },
+            ),
+        ],
+        // The dismissed question is raised again (generation 3), and a second upload of the file
+        // exists as a batch of its own for the claim to name.
+        "claim_import_anyway" => {
+            let mut setup = file_batch(950, 951, super::samples::RESTORE_FINGERPRINT);
+            setup.push((
+                "setup: raise the question again",
+                WriteCommand::RaiseRestoreQuestion {
+                    file_fingerprint: super::samples::RESTORE_FINGERPRINT.to_owned(),
+                },
+            ));
+            setup
+        }
+        // A silent re-import (an identity-less commit of the same file's row in another batch) while
+        // the identity points at a voided row: the interim the repoint settles. On a file of its own.
+        "repoint_import_identities" => {
+            let key = restore_key(worker);
+            let fingerprint = super::samples::REPOINT_FINGERPRINT;
+            let mut setup = file_batch(970, 971, fingerprint);
+            setup.push((
+                "setup: commit the file's row with its identity",
+                super::samples::file_commit(&key, fingerprint, 970, 971, 1, true, None),
+            ));
+            setup.push((
+                "setup: void it, so the identity points at a voided row",
+                WriteCommand::VoidTransaction {
+                    transaction_id: super::samples::file_ledger_id(&key, u(970), 1),
+                },
+            ));
+            setup.extend(file_batch(980, 981, fingerprint));
+            setup.push((
+                "setup: commit its row with no identity (a silent re-import)",
+                super::samples::file_commit(&key, fingerprint, 980, 981, 1, false, None),
+            ));
+            setup
+        }
         _ => vec![],
     }
 }
@@ -586,6 +710,7 @@ pub fn command_for_inner(name: &str, sample: WriteCommand, rt: &Runtime) -> Writ
                 forced,
                 source_record_id: identity_record,
                 identity,
+                authorization,
                 ..
             },
         ) => WriteCommand::CommitImportedTransaction {
@@ -609,7 +734,51 @@ pub fn command_for_inner(name: &str, sample: WriteCommand, rt: &Runtime) -> Writ
             category_id: None,
             forced,
             identity,
+            authorization,
+        },
+        // The restore answers name the file's question, a function of the runtime vault's key.
+        (
+            "confirm_restore",
+            WriteCommand::ConfirmRestore {
+                file_fingerprint,
+                generation,
+                ..
+            },
+        ) => WriteCommand::ConfirmRestore {
+            question_id: super::samples::question_id_of(&runtime_key(rt), &file_fingerprint),
+            file_fingerprint,
+            generation,
+        },
+        ("dismiss_restore", WriteCommand::DismissRestore { generation, .. }) => {
+            WriteCommand::DismissRestore {
+                question_id: super::samples::question_id_of(
+                    &runtime_key(rt),
+                    super::samples::RESTORE_FINGERPRINT,
+                ),
+                generation,
+            }
+        }
+        (
+            "claim_import_anyway",
+            WriteCommand::ClaimImportAnyway {
+                generation,
+                source_record_id,
+                ..
+            },
+        ) => WriteCommand::ClaimImportAnyway {
+            question_id: super::samples::question_id_of(
+                &runtime_key(rt),
+                super::samples::RESTORE_FINGERPRINT,
+            ),
+            generation,
+            source_record_id,
         },
         (_, sample) => sample,
     }
+}
+
+/// The key the runtime's vault derives ids under (the engine pin's when the runtime names none).
+fn runtime_key(rt: &Runtime) -> core_ids::DerivedIdKey {
+    rt.vault
+        .map_or_else(super::samples::pin_key, super::samples::key_of)
 }

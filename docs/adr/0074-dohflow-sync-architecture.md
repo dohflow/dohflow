@@ -1556,6 +1556,27 @@ records the migration's safety rule. It changes no decision above. Nothing here 
    - (e) **The audit line and the disposition's `detail` name the winning batch.** The gate reads
      `claimed_source_batch_id`, never `detail`.
    The wording of the third answer belongs to the design route, like item 5's.
+   - **Amendment (2026-12-03, `personal-cfo-0g528.3`, S3c part 1; planning ruling of the same day).** Four
+     details of items 5 and 9 settle as the commands were built. (1) **The claim carries a source record, not
+     a batch id.** The artifact closure names class-1b objects by record or attachment, and a claim applies
+     before the rows that follow it, so `ClaimImportAnyway` carries `(question id, generation, source record
+     id)`, any record of the claimant's batch (the issuing device sends the lowest-ordinal one). Apply derives
+     the batch from the record and the question id from that batch's fingerprint, and refuses a claim whose id
+     differs; it stores the batch as `claimed_source_batch_id`, so (b) otherwise reads as written, and the
+     row gate still compares that column with each row's own batch. (2) **A confirm carries the file's
+     fingerprint** with the question id and the generation, because the question row names no file; apply
+     derives the id from the fingerprint and refuses a mismatch before it looks at the question. (3) **Item
+     9(e), the audit line:** `audit_events` has no detail column, so the audit line has the constant event type
+     `import.restore_claimed`, and the winning batch is named by `claimed_source_batch_id`, by the
+     disposition's `detail`, and by the audit row's `command_id`, which joins to the logged claim and so to
+     its record and batch. (4) **A raise does not undo a claim that has not landed.** Item 9(d) says a
+     claim closes the question everywhere, so `RaiseRestoreQuestion` is a no-op while the question is
+     resolved `import_anyway` and no transaction, active or voided, was created from a record of
+     `claimed_source_batch_id` (read from class 1 and 1b). Once a claimed row has landed the raise's
+     "no active identity" rule governs, and if every landed claimed row is voided it reopens at generation + 1
+     as before. Two residuals are accepted: a claimant lost before it pushes any row leaves the question
+     resolved with nothing committed, and a raise that reopens after every landed row is voided while other
+     claimed rows are in flight makes those rows no-ops through the row gate.
 
 ## Linked beads
 

@@ -218,6 +218,9 @@ fn command_for(
         category_id: category_id.map(core_ledger::CategoryId::from_uuid),
         forced: force,
         identity: claim.map(|planned| planned.claim.clone()),
+        // The planner never authorizes a row yet: the file layer that claims a restore question
+        // (personal-cfo-0g528.3, S3c part 2) sets it.
+        authorization: None,
     })
 }
 

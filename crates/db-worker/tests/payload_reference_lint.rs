@@ -51,6 +51,13 @@ const FIELD_TARGET: &[(&str, &str)] = &[
         "CommitImportedTransaction.identity.identity_id",
         "import_identities",
     ),
+    (
+        "CommitImportedTransaction.authorization.question_id",
+        "import_dispositions",
+    ),
+    ("ConfirmRestore.question_id", "import_dispositions"),
+    ("DismissRestore.question_id", "import_dispositions"),
+    ("ClaimImportAnyway.question_id", "import_dispositions"),
     ("SnoozeInboxItem.item_id", "money_inbox_read_model"),
     ("DismissInboxItem.item_id", "money_inbox_read_model"),
     ("ApplyScenario.scenario_id", "scenarios"),

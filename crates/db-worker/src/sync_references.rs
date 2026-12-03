@@ -24,6 +24,11 @@ pub fn closure_references(command: &WriteCommand) -> Vec<PayloadRef> {
         } => {
             vec![PayloadRef::Record(*source_record_id.as_uuid().as_bytes())]
         }
+        // The claim derives its batch from this record and checks the batch's fingerprint, so the
+        // delta carries the batch ahead of the claim (which applies before the rows that follow it).
+        WriteCommand::ClaimImportAnyway {
+            source_record_id, ..
+        } => vec![PayloadRef::Record(*source_record_id.as_uuid().as_bytes())],
         // The local import path. It creates and updates class-1b rows of this device (`write_set`
         // `none` in `table_columns.toml`): a batch travels as an artifact when a commit first
         // references it, never as the payload of these commands, so none names an existing artifact.
@@ -111,6 +116,12 @@ pub fn closure_references(command: &WriteCommand) -> Vec<PayloadRef> {
         | WriteCommand::SetSplits { .. }
         | WriteCommand::MintMerchantAnchors { .. }
         | WriteCommand::ApplyMerchantMemory { .. }
-        | WriteCommand::SetUserSetting { .. } => Vec::new(),
+        | WriteCommand::SetUserSetting { .. }
+        // The restore question reads class-1 identity and disposition rows only (and, for the interim,
+        // the provenance of rows earlier commands already carried).
+        | WriteCommand::RaiseRestoreQuestion { .. }
+        | WriteCommand::ConfirmRestore { .. }
+        | WriteCommand::DismissRestore { .. }
+        | WriteCommand::RepointImportIdentities { .. } => Vec::new(),
     }
 }

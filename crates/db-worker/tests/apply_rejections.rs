@@ -128,6 +128,7 @@ fn source_sites() -> std::collections::BTreeSet<(String, u32)> {
         "apply/ingestion_cmds.rs",
         "apply/merchant_cmds.rs",
         "apply/mod.rs",
+        "apply/restore_question.rs",
         "apply/scenario_apply.rs",
         "apply/scenario_cmds.rs",
         "apply/scenario_revert.rs",

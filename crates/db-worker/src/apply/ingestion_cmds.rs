@@ -103,6 +103,7 @@ pub(crate) fn apply_commit_imported_transaction(
     category_id: &Option<CategoryId>,
     forced: &bool,
     identity: &Option<crate::ImportIdentityClaim>,
+    authorization: &Option<crate::RestoreAuthorization>,
 ) -> Result<Uuid, DbError> {
     if amount.is_zero() {
         return Err(DbError::reject(
@@ -185,10 +186,16 @@ pub(crate) fn apply_commit_imported_transaction(
             source_record_id,
             occurred_at,
             amount,
+            authorization,
         )? {
             import_identity::Resolution::Settled(existing) => return Ok(existing),
             import_identity::Resolution::Commit(new) => Some(new),
         },
+        // An authorization names a restore question answered for a file identity: without one the
+        // row has nothing to be authorized against.
+        None if authorization.is_some() => {
+            return Err(import_identity::authorization_without_identity());
+        }
         None => None,
     };
 

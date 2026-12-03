@@ -475,7 +475,32 @@ const DISPOSITIONS: &[Disposition] = &[
     d(
         "CommitImportedTransaction",
         Shape::Create,
-        "base-dependent: a transaction that already exists is left alone, so a re-delivery and a voided transaction write nothing (Addendum L)",
+        "base-dependent: a transaction that already exists is left alone, so a re-delivery and a voided transaction write nothing; a row whose identity points at a voided transaction commits only under a matching authorization (Addenda L and M)",
+    ),
+    d(
+        "RaiseRestoreQuestion",
+        Shape::BaseDependent,
+        "auto after re-evaluation: no question opens generation 1, a pending one is left, a resolved one reopens at stored + 1 (apply computes the generation); a no-op while a file row is active, an interim copy stands, or a won claim's rows have not landed yet (Addendum M)",
+    ),
+    d(
+        "ConfirmRestore",
+        Shape::BaseDependent,
+        "auto iff the question is pending at the carried generation, else an auto no-op; ADR 0074 Addendum J item 9 settles every race by the generation rule (Addendum M)",
+    ),
+    d(
+        "DismissRestore",
+        Shape::BaseDependent,
+        "auto iff the question is pending at the carried generation, else an auto no-op; ADR 0074 Addendum J item 9 settles every race by the generation rule (Addendum M)",
+    ),
+    d(
+        "ClaimImportAnyway",
+        Shape::BaseDependent,
+        "auto iff the question is pending at the carried generation, else an auto no-op; ADR 0074 Addendum J item 9 settles every race by the generation rule (Addendum M)",
+    ),
+    d(
+        "RepointImportIdentities",
+        Shape::BaseDependent,
+        "auto after re-evaluation; apply checks every condition against the base and an identity on an active transaction is not touched (Addendum M)",
     ),
 ];
 
@@ -583,7 +608,7 @@ fn disposition_appendix_covers_every_write_command_variant() {
     let variants = write_command_variants();
     assert_eq!(
         variants.len(),
-        84,
+        89,
         "the ADR count must track the current enum"
     );
     assert_eq!(
@@ -614,7 +639,7 @@ fn disposition_appendix_covers_every_write_command_variant() {
     assert_eq!(shape_count(Shape::Create), 15);
     assert_eq!(shape_count(Shape::Set), 31);
     assert_eq!(shape_count(Shape::Toggle), 25);
-    assert_eq!(shape_count(Shape::BaseDependent), 8);
+    assert_eq!(shape_count(Shape::BaseDependent), 13);
     assert_eq!(shape_count(Shape::TombstoneFirst), 0);
     assert_eq!(shape_count(Shape::ReshapeFirst), 3);
     assert_eq!(shape_count(Shape::NeverShips), 2);

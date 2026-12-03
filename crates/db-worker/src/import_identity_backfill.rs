@@ -976,6 +976,7 @@ mod tests {
             &None,
             &false,
             &Some(claim),
+            &None,
         )
     }
 
