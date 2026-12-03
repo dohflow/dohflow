@@ -230,11 +230,14 @@ echo "every way to reach the account module from outside it fails"
 for tok in 'use crate::account::Card;' 'use crate::account;' 'use super::account;' 'use self::account::Card;' 'use crate::{account, other};' \
            'use crate::{other, account::Card};' 'let w = account::load();' 'pub use account::Card;' 'mod account;' 'extern crate platform_client;' \
            'use platform_client as pc;' 'pub use platform_client::PlatformClient;' 'type Aliased = PlatformClient;' \
-           'let g = state.account.lock();' 'let g = self.state.account.read();' 'let p = state.account.plan_phase();' 'fn f(s: State<AccountState>) {}'; do
+           'let g = state.account.lock();' 'let g = state.account().lock();' 'let g = self.state.account ( ) . read();' 'let g = self.state.account.read();' 'let p = state.account.plan_phase();' 'fn f(s: State<AccountState>) {}'; do
   fresh
   printf '%s\n' "$tok" >> "$d/$DESK/backup_job.rs"
   expect "backup_job.rs: $tok" 1 "$DESK/backup_job.rs:2" "$d"
 done
+fresh
+printf '%s\n' 'let a = input.account()?; let b = mapping.account().clone(); let c = row.account().id;' >> "$d/$DESK/backup_job.rs"
+expect "a bank account() getter is not the account state" 0 "ok" "$d"
 fresh
 printf '%s\n' 'pub struct Other { account: u32 }' 'let a = input.account; let b = mapping.account.clone(); let c = create_account_in(k, &x);' >> "$d/$DESK/backup_job.rs"
 expect "a bank account field and a bank account module path are not the account module" 0 "ok" "$d"
@@ -323,6 +326,139 @@ expect "'mod account;' outside lib.rs fails" 1 "state.rs" "$d"
 fresh
 printf '%s\n' 'fn go() { let x = 1; }' 'mod account { pub fn f() { platform_client::go() } }' >> "$d/$DESK/lib.rs"
 expect "an inline 'mod account { }' block in lib.rs is not the declaration" 1 "lib.rs" "$d"
+
+echo "the named modules are fenced themselves (04c's X1 to X6, planning's second ruling)"
+unlock_body() {  # unlock_body DIR LINE: put LINE inside unlock_vault_impl
+  python3 -I - "$1/$DESK/ipc/commands.rs" "$2" <<'PY'
+import sys
+p, line = sys.argv[1], sys.argv[2]
+s = open(p).read().replace("    let opened = open(state, password)?;", "    let opened = open(state, password)?;\n    " + line)
+open(p, "w").write(s)
+PY
+}
+fresh
+unlock_body "$d" 'let card = super::account_commands::account_card_impl(state);'
+expect "X1: a path into account_commands inside unlock_vault_impl" 1 "names 'account_commands' outside the named account modules" "$d"
+fresh
+python3 -I - "$d/$DESK/ipc/commands.rs" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+s = "use super::account_commands::account_card_impl as card;\n" + s.replace("    let opened = open(state, password)?;", "    let opened = open(state, password)?;\n    card(state);")
+open(p, "w").write(s)
+PY
+expect "X2: an alias import of an account_commands function, then the alias called" 1 "commands.rs:1: names 'account_commands'" "$d"
+fresh
+mkdir -p "$d/$DESK/account"
+printf '%s\n' 'pub struct Card;' 'impl crate::state::AppState {' '    pub fn account(&self) -> &Card { todo!() }' '}' > "$d/$DESK/account/mod.rs"
+unlock_body "$d" 'let g = state.account().lock();'
+expect "X3 and X5: state.account() works only through an impl on AppState inside a named module, which fails" 1 "account/mod.rs:2: impl on 'crate::state::AppState'" "$d"
+fresh
+mkdir -p "$d/apps/desktop/src/settings"
+printf '%s\n' 'import { Card } from "../account/card";' 'export const x = Card;' > "$d/apps/desktop/src/settings/AboutCard.tsx"
+expect "X4: a component outside the account directory importing from it" 1 "settings/AboutCard.tsx:1: imports '../account/card'" "$d"
+for spec in '../account' '../account/index.ts' '@/account/card' 'src/account/card' '../../src/account/card' './../account/x'; do
+  fresh
+  mkdir -p "$d/apps/desktop/src/settings"
+  printf '%s\n' "import { x } from \"$spec\";" > "$d/apps/desktop/src/settings/A.tsx"
+  expect "ts import of $spec fails" 1 "settings/A.tsx:1: imports" "$d"
+done
+for line in "export * from '../account/card';" "const m = await import('../account/card');" "const m = require('../account/card');" \
+            "vi.mock('../account/card', () => ({}));" "const all = import.meta.glob('../account/*.ts');" "import '../account/side-effect';"; do
+  fresh
+  mkdir -p "$d/apps/desktop/src/settings"
+  printf '%s\n' "$line" > "$d/apps/desktop/src/settings/B.ts"
+  expect "ts: $line" 1 "settings/B.ts:1: imports" "$d"
+done
+fresh
+printf '%s\n' 'import "./account";' > "$d/apps/desktop/src/main.ts"
+expect "ts: ./account from src/ is the named directory" 1 "src/main.ts:1: imports './account'" "$d"
+fresh
+mkdir -p "$d/apps/desktop/src/settings" "$d/apps/desktop/src/account-card"
+printf '%s\n' 'import { a } from "../accounts/list";' 'import "./account.css";' 'import { b } from "../account-card/x";' 'import { c } from "../accounts";' 'const s = "../account";' > "$d/apps/desktop/src/settings/C.tsx"
+printf '%s\n' 'import { a } from "./list"; import { z } from "../accounts/other";' > "$d/apps/desktop/src/accounts/new-file.tsx"
+sed -i.bak '$d' "$d/apps/desktop/src/settings/C.tsx" && unlink "$d/apps/desktop/src/settings/C.tsx.bak"
+expect "X6: the bank-account accounts/ folder, account.css and account-card/ are not the account directory" 0 "ok" "$d"
+fresh
+mkdir -p "$d/apps/desktop/src/account"
+printf '%s\n' 'import { y } from "./other"; import { z } from "../accounts/list"; import { q } from "../lib/x";' > "$d/apps/desktop/src/account/card.tsx"
+printf '%s\n' 'export const y = 1;' > "$d/apps/desktop/src/account/other.ts"
+expect "ts: files inside the named directory import freely" 0 "ok" "$d"
+
+echo "a named Rust module may not add methods to a type it does not define"
+named() {  # named DIR FILE_CONTENT: write DIR's named module with these lines
+  local dir="$1"; shift
+  mkdir -p "$dir/$DESK/account"
+  printf '%s\n' "$@" > "$dir/$DESK/account/mod.rs"
+}
+for body in 'impl AppState { pub fn account(&self) {} }' 'impl crate::state::AppState {}' 'impl super::AppState {}' \
+            'trait AccountExt { fn account(&self); } impl AccountExt for AppState { fn account(&self) {} }' \
+            'struct Card; impl From<Card> for Controller { fn from(c: Card) -> Self { todo!() } }' \
+            'struct Card; impl<T> Marker for T {}' 'struct Card; impl std::fmt::Display for crate::x::Other {}' \
+            'struct Card; impl Tr for Vec<Card> {}' 'struct Card; impl Tr for &Kernel {}' 'struct Card; impl Tr for Box<dyn Kernel> {}' \
+            'struct Card; impl Tr for crate::account::Other {}' 'unsafe impl Send for AppState {}' \
+            'struct AppState; impl crate::state::AppState {}' 'struct Card; impl crate::elsewhere::Card {}'; do
+  fresh
+  named "$d" "$body"
+  expect "named module: $body" 1 "account/mod.rs:1: impl on" "$d"
+done
+for body in 'pub struct Card; impl Card { pub fn new() -> Self { Card } }' 'struct Card; impl Default for Card { fn default() -> Self { Card } }' \
+            'struct Card; impl Tr for &Card {} impl Tr for &mut Card {} impl<T> Tr2<T> for Card {}' 'struct Card; #[cfg(test)] impl Card {}' \
+            'struct Card; unsafe impl Send for Card {}' 'struct Card; impl self::Card {}' 'enum E { A } impl E {}' 'type Alias = u8; trait T {} impl T for Alias {}' \
+            'struct Card; fn make() -> impl Iterator<Item = Card> { std::iter::empty() }' 'struct Card; fn take(x: impl Fn(Card)) {}' \
+            'struct Card; impl<T: Clone> Wrapper<T> for Card where T: Send { }' 'struct Card<T>(T); impl<T> Card<T> { fn get(&self) {} }'; do
+  fresh
+  named "$d" "$body"
+  expect "named module may: $body" 0 "ok" "$d"
+done
+fresh
+named "$d" 'pub struct Card;'
+mkdir -p "$d/$DESK/account/sub"
+printf '%s\n' 'impl Card {}' > "$d/$DESK/account/sub/more.rs"
+expect "a type defined in one named file is local to the others" 0 "ok" "$d"
+fresh
+mkdir -p "$d/$DESK/account" "$d/$DESK/ipc"
+printf '%s\n' 'impl Unknown {}' > "$d/$DESK/ipc/account_commands.rs"
+expect "the named command file is held to it too" 1 "ipc/account_commands.rs:1: impl on 'Unknown'" "$d"
+
+echo "outside the named modules AppState has no account method, and the command module has one declaration"
+for m in 'fn account(&self) {}' 'pub fn account_state_ref(&self) {}' 'pub(crate) fn account_card(&self) {}'; do
+  fresh
+  printf '%s\n' 'impl AppState {' "    $m" '}' >> "$d/$DESK/state.rs"
+  expect "AppState method: $m" 1 "state.rs:" "$d"
+done
+fresh
+printf '%s\n' 'impl crate::state::AppState {' '    pub fn account(&self) {}' '}' > "$d/$DESK/backup_job.rs"
+expect "...from another file too" 1 "backup_job.rs:" "$d"
+fresh
+printf '%s\n' 'impl AppState {' '    pub fn locked(&self) -> bool { true }' '    pub fn ledger_accounts(&self) -> usize { 0 }' '}' >> "$d/$DESK/state.rs"
+printf '%s\n' 'impl Other { fn account(&self) {} }' >> "$d/$DESK/state.rs"
+expect "...but a method on another type, or an AppState method that merely contains the word, is fine" 0 "ok" "$d"
+fresh
+printf '%s\n' 'pub mod account_commands;' 'pub mod commands;' > "$d/$DESK/ipc/mod.rs"
+expect "'mod account_commands;' in ipc/mod.rs is the one declaration" 0 "ok" "$d"
+for where in "$DESK/lib.rs" "$DESK/state.rs" "$DESK/ipc/commands.rs"; do
+  fresh
+  printf '%s\n' 'mod account_commands;' >> "$d/$where"
+  expect "'mod account_commands;' in $where fails" 1 "$where:" "$d"
+done
+fresh
+printf '%s\n' 'mod account;' > "$d/$DESK/ipc/mod.rs"
+expect "'mod account;' in ipc/mod.rs fails (wrong place)" 1 "ipc/mod.rs:1" "$d"
+fresh
+printf '%s\n' 'mod account_commands;' 'pub use account_commands::Card;' > "$d/$DESK/ipc/mod.rs"
+expect "a re-export of the command module in ipc/mod.rs fails" 1 "ipc/mod.rs:2" "$d"
+fresh
+printf '%s\n' 'mod account_commands { pub fn f() {} }' > "$d/$DESK/ipc/mod.rs"
+expect "an inline account_commands module is not the declaration" 1 "ipc/mod.rs:1" "$d"
+fresh
+python3 -I - "$d/$DESK/lib.rs" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("            ipc::commands::list_accounts,", "            ipc::commands::list_accounts,\n            ipc::account_commands::account_card,\n            ipc::account_commands::account_sign_in")
+open(p, "w").write(s)
+PY
+expect "bare account_commands entries in the registration list stay allowed" 0 "ok" "$d"
 
 echo "TypeScript is held to the same rule"
 for tok in "import { PlatformClient } from 'platform-client';" 'const s = accountState();' 'const w = waitlistStatus();' 'const p = planPhase;' \

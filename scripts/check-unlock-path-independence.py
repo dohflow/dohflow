@@ -54,6 +54,7 @@ Exit 0 when clean, 1 with one line per problem, 2 when the tree cannot be read.
 
 import argparse
 import os
+import posixpath
 import re
 import sys
 
@@ -121,10 +122,11 @@ BROAD_FORBIDDEN = re.compile(
 # Broad tier, the desktop's own Rust only: the `account` module path, however it is imported, and
 # the account field of the managed state.
 DESKTOP_FORBIDDEN = re.compile(
-    r"\bmod\s+account\b(?!_)"
+    r"\baccount_commands\b"
+    r"|\bmod\s+account\b(?!_)"
     r"|\baccount\s*::"
     r"|\b(?:crate|super|self)\s*::\s*(?:\{[^}]*)?\baccount\b(?!_)"
-    r"|\.account\s*\.\s*(?:lock|read|write|try_lock|load|plan_phase|phase|session)\b"
+    r"|\.account\s*(?:\(\s*\))?\s*\.\s*(?:lock|read|write|try_lock|load|plan_phase|phase|session)\b"
 )
 # The desktop's TypeScript: the same names in their JavaScript spellings.
 TS_FORBIDDEN = re.compile(
@@ -138,7 +140,9 @@ TS_FORBIDDEN = re.compile(
 # A bare registration entry: a path and a comma on a line of its own.
 REGISTRATION_TOKEN = re.compile(r"^\s*(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*\s*,?\s*$")
 TYPE_NAMES = re.compile(r"platform[_-]client|PlatformClient|AccountState|account_state|AccountStore|account_store")
-MOD_DECL = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+account\s*;\s*$")
+# The one place each named module may be declared, as a bare one-line `mod NAME;`.
+MOD_DECLS = {REGISTRATION_FILE: "account", f"{DESKTOP}/ipc/mod.rs": "account_commands"}
+MOD_DECL = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;\s*$")
 FN_DEF = re.compile(r"\bfn\s+(\w+)")
 
 
@@ -341,10 +345,104 @@ def broad_files(root):
                         yield path, "ts", "desktop"
 
 
+TYPE_DEF = re.compile(r"\b(?:struct|enum|union|type|trait)\s+([A-Za-z_]\w*)")
+TS_SPECIFIER = re.compile(r"""(['"])(\.\.?(?:/[^'"\n]*)?|@/[^'"\n]*|src/[^'"\n]*)\1""")
+TS_NAMED_DIRS = [m for m in ACCOUNT_MODULES if m.startswith(DESKTOP_TS + "/")]
+# Files outside the named TypeScript directories that may import from them. EMPTY today: the account
+# UI slice adds Settings here, with planning's sign-off.
+TS_ACCOUNT_IMPORTERS = []
+
+
+def strip_generics(text):
+    """`text` without any `<...>` argument lists (nested ones included)."""
+    out, depth = [], 0
+    for c in text:
+        if c == "<":
+            depth += 1
+        elif c == ">":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            out.append(c)
+    return "".join(out)
+
+
+def impl_blocks(code):
+    """(target_path, body_start, body_end) for each item-level `impl` in `code` (strings blanked or
+    kept, comments blanked). `impl Trait` in an argument or return position is not an item and is
+    skipped by looking at what precedes the keyword."""
+    blocks = []
+    for m in re.finditer(r"\bimpl\b", code):
+        before = code[: m.start()].rstrip()
+        if before and before[-1] not in ";{}]" and not re.search(r"\b(?:unsafe|default)$", before):
+            continue
+        i, n = m.end(), len(code)
+        depth = 0
+        while i < n and not (code[i] == "{" and depth == 0) and code[i] != ";":
+            depth += {"<": 1, ">": -1}.get(code[i], 0) if code[i - 1] != "-" else 0
+            i += 1
+        if i >= n or code[i] == ";":
+            continue
+        head = re.split(r"\bwhere\b", code[m.end() : i])[0]
+        target = re.split(r"\bfor\b", head)[-1]
+        target = strip_generics(target).strip()
+        target = re.sub(r"^(?:&\s*(?:'\w+\s*)?(?:mut\s+)?|dyn\s+|\*\s*(?:const|mut)\s+)+", "", target)
+        d, j = 0, i
+        while j < n:
+            d += {"{": 1, "}": -1}.get(code[j], 0)
+            if d == 0:
+                break
+            j += 1
+        blocks.append((re.sub(r"\s+", "", target), i, j + 1))
+    return blocks
+
+
+def check_named_rust(files, report):
+    """A named module may not add methods to a type it does not define: no `impl` of a shared type
+    (AppState, the controller, the kernel) and no extension trait on one, because that is how
+    `state.account()` would reach account state from an unlock path with no name to scan for."""
+    codes = {path: blank(text, keep_strings=True) for path, text in files}
+    local = {m.group(1) for code in codes.values() for m in TYPE_DEF.finditer(code)}
+    for path, code in codes.items():
+        for target, start, _ in impl_blocks(code):
+            segments = [x for x in target.split("::") if x]
+            pathed = len(segments) > 1 and segments[0] != "self"
+            if pathed or not segments or segments[-1] not in local:
+                report(path, line_of(code, start), f"impl on {target!r}, a type no named account module defines (a named module may not add methods to a shared type)")
+
+
+def check_appstate_methods(path, code, report):
+    """Outside the named modules, AppState has no method whose name starts with `account`."""
+    for target, start, end in impl_blocks(code):
+        if target.split("::")[-1] == "AppState":
+            for m in re.finditer(r"\bfn\s+(account\w*)", code[start:end]):
+                report(path, line_of(code, start + m.start()), f"AppState method {m.group(1)!r} (account state is managed inside a named account module)")
+
+
+def check_ts_imports(path, code, report):
+    """An import (or mock, or glob) that resolves into a named TypeScript directory fails from outside
+    it; the bank-account `accounts/` folder is a different name and stays clean."""
+    if path in TS_ACCOUNT_IMPORTERS:
+        return
+    for m in TS_SPECIFIER.finditer(code):
+        spec = m.group(2)
+        if spec.startswith("@/"):
+            resolved = f"{DESKTOP_TS}/{spec[2:]}"
+        elif spec.startswith("src/"):
+            resolved = f"apps/desktop/{spec}"
+        else:
+            resolved = posixpath.join(posixpath.dirname(path), spec)
+        resolved = posixpath.normpath(resolved)
+        if any(resolved == d or resolved.startswith(d + "/") for d in TS_NAMED_DIRS):
+            report(path, line_of(code, m.start()), f"imports {spec!r} from the named account directory (only a listed importer may)")
+
+
 def check_broad(root, report):
     """Default-deny: account code only in the named account modules."""
+    named_rust = []
     for path, kind, where in broad_files(root):
         if under(path, ACCOUNT_MODULES):
+            if kind == "rust":
+                named_rust.append((path, read(root, path)))
             continue
         text = read(root, path)
         if kind == "ts":
@@ -355,14 +453,19 @@ def check_broad(root, report):
             code, patterns = blank(text, keep_strings=True), [BROAD_FORBIDDEN]
             if where == "desktop":
                 patterns.append(DESKTOP_FORBIDDEN)
+        if kind == "ts":
+            check_ts_imports(path, code, report)
+        elif kind == "rust" and where == "desktop":
+            check_appstate_methods(path, code, report)
         exempt = registration_spans(code) if path == REGISTRATION_FILE else []
         for pattern in patterns:
             for m in pattern.finditer(code):
                 line = line_text(code, m.start())
                 if any(a <= m.start() < b for a, b in exempt) and REGISTRATION_TOKEN.match(line) and not TYPE_NAMES.search(line):
                     continue  # a bare command in the registration list
-                if path == REGISTRATION_FILE and MOD_DECL.match(line):
-                    continue  # the `mod account;` declaration
+                decl = MOD_DECL.match(line)
+                if decl and MOD_DECLS.get(path) == decl.group(1):
+                    continue  # the one-line declaration of a named module, in its one place
                 report(path, line_of(code, m.start()), f"names {m.group(0)!r} outside the named account modules")
         if path == STATE_FILE:
             if not re.search(r"\bstruct\s+AppState\b", code):
@@ -370,6 +473,7 @@ def check_broad(root, report):
             for name, offset in struct_fields(code, "AppState"):
                 if name.startswith("account"):
                     report(path, line_of(code, offset), f"AppState has an {name!r} field (account state is managed inside a named account module)")
+    check_named_rust(named_rust, report)
     return None
 
 
