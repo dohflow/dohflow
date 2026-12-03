@@ -364,44 +364,53 @@ fn a_claim_is_issued_only_for_an_upload_with_a_row_that_would_commit_and_names_t
 }
 
 #[test]
-fn an_answer_on_another_device_is_derived_on_read_with_this_devices_own_lost_answer() {
-    let (_dir, kernel, _account, _again, question) = voided_and_uploaded_again(&TWO_ROWS);
-    // Another device dismisses first (its command reaches this vault through the log): then this
-    // device's own restore, sent at the same generation, applies as a no-op.
+fn a_second_answer_at_a_settled_generation_loses_and_a_reopened_question_is_not_poisoned_by_it() {
+    let (_dir, kernel, account, _again, question) = voided_and_uploaded_again(&TWO_ROWS);
+    // The question is dismissed: the held upload is skipped and its rows stay voided.
+    let dismissed = kernel
+        .answer_restore_question(meta(), question.question_id, 1, RestoreAnswer::Dismiss)
+        .unwrap();
+    assert!(dismissed.won);
+    assert_eq!(dismissed.skipped, 2);
+    // A stale second answer at the same generation is an applied no-op: it does not win, and it
+    // restores nothing.
+    let stale = kernel
+        .answer_restore_question(meta(), question.question_id, 1, RestoreAnswer::Restore)
+        .unwrap_err();
+    assert!(
+        matches!(stale, KernelError::Validation(_)),
+        "settled with no held upload and nothing lost: the question is no longer listed"
+    );
+    // The loser is in the log all the same (an applied no-op), at generation 1.
     kernel
         .worker
         .dispatch(
             meta(),
-            WriteCommand::DismissRestore {
+            WriteCommand::ConfirmRestore {
                 question_id: question.question_id,
+                file_fingerprint: question.file_fingerprint.clone(),
                 generation: 1,
             },
         )
         .unwrap();
+    assert_eq!(balance(&kernel, account), 0);
+
+    // Uploading the file again reopens the question at generation 2, and a restore at 2 wins:
+    // nothing about generation 1 counts against it (review F2, probe P1).
+    let again = ingest(&kernel, &TWO_ROWS, "a", account).unwrap();
+    assert_eq!(again.status, "restore_question");
+    let reopened = kernel.restore_questions().unwrap().remove(0);
+    assert_eq!(reopened.generation, 2);
+    assert_eq!(reopened.state, RestoreQuestionState::Pending);
     let result = kernel
-        .answer_restore_question(meta(), question.question_id, 1, RestoreAnswer::Restore)
+        .answer_restore_question(meta(), question.question_id, 2, RestoreAnswer::Restore)
         .unwrap();
-    assert!(!result.won, "the dismissal applied first");
-    assert_eq!(
-        result.skipped, 0,
-        "a lost race leaves the held rows to be shown"
+    assert!(
+        result.won,
+        "a generation-2 restore that applied reports a win"
     );
-    let state = kernel.restore_questions().unwrap().remove(0).state;
-    assert_eq!(
-        state,
-        RestoreQuestionState::Answered {
-            outcome: RestoreOutcome::Dismissed,
-            claimed_batch: None,
-            own_answer_lost: true,
-        }
-    );
-    // Settling the answered question skips the held upload.
-    assert_eq!(
-        kernel
-            .settle_answered_restore_question(question.question_id)
-            .unwrap(),
-        2
-    );
+    assert_eq!(result.skipped, 2, "and clears the held upload");
+    assert_eq!(balance(&kernel, account), -5499);
     assert!(kernel.restore_questions().unwrap().is_empty());
 }
 
@@ -584,4 +593,172 @@ fn an_import_anyway_answer_for_a_batch_the_question_is_not_holding_is_refused_an
         RestoreQuestionState::Pending,
         "the question is still pending: no claim was written"
     );
+}
+
+/// A vault that holds a voided file's rows and a pending question about it but no staging of the file:
+/// what a second device sees when it pulls the first device's raise.
+fn voided_with_a_pulled_raise() -> (TempDir, Kernel, AccountId) {
+    let (dir, kernel, account) = kernel();
+    ingest(&kernel, &TWO_ROWS, "a", account).unwrap();
+    void_all(&kernel);
+    kernel
+        .worker
+        .dispatch(
+            meta(),
+            WriteCommand::RaiseRestoreQuestion {
+                file_fingerprint: content_fingerprint(&input("a").bytes),
+            },
+        )
+        .unwrap();
+    // The staging of the original import is device-local: this device has none left.
+    let conn = kernel.worker.read_connection().unwrap();
+    let staged: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM staged_transactions WHERE commit_status = 'staged'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(staged, 0, "nothing of the file is held here");
+    drop(conn);
+    (dir, kernel, account)
+}
+
+#[test]
+fn a_device_that_never_staged_the_file_lists_the_pending_question_with_its_name_and_count() {
+    let (_dir, kernel, _account) = voided_with_a_pulled_raise();
+    let questions = kernel.restore_questions().unwrap();
+    assert_eq!(questions.len(), 1, "listed from the class-1 question row");
+    let question = &questions[0];
+    assert_eq!(question.state, RestoreQuestionState::Pending);
+    assert_eq!(question.generation, 1);
+    assert!(question.held_batches.is_empty());
+    assert_eq!(question.file_name.as_deref(), Some("statement.csv"));
+    assert_eq!(question.voided_rows, 2);
+
+    let items: Vec<_> = kernel
+        .money_inbox_list()
+        .unwrap()
+        .into_iter()
+        .filter(|item| item.item_kind == "restore_question")
+        .collect();
+    assert_eq!(items.len(), 1, "and it is a Money Inbox item here too");
+    let payload: serde_json::Value = serde_json::from_str(&items[0].payload_json).unwrap();
+    assert_eq!(payload["state"], "pending");
+    assert_eq!(payload["file_name"], "statement.csv");
+    assert_eq!(payload["voided_rows"], 2);
+}
+
+#[test]
+fn a_device_with_no_staging_can_dismiss_or_restore_and_cannot_import_anyway() {
+    let (_dir, kernel, account) = voided_with_a_pulled_raise();
+    let question = kernel.restore_questions().unwrap().remove(0);
+    let refused = kernel.answer_restore_question(
+        meta(),
+        question.question_id,
+        1,
+        RestoreAnswer::ImportAnyway {
+            batch: SourceBatchId::new(),
+        },
+    );
+    assert!(
+        matches!(refused, Err(KernelError::Validation(_))),
+        "import anyway needs an upload held here"
+    );
+    assert_eq!(kernel.restore_questions().unwrap().len(), 1);
+
+    let result = kernel
+        .answer_restore_question(meta(), question.question_id, 1, RestoreAnswer::Restore)
+        .unwrap();
+    assert!(result.won);
+    assert_eq!(
+        (result.committed, result.skipped),
+        (0, 0),
+        "nothing was held"
+    );
+    assert_eq!(
+        balance(&kernel, account),
+        -5499,
+        "the voided rows came back"
+    );
+    assert!(
+        kernel.restore_questions().unwrap().is_empty(),
+        "answered, nothing held here and nothing of this device's lost: nothing to tell"
+    );
+
+    let (_dir2, kernel2, account2) = voided_with_a_pulled_raise();
+    let question2 = kernel2.restore_questions().unwrap().remove(0);
+    let dismissed = kernel2
+        .answer_restore_question(meta(), question2.question_id, 1, RestoreAnswer::Dismiss)
+        .unwrap();
+    assert!(dismissed.won);
+    assert_eq!(balance(&kernel2, account2), 0, "the rows stay voided");
+    assert!(kernel2.restore_questions().unwrap().is_empty());
+}
+
+#[test]
+fn an_interrupted_import_anyway_is_resumed_without_a_second_claim() {
+    let (_dir, kernel, account, again, question) = voided_and_uploaded_again(&TWO_ROWS);
+    let batch = again.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    // The claim won and the process stopped before any row was sent.
+    let claim_meta = meta();
+    let candidate = kernel
+        .worker
+        .restore_claim_candidates(batch)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    kernel
+        .worker
+        .dispatch(
+            claim_meta.clone(),
+            WriteCommand::ClaimImportAnyway {
+                question_id: question.question_id,
+                generation: 1,
+                source_record_id: candidate.source_record_id,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        kernel.restore_questions().unwrap()[0].state,
+        RestoreQuestionState::ImportingHere { batch }
+    );
+    assert_eq!(balance(&kernel, account), 0, "no row was sent");
+
+    let settled = kernel
+        .settle_answered_restore_question(question.question_id)
+        .unwrap();
+    assert_eq!(settled, 2, "the two rows that commit were committed");
+    assert_eq!(balance(&kernel, account), -5499);
+    assert!(kernel.restore_questions().unwrap().is_empty());
+
+    // One claim in the log, and the rows carry its correlation id and name it as their cause
+    // (condition C), exactly as if the answer had not been interrupted.
+    let conn = kernel.worker.read_connection().unwrap();
+    let claims: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM operation_log WHERE operation_type = 'claim_import_anyway'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(claims, 1, "no second claim");
+    let mut stmt = conn
+        .prepare(
+            "SELECT correlation_id, causation_id FROM operation_log
+              WHERE operation_type = 'commit_imported_transaction'
+                AND op_seq > (SELECT op_seq FROM operation_log WHERE command_id = ?1)",
+        )
+        .unwrap();
+    let rows: Vec<(Uuid, Option<Uuid>)> = stmt
+        .query_map([claim_meta.command_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows.len(), 2);
+    for (correlation, causation) in rows {
+        assert_eq!(correlation, claim_meta.correlation_id);
+        assert_eq!(causation, Some(claim_meta.command_id));
+    }
 }

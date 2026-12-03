@@ -4468,8 +4468,10 @@ impl Kernel {
         Ok(decision)
     }
 
-    /// The restore questions this device holds an upload for, each with its derived state (pending,
-    /// being imported here or on another device, answered). Read-only.
+    /// The restore questions this device lists, each with its derived state (pending, being imported
+    /// here or on another device, answered), the file's name and how many of its rows are voided. A
+    /// question is listed from the class-1 question row on every device, whether or not the device
+    /// holds an upload of the file. Read-only.
     ///
     /// # Errors
     /// [`KernelError`] on a persistence failure.
@@ -4479,18 +4481,21 @@ impl Kernel {
 
     /// Answer a restore question (ADR 0074 Addendum J items 5 and 9).
     ///
-    /// `Restore` and `Dismiss` send one command; `ImportAnyway` sends one `ClaimImportAnyway` and, if
-    /// that claim is the one the question settled on, the claimed upload's rows, each with the
-    /// authorization apply's row gate reads. The claim is issued only for a batch with at least one row
-    /// that would commit, and names the lowest such row's record. The claim and its rows share one
-    /// correlation id, and each row's causation id is the claim's command id (condition C).
-    /// Whatever the question settled without (the other held uploads of the file, or every held row
-    /// after a restore or a dismissal) is skipped, so no staged row is left behind; a lost race leaves
-    /// the held rows for the "answered elsewhere" state to show.
+    /// `Restore` and `Dismiss` send one command, on any device that lists the question, whether or not
+    /// it holds an upload of the file. `ImportAnyway` needs a held upload: it sends one
+    /// `ClaimImportAnyway` and, if that claim is the one the question settled on, the claimed upload's
+    /// rows, each with the authorization apply's row gate reads. The claim is issued only for a batch
+    /// with at least one row that would commit, and names the lowest such row's record. The claim and
+    /// its rows share one correlation id, and each row's causation id is the claim's command id
+    /// (condition C). Whether this answer won is read from what its own command did (an audit line
+    /// keyed by its command id), never from a scan of the log. When it won, whatever the question
+    /// settled without (the other held uploads of the file, or every held row after a restore or a
+    /// dismissal) is skipped, so no staged row is left behind; when it lost, the held rows are left
+    /// for the "answered on another device" state to show.
     ///
     /// # Errors
-    /// [`KernelError::Validation`] for a question no held upload waits on, a batch that is not one of
-    /// its held uploads, or an upload with no row that would commit; a persistence error otherwise.
+    /// [`KernelError::Validation`] for a question this device does not list, a batch that is not one
+    /// of its held uploads, or an upload with no row that would commit; a persistence error otherwise.
     pub fn answer_restore_question(
         &self,
         meta: CommandMeta,
@@ -4498,7 +4503,8 @@ impl Kernel {
         generation: u32,
         answer: RestoreAnswer,
     ) -> Result<RestoreAnswerResult, KernelError> {
-        let info = self.held_question(question_id)?;
+        let info = self.listed_restore_question(question_id)?;
+        let command_id = meta.command_id;
         let claimed = match answer {
             RestoreAnswer::Restore => {
                 self.worker.dispatch(
@@ -4545,48 +4551,15 @@ impl Kernel {
                 Some((batch, meta))
             }
         };
-        // What the question settled on, read from the stored row: the answer won if the row now says
-        // what this answer would have written.
-        let after = self.held_question(question_id)?;
-        let (won, committed, skip_others_of) = match (answer, claimed, after.state) {
-            (
-                RestoreAnswer::ImportAnyway { .. },
-                Some((batch, claim_meta)),
-                RestoreQuestionState::ImportingHere { batch: claimed },
-            ) if claimed == batch => {
-                let mut committed = 0;
-                for staged in self.worker.held_staged_rows(batch)? {
-                    if let StagedDecision::Committed(_) =
-                        self.worker
-                            .commit_staged(next_meta(&claim_meta), staged, false)?
-                    {
-                        committed += 1;
-                    }
-                }
-                (true, committed, Some(batch))
+        let won = self.worker.answer_took_effect(command_id)?;
+        let (committed, keep) = match (won, claimed) {
+            (true, Some((batch, claim_meta))) => {
+                (self.commit_held_rows(batch, &claim_meta)?, Some(batch))
             }
-            (
-                RestoreAnswer::Restore,
-                _,
-                RestoreQuestionState::Answered {
-                    outcome: RestoreOutcome::Restored,
-                    own_answer_lost: false,
-                    ..
-                },
-            )
-            | (
-                RestoreAnswer::Dismiss,
-                _,
-                RestoreQuestionState::Answered {
-                    outcome: RestoreOutcome::Dismissed,
-                    own_answer_lost: false,
-                    ..
-                },
-            ) => (true, 0, None),
-            _ => (false, 0, None),
+            _ => (0, None),
         };
         let skipped = if won {
-            self.skip_held_rows(&after.held_batches, skip_others_of)?
+            self.skip_held_rows(&info.held_batches, keep)?
         } else {
             0
         };
@@ -4598,38 +4571,71 @@ impl Kernel {
         })
     }
 
-    /// Settle a restore question that was answered without this device's upload (on another device,
-    /// or by a restore or a dismissal): skip the upload's held rows so nothing stays staged. A question
-    /// still pending, or whose claimed upload is still being imported, is left alone.
+    /// Settle a restore question on this device, with nothing for the person to choose: an upload
+    /// whose claim won but whose rows were never all sent is **resumed** (its held rows commit with the
+    /// stored claim's correlation and cause, and no second claim is sent), and a question answered
+    /// without this device's upload (on another device, or by a restore or a dismissal) has its held
+    /// rows skipped so nothing stays staged. Returns how many rows were committed or skipped. A
+    /// question still pending, or whose claimed upload is being imported on another device, is left
+    /// alone.
     ///
     /// # Errors
-    /// [`KernelError::Validation`] for a question no held upload waits on; a persistence error
-    /// otherwise.
+    /// [`KernelError::Validation`] for a question this device does not list, or an import-anyway claim
+    /// that is missing from the log; a persistence error otherwise.
     pub fn settle_answered_restore_question(
         &self,
         question_id: uuid::Uuid,
     ) -> Result<u32, KernelError> {
-        let info = self.held_question(question_id)?;
-        let skipped = match info.state {
+        let info = self.listed_restore_question(question_id)?;
+        let settled = match info.state {
+            RestoreQuestionState::ImportingHere { batch } => {
+                let seed = self
+                    .worker
+                    .restore_claim_seed(question_id, info.generation)?
+                    .ok_or_else(|| {
+                        KernelError::Validation(
+                            "the import-anyway claim of that question is not in the log".to_owned(),
+                        )
+                    })?;
+                let committed = self.commit_held_rows(batch, &seed)?;
+                committed + self.skip_held_rows(&info.held_batches, Some(batch))?
+            }
             RestoreQuestionState::Answered { .. } => {
                 self.skip_held_rows(&info.held_batches, None)?
             }
             _ => 0,
         };
         self.worker.rebuild_money_inbox()?;
-        Ok(skipped)
+        Ok(settled)
     }
 
-    fn held_question(&self, question_id: uuid::Uuid) -> Result<RestoreQuestionInfo, KernelError> {
+    /// The question this device lists under `question_id`.
+    fn listed_restore_question(
+        &self,
+        question_id: uuid::Uuid,
+    ) -> Result<RestoreQuestionInfo, KernelError> {
         self.worker
             .restore_questions()?
             .into_iter()
             .find(|question| question.question_id == question_id)
             .ok_or_else(|| {
-                KernelError::Validation(
-                    "no held upload is waiting on that restore question".to_owned(),
-                )
+                KernelError::Validation("no restore question is waiting on that id".to_owned())
             })
+    }
+
+    /// Commit every held row of the claimed `batch`, each with the authorization the row gate reads
+    /// and metadata derived from the claim's (`seed`): the claim's correlation id, the claim's command
+    /// id as the cause. Returns how many committed.
+    fn commit_held_rows(&self, batch: uuid::Uuid, seed: &CommandMeta) -> Result<u32, KernelError> {
+        let mut committed = 0;
+        for staged in self.worker.held_staged_rows(batch)? {
+            if let StagedDecision::Committed(_) =
+                self.worker.commit_staged(next_meta(seed), staged, false)?
+            {
+                committed += 1;
+            }
+        }
+        Ok(committed)
     }
 
     /// Skip every held row of `batches` except those of `keep`.

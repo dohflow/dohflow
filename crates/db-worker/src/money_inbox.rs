@@ -445,11 +445,11 @@ pub(crate) fn connector_error_items(conn: &Connection) -> Result<Vec<MoneyInboxI
 /// Priority of the restore-question kind: a person's own voided rows are waiting on an answer.
 const PRIORITY_RESTORE_QUESTION: i64 = 15;
 
-/// Derived-on-read generator (`personal-cfo-0g528.3`, S3c part 2): one item per restore question a held
-/// re-upload on this device is waiting on. The question's rows are class 1, and which upload this
-/// device holds is class-3 staging, so a materialized item would have no rebuild trigger on a replica:
-/// the item is derived on read, and resolution is intrinsic (the held rows are committed or skipped
-/// and the question drops out). The payload carries the machine state only (`pending`,
+/// Derived-on-read generator (`personal-cfo-0g528.3`, S3c part 2): one item per restore question the
+/// device lists, on every device that shares the vault whether or not it holds an upload of the file.
+/// The question's rows are class 1, and which upload a device holds is class-3 staging, so a
+/// materialized item would have no rebuild trigger on a replica: the item is derived on read, and
+/// resolution is intrinsic (the question drops out once nothing is left to tell this device). The payload carries the machine state only (`pending`,
 /// `importing_here`, `being_imported_elsewhere`, `answered`); every user-visible string belongs to the
 /// design route (S3c part 3).
 pub(crate) fn restore_question_items(conn: &Connection) -> Result<Vec<MoneyInboxItem>, DbError> {
@@ -497,9 +497,11 @@ pub(crate) fn restore_question_items(conn: &Connection) -> Result<Vec<MoneyInbox
             ));
         }
         let payload = format!(
-            "{{\"question_id\":{},\"generation\":{},\"state\":{},\"outcome\":{},\"claimed_batch_id\":{},\"own_answer_lost\":{},\"held_batches\":[{}]}}",
+            "{{\"question_id\":{},\"generation\":{},\"file_name\":{},\"voided_rows\":{},\"state\":{},\"outcome\":{},\"claimed_batch_id\":{},\"own_answer_lost\":{},\"held_batches\":[{}]}}",
             json_str(&question.question_id.to_string()),
             question.generation,
+            json_opt(question.file_name.as_deref()),
+            question.voided_rows,
             json_str(state),
             json_opt(outcome),
             json_opt(claimed.map(|batch| batch.to_string()).as_deref()),

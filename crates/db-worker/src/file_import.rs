@@ -128,7 +128,7 @@ pub enum RestoreQuestionState {
     },
 }
 
-/// A restore question a re-upload on this device is waiting on.
+/// A restore question the vault holds, as this device reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreQuestionInfo {
     /// The question's id (a content id of the file's decoded fingerprint).
@@ -142,14 +142,21 @@ pub struct RestoreQuestionInfo {
     /// The derived machine state.
     pub state: RestoreQuestionState,
     /// This device's batches of the file that are held: their rows are staged and not yet committed or
-    /// skipped. Oldest first.
+    /// skipped. Oldest first. Empty on a device that never staged the file.
     pub held_batches: Vec<Uuid>,
+    /// The file's name (the base name of the earliest batch of it the vault holds), when a batch of it
+    /// is here.
+    pub file_name: Option<String>,
+    /// How many rows of the file are voided: the rows a restore would bring back.
+    pub voided_rows: u32,
 }
 
 impl DbWorker {
-    /// The restore questions this device is holding an upload for, with each one's derived state.
-    /// Read-only. A question appears while a batch of its file is held here; once every held row has
-    /// been committed or skipped it is gone.
+    /// The restore questions this device lists, each with its derived state. Read-only, and read from
+    /// the class-1 question rows, so a device that never staged the file lists the same questions as
+    /// the one that did (with no held batch). A question is listed while it is pending, while an
+    /// upload of it is held here, while its claimed upload is being imported elsewhere, and while this
+    /// device's own answer to it lost (so the person is told).
     ///
     /// # Errors
     /// [`DbError`] on a storage failure.
@@ -165,97 +172,157 @@ pub(crate) fn restore_questions_on(
 ) -> Result<Vec<RestoreQuestionInfo>, DbError> {
     let ids = derived_ids(conn)?;
     let mut out = Vec::new();
-    for (fingerprint, held_batches) in held_batches_by_fingerprint(conn)? {
-        let Ok(parsed) = core_ids::FileFingerprint::parse(&fingerprint) else {
+    for fingerprint in restore_question::identity_fingerprints(conn)? {
+        let Some(row) = restore_question::question_row(conn, &ids, &fingerprint)? else {
             continue;
         };
-        let Some(row) = restore_question::question_row(conn, &ids, &parsed)? else {
+        let text = restore_question::fingerprint_label(&fingerprint);
+        let held_batches = held_batches_of(conn, &text)?;
+        let (state, listed) = derive_state(conn, &row, &held_batches)?;
+        // A question still pending over a file that is no longer all voided (its rows came back
+        // another way) has nothing left to ask.
+        let moot = row.pending
+            && restore_question::file_standing(conn, &ids, &fingerprint)?
+                != FileStanding::AllVoided;
+        if !listed || moot {
             continue;
-        };
-        let state = derive_state(conn, &row, &held_batches)?;
+        }
         out.push(RestoreQuestionInfo {
             question_id: row.question_id,
-            file_fingerprint: fingerprint,
+            file_name: file_name_of(conn, &text)?,
+            voided_rows: restore_question::voided_identity_count(conn, &fingerprint)?,
+            file_fingerprint: text,
             generation: row.generation,
             raised_at: row.raised_at.clone(),
             state,
             held_batches,
         });
     }
+    out.sort_by(|a, b| (&a.raised_at, a.question_id).cmp(&(&b.raised_at, b.question_id)));
     Ok(out)
 }
 
-/// This device's held batches, grouped by file fingerprint: a batch with at least one staged row that
-/// is neither committed, flagged nor skipped.
-fn held_batches_by_fingerprint(
-    conn: &rusqlite::Connection,
-) -> Result<Vec<(String, Vec<Uuid>)>, DbError> {
+/// This device's held batches of one file, oldest first: a batch with at least one staged row that is
+/// neither committed, flagged nor skipped.
+fn held_batches_of(conn: &rusqlite::Connection, fingerprint: &str) -> Result<Vec<Uuid>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT sb.file_fingerprint, sb.id
+        "SELECT sb.id
            FROM source_batches sb
-          WHERE sb.file_fingerprint IS NOT NULL
+          WHERE sb.file_fingerprint = ?1
             AND EXISTS (SELECT 1 FROM staged_transactions st
                           JOIN source_records sr ON sr.id = st.source_record_id
                          WHERE sr.source_batch_id = sb.id AND st.commit_status = 'staged')
-          ORDER BY sb.file_fingerprint, sb.created_at, sb.id",
+          ORDER BY sb.created_at, sb.id",
     )?;
     let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Uuid>(1)?)))?
+        .query_map([fingerprint], |r| r.get::<_, Uuid>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut grouped: Vec<(String, Vec<Uuid>)> = Vec::new();
-    for (fingerprint, batch) in rows {
-        match grouped.last_mut() {
-            Some((last, batches)) if *last == fingerprint => batches.push(batch),
-            _ => grouped.push((fingerprint, vec![batch])),
-        }
-    }
-    Ok(grouped)
+    Ok(rows)
 }
 
+/// The base name of the earliest batch of the file the vault holds that has a name.
+fn file_name_of(conn: &rusqlite::Connection, fingerprint: &str) -> Result<Option<String>, DbError> {
+    let name: Option<String> = conn
+        .query_row(
+            "SELECT source_name FROM source_batches
+              WHERE file_fingerprint = ?1 AND source_name IS NOT NULL AND source_name != ''
+              ORDER BY created_at, id LIMIT 1",
+            [fingerprint],
+            |r| r.get(0),
+        )
+        .map(Some)
+        .or_else(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    Ok(name.map(|name| {
+        name.rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(name.as_str())
+            .to_owned()
+    }))
+}
+
+/// The state of a question and whether this device lists it.
 fn derive_state(
     conn: &rusqlite::Connection,
     row: &QuestionRow,
     held_batches: &[Uuid],
-) -> Result<RestoreQuestionState, DbError> {
+) -> Result<(RestoreQuestionState, bool), DbError> {
     if row.pending {
-        return Ok(RestoreQuestionState::Pending);
+        return Ok((RestoreQuestionState::Pending, true));
     }
     let outcome = row.outcome.as_deref().and_then(RestoreOutcome::parse);
     if let (Some(RestoreOutcome::ImportAnyway), Some(batch)) = (outcome, row.claimed_batch) {
         if held_batches.contains(&batch) {
-            return Ok(RestoreQuestionState::ImportingHere { batch });
+            return Ok((RestoreQuestionState::ImportingHere { batch }, true));
         }
         if !restore_question::claimed_rows_landed(conn, batch)? {
-            return Ok(RestoreQuestionState::BeingImportedElsewhere { batch });
+            return Ok((RestoreQuestionState::BeingImportedElsewhere { batch }, true));
         }
     }
-    Ok(RestoreQuestionState::Answered {
-        outcome: outcome.unwrap_or(RestoreOutcome::Dismissed),
-        claimed_batch: row.claimed_batch,
-        own_answer_lost: own_answer_lost(conn, row)?,
-    })
+    let own_answer_lost = own_answer_lost(conn, row)?;
+    let listed = !held_batches.is_empty() || own_answer_lost;
+    Ok((
+        RestoreQuestionState::Answered {
+            outcome: outcome.unwrap_or(RestoreOutcome::Dismissed),
+            claimed_batch: row.claimed_batch,
+            own_answer_lost,
+        },
+        listed,
+    ))
 }
 
-/// Whether this device logged an answer to the question at the generation it resolved at (or an
-/// earlier one) that applied as a no-op: the loser of the race. An answer that changed something
-/// leaves an audit line keyed by its command, so an own answer with none lost.
-fn own_answer_lost(conn: &rusqlite::Connection, row: &QuestionRow) -> Result<bool, DbError> {
+/// One answer command of a question the operation log holds.
+struct LoggedAnswer {
+    /// Whether this device issued it (see [`own_answer_lost`]).
+    own: bool,
+    question_id: Uuid,
+    generation: u32,
+    /// Whether it is a claim (as opposed to a confirm or a dismissal).
+    is_claim: bool,
+    command_id: Uuid,
+    correlation_id: Uuid,
+    actor_type: String,
+    actor_id: String,
+}
+
+/// Every confirm, dismiss and claim in the operation log, in log order, decoded.
+///
+/// A command is **this device's own** when the log shows it was issued here: a rebase replayed it
+/// (`rebased_from`), it is still in this device's outbox, or Sync was never on so every row is local
+/// (`applied_base_seq` is NULL). A pulled envelope has none of the three. `node_id` is no help: it is
+/// this device's id on every row.
+fn logged_answers(conn: &rusqlite::Connection) -> Result<Vec<LoggedAnswer>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT ol.payload FROM operation_log ol
+        "SELECT ol.payload, ol.command_id, ol.correlation_id, ol.actor_type, ol.actor_id,
+                (ol.rebased_from IS NOT NULL
+                  OR ol.applied_base_seq IS NULL
+                  OR EXISTS (SELECT 1 FROM sync_outbox so WHERE so.command_id = ol.command_id))
+           FROM operation_log ol
           WHERE ol.operation_type IN ('confirm_restore', 'dismiss_restore', 'claim_import_anyway')
-            AND NOT EXISTS (SELECT 1 FROM audit_events ae WHERE ae.command_id = ol.command_id)
           ORDER BY ol.op_seq",
     )?;
-    let payloads = stmt
-        .query_map(params![], |r| r.get::<_, Vec<u8>>(0))?
+    let rows = stmt
+        .query_map(params![], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Uuid>(1)?,
+                r.get::<_, Uuid>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, bool>(5)?,
+            ))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for bytes in payloads {
+    let mut out = Vec::new();
+    for (bytes, command_id, correlation_id, actor_type, actor_id, own) in rows {
         let Ok(command) =
             crate::payload::decode_payload(crate::payload::PAYLOAD_SCHEMA_VERSION, &bytes)
         else {
             continue;
         };
-        let (question, generation) = match command {
+        let (question_id, generation, is_claim) = match command {
             WriteCommand::ConfirmRestore {
                 question_id,
                 generation,
@@ -264,17 +331,102 @@ fn own_answer_lost(conn: &rusqlite::Connection, row: &QuestionRow) -> Result<boo
             | WriteCommand::DismissRestore {
                 question_id,
                 generation,
-            }
-            | WriteCommand::ClaimImportAnyway {
+            } => (question_id, generation, false),
+            WriteCommand::ClaimImportAnyway {
                 question_id,
                 generation,
                 ..
-            } => (question_id, generation),
+            } => (question_id, generation, true),
             _ => continue,
         };
-        if question == row.question_id && generation <= row.generation {
-            return Ok(true);
-        }
+        out.push(LoggedAnswer {
+            own,
+            question_id,
+            generation,
+            is_claim,
+            command_id,
+            correlation_id,
+            actor_type,
+            actor_id,
+        });
     }
-    Ok(false)
+    Ok(out)
+}
+
+/// Whether this device's own answer to the question lost the race at the generation it resolved at.
+///
+/// Apply acts on the first answer carrying a generation and makes the rest no-ops, and a rebase puts a
+/// device's own commands after the envelopes it pulled, so the winner at a generation is the first
+/// logged answer carrying it. The device lost when it logged an answer at that generation and the
+/// winner was not one of them. Only the generation the question stands resolved at counts: an answer
+/// that lost at an earlier generation, or a pulled answer of another device, says nothing about it.
+pub(crate) fn own_answer_lost(
+    conn: &rusqlite::Connection,
+    row: &QuestionRow,
+) -> Result<bool, DbError> {
+    let at_generation: Vec<LoggedAnswer> = logged_answers(conn)?
+        .into_iter()
+        .filter(|a| a.question_id == row.question_id && a.generation == row.generation)
+        .collect();
+    let Some(winner) = at_generation.first() else {
+        return Ok(false);
+    };
+    Ok(!winner.own && at_generation.iter().any(|a| a.own))
+}
+
+impl DbWorker {
+    /// Whether the answer command `command_id` changed its question: an answer that acts appends an
+    /// audit line keyed by its command, and one that finds the question already answered (or at
+    /// another generation) is an applied no-op that appends none. A call decides its own win from this,
+    /// never from a scan of the log.
+    ///
+    /// # Errors
+    /// [`DbError`] on a storage failure.
+    pub fn answer_took_effect(&self, command_id: Uuid) -> Result<bool, DbError> {
+        let conn = self.read_connection()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM audit_events
+                             WHERE command_id = ?1
+                               AND event_type IN ('import.restore_confirmed',
+                                                  'import.restore_dismissed',
+                                                  'import.restore_claimed'))",
+            [command_id],
+            |r| r.get::<_, bool>(0),
+        )?)
+    }
+
+    /// The claim that resolved the question `import_anyway` at `generation`, as the seed the claimed
+    /// rows' metadata derives from (same correlation id, the claim's command id as their cause): what
+    /// resuming an interrupted import needs. `None` when the log holds no such claim.
+    ///
+    /// # Errors
+    /// [`DbError`] on a storage failure.
+    pub fn restore_claim_seed(
+        &self,
+        question_id: Uuid,
+        generation: u32,
+    ) -> Result<Option<crate::CommandMeta>, DbError> {
+        let conn = self.read_connection()?;
+        let claim = logged_answers(&conn)?
+            .into_iter()
+            .find(|a| a.question_id == question_id && a.generation == generation && a.is_claim);
+        Ok(claim.and_then(|a| {
+            let actor_type = match a.actor_type.as_str() {
+                "user" => crate::ActorType::User,
+                "system" => crate::ActorType::System,
+                "importer" => crate::ActorType::Importer,
+                "agent" => crate::ActorType::Agent,
+                _ => return None,
+            };
+            Some(crate::CommandMeta {
+                command_id: a.command_id,
+                correlation_id: a.correlation_id,
+                causation_id: None,
+                actor_type,
+                actor_id: a.actor_id,
+                idempotency_key: String::new(),
+                issued_at: crate::IssuedAt::now(),
+            })
+        }))
+    }
 }

@@ -750,3 +750,38 @@ pub(crate) fn question_row(
 pub(crate) fn claimed_rows_landed(conn: &Connection, batch: Uuid) -> Result<bool, DbError> {
     Ok(rows_landed_from(conn, batch)?)
 }
+
+/// Every file the vault holds identities of, by its decoded fingerprint: the files a question can
+/// name, read from class 1 only, so every device lists the same ones.
+pub(crate) fn identity_fingerprints(conn: &Connection) -> rusqlite::Result<Vec<FileFingerprint>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT file_fingerprint FROM import_identities
+          WHERE kind = 'file' AND file_fingerprint IS NOT NULL
+          ORDER BY file_fingerprint",
+    )?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .map(FileFingerprint::from_digest)
+        .collect())
+}
+
+/// How many of a file's rows are voided: the identities of it that point at a voided transaction.
+pub(crate) fn voided_identity_count(
+    conn: &Connection,
+    fingerprint: &FileFingerprint,
+) -> rusqlite::Result<u32> {
+    let count = file_identities(conn, fingerprint)?
+        .iter()
+        .filter(|identity| identity.voided)
+        .count();
+    Ok(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+/// A file's fingerprint in the form a batch stores (`sha256:` and 64 lowercase hex digits).
+pub(crate) fn fingerprint_label(fingerprint: &FileFingerprint) -> String {
+    fingerprint_text(fingerprint)
+}
