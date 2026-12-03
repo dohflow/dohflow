@@ -8,9 +8,11 @@
 //! **No plaintext attachment bytes ever leave the vault.** Import encrypts in
 //! memory and writes ciphertext via a `.tmp` sibling *inside* `blobs/` followed
 //! by an atomic rename — the OS temp dir is never used. Deletion is a
-//! crypto-shred: dropping the metadata row removes the only wrapped copy of the
-//! content key, so the blob ciphertext is permanently undecryptable whether or
-//! not the file is reclaimed.
+//! crypto-shred: dropping the metadata row removes that row's wrapped copy of the
+//! content key. Two attachments may share one blob (the same bytes attached on two
+//! devices, AC9), each row holding a wrapped copy of the one content key, so the
+//! blob stays readable while any row or staging names it and is permanently
+//! undecryptable, and its file removed, with the last.
 //!
 //! This module holds the SQL + filesystem helpers; the `DbWorker` methods that
 //! orchestrate them (supplying the DEK, the writer lock, and the vault path) live
@@ -111,6 +113,124 @@ pub(crate) fn remove_blob(dir: &Path, storage_id: &str) -> Result<(), DbError> {
     }
 }
 
+/// The blob names a Sync image (the base image) holds in its `attachments` rows and staged mappings.
+/// The image is the rollback target of a rebase, so a blob only it names must survive a sweep.
+/// A table the image's schema predates is simply absent.
+pub(crate) fn names_in_image(
+    image: &Connection,
+) -> Result<std::collections::HashSet<String>, DbError> {
+    let has = |table: &str| -> Result<bool, DbError> {
+        Ok(image.query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |r| r.get(0),
+        )?)
+    };
+    let mut names = std::collections::HashSet::new();
+    let mut collect = |sql: &str| -> Result<(), DbError> {
+        let mut stmt = image.prepare(sql)?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for name in rows {
+            names.insert(name?);
+        }
+        Ok(())
+    };
+    if has("attachments")? {
+        collect("SELECT storage_id FROM attachments")?;
+    }
+    if has("sync_artifacts")? {
+        collect(
+            "SELECT staged_storage_id FROM sync_artifacts WHERE staged_storage_id IS NOT NULL",
+        )?;
+    }
+    Ok(names)
+}
+
+/// What keeps a blob file besides the database it is opened beside: a swap or a rebase in progress
+/// (the new-name blobs of an interrupted rotation, and any blob only a rebase's scratch vault, the
+/// base image or the pre-rebase copy names, are not named by the database), and the names the base
+/// image (`sync/base.db`, the rollback target of a rebase) holds. The one place that decides whether
+/// a blob may go, for the orphan sweep, an unlink and a materialization's own cleanup (AC9).
+#[derive(Debug, Default)]
+pub(crate) struct BlobKeep {
+    /// Nothing may be removed: a swap or a rebase is in progress.
+    pub(crate) hold_all: bool,
+    /// The names the base image holds in its rows and stagings.
+    pub(crate) image: std::collections::HashSet<String>,
+}
+
+/// Whether the database names the blob `name`: an `attachments` row or a staged mapping.
+pub(crate) fn named_in_db(conn: &Connection, name: &str) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM attachments WHERE storage_id = ?1)
+             OR EXISTS (SELECT 1 FROM sync_artifacts WHERE staged_storage_id = ?1)",
+        params![name],
+        |r| r.get(0),
+    )?)
+}
+
+/// Remove the blob file `name` unless something names it: an `attachments` row, a staged mapping,
+/// the base image, or a swap or rebase in progress. A blob is owned by the SET of rows and stagings
+/// naming it and goes with the last; the caller holds the writer lock and has already committed the
+/// change that removed the last name (never remove before commit). Returns whether it removed.
+pub(crate) fn remove_if_unnamed(
+    dir: &Path,
+    conn: &Connection,
+    keep: &BlobKeep,
+    name: &str,
+) -> Result<bool, DbError> {
+    if keep.hold_all || keep.image.contains(name) || named_in_db(conn, name)? {
+        return Ok(false);
+    }
+    remove_blob(dir, name)?;
+    Ok(true)
+}
+
+/// Remove every file in `dir` that nothing names (D7, `personal-cfo-0g528.2`): the ciphertext of a
+/// blob whose key was never committed, or a stale `.tmp`. The caller holds the writer lock, so no
+/// import or materialization is between writing its blob and recording its row. Returns how many
+/// files were removed.
+pub(crate) fn sweep_orphans(
+    dir: &Path,
+    conn: &Connection,
+    keep: &BlobKeep,
+) -> Result<usize, DbError> {
+    if keep.hold_all {
+        return Ok(0);
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(DbError::Io(e)),
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if remove_if_unnamed(dir, conn, keep, &name)? {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Whether an `attachments` row with `id` exists.
+pub(crate) fn row_exists(conn: &Connection, id: AttachmentId) -> Result<bool, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM attachments WHERE id = ?1",
+            params![id.as_uuid()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
 /// The attachment id already storing `storage_id`, if any (dedup lookup).
 pub(crate) fn find_id_by_storage_id(
     conn: &Connection,
@@ -118,7 +238,7 @@ pub(crate) fn find_id_by_storage_id(
 ) -> Result<Option<AttachmentId>, DbError> {
     let id: Option<Uuid> = conn
         .query_row(
-            "SELECT id FROM attachments WHERE storage_id = ?1",
+            "SELECT id FROM attachments WHERE storage_id = ?1 ORDER BY id LIMIT 1",
             params![storage_id],
             |r| r.get(0),
         )
@@ -126,7 +246,50 @@ pub(crate) fn find_id_by_storage_id(
     Ok(id.map(AttachmentId::from_uuid))
 }
 
-/// Insert a new attachment metadata row (ref_count starts at 0; links bump it).
+/// The columns of an `attachments` row that its writers supply (`ref_count` starts at 0; links
+/// bump it).
+pub(crate) struct AttachmentFields<'a> {
+    pub storage_id: &'a str,
+    pub wrapped_content_key: &'a [u8],
+    pub content_key_nonce: &'a [u8],
+    pub content_nonce: &'a [u8],
+    pub content_alg: &'a str,
+    pub plaintext_size: u64,
+    pub mime_type: Option<&'a str>,
+    pub original_filename: Option<&'a str>,
+    pub created_at: &'a str,
+}
+
+/// Insert a new attachment metadata row (ref_count starts at 0; links bump it). The one statement
+/// that creates an `attachments` row: the import path and the receiver's staged path share it.
+pub(crate) fn insert_attachment_fields(
+    conn: &Connection,
+    id: AttachmentId,
+    fields: &AttachmentFields<'_>,
+) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT INTO attachments (
+            id, storage_id, wrapped_content_key, content_key_nonce, content_nonce,
+            content_alg, plaintext_size, mime_type, original_filename, ref_count,
+            created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10)",
+        params![
+            id.as_uuid(),
+            fields.storage_id,
+            fields.wrapped_content_key,
+            fields.content_key_nonce,
+            fields.content_nonce,
+            fields.content_alg,
+            i64::try_from(fields.plaintext_size).unwrap_or(i64::MAX),
+            fields.mime_type,
+            fields.original_filename,
+            fields.created_at,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Insert a new attachment metadata row for freshly imported bytes (ref_count starts at 0).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_attachment(
     conn: &Connection,
@@ -138,26 +301,21 @@ pub(crate) fn insert_attachment(
     mime_type: Option<&str>,
     original_filename: Option<&str>,
 ) -> Result<(), DbError> {
-    conn.execute(
-        "INSERT INTO attachments (
-            id, storage_id, wrapped_content_key, content_key_nonce, content_nonce,
-            content_alg, plaintext_size, mime_type, original_filename, ref_count,
-            created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10)",
-        params![
-            id.as_uuid(),
-            storage_id.as_str(),
-            wrapped.ciphertext,
-            wrapped.nonce.as_slice(),
-            content_nonce.as_slice(),
-            CONTENT_ALG,
-            i64::try_from(plaintext_size).unwrap_or(i64::MAX),
+    insert_attachment_fields(
+        conn,
+        id,
+        &AttachmentFields {
+            storage_id: storage_id.as_str(),
+            wrapped_content_key: &wrapped.ciphertext,
+            content_key_nonce: wrapped.nonce.as_slice(),
+            content_nonce: content_nonce.as_slice(),
+            content_alg: CONTENT_ALG,
+            plaintext_size,
             mime_type,
             original_filename,
-            Utc::now().to_rfc3339(),
-        ],
-    )?;
-    Ok(())
+            created_at: &Utc::now().to_rfc3339(),
+        },
+    )
 }
 
 /// Insert a link from a domain entity to an attachment.
@@ -216,9 +374,9 @@ pub(crate) fn delete_link(
     Ok(removed)
 }
 
-/// Crypto-shred: delete the metadata row (dropping the only wrapped content key)
-/// and return its `storage_id` so the caller can unlink the now-undecryptable
-/// blob. Returns `None` if the row was already gone.
+/// Crypto-shred: delete the metadata row (dropping its wrapped content key) and return its
+/// `storage_id`, so the caller can remove the blob if nothing else names it
+/// ([`remove_if_unnamed`]). Returns `None` if the row was already gone.
 pub(crate) fn take_storage_id_and_delete(
     conn: &Connection,
     id: AttachmentId,
@@ -304,7 +462,7 @@ pub(crate) fn list_for(
 
 /// Convert a stored nonce BLOB to a fixed-size array, rejecting a wrong length
 /// (corruption) rather than panicking.
-fn to_nonce(bytes: &[u8]) -> Result<[u8; NONCE_LEN], DbError> {
+pub(crate) fn to_nonce(bytes: &[u8]) -> Result<[u8; NONCE_LEN], DbError> {
     bytes
         .try_into()
         .map_err(|_| DbError::SelfTestFailed("attachment nonce has wrong length".into()))

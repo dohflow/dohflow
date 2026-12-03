@@ -23,8 +23,8 @@ fails CI. The [table-class manifest](../../crates/db-worker/table_classes.toml)
 and its real-SQLCipher test are the exhaustive table and field inventory; this
 document defines the meaning and compatibility of those bytes.
 
-<!-- vault-format: spec-version=32 -->
-<!-- vault-format: schema-version=66 -->
+<!-- vault-format: spec-version=52 -->
+<!-- vault-format: schema-version=78 -->
 <!-- vault-format: envelope-version=1 -->
 <!-- vault-format: backup-write-version=2 -->
 <!-- vault-format: backup-read-versions=1,2 -->
@@ -272,6 +272,104 @@ synthetic no-app recovery test before any such public claim.
   door, and that a client MUST run the receiver checks on the exact bytes it uploads), binds the
   receiver-check rule set to `engine_version`, and adds the typed failure
   `AuthenticatedEnvelopeInvalid` to C.11. No wire layout or vector changes.
+- `spec-version = 52` (personal-cfo-0g528.3, S3b part 3a, no schema change, `dohflow-engine-5`; provisional: it settles at merge) gives `CommitImportedTransaction` an OPTIONAL payload member `identity` (the cross-device identity the row claims: its derived id and its components, externally tagged `provider` or `file`; absent when the row has none, so every payload written before it is byte for byte unchanged and decodes). **Apply decides a claimed row by what `import_identities` holds** (ADR 0074 Addendum J item 3): it recomputes the id from the components (ADR 0013-A section 9 or 12) and refuses a mismatch, binds the components to the row (a provider row's connection is its batch's `connector_connection_id`, its transaction id its record's `external_id`, its account key the record's own, and its ledger id the derived id; a file row's fingerprint is its batch's and its ledger id the id of the batch and ordinal), looks the identity up by identity (never by ledger id), and computes the comparison snapshot itself, so a payload cannot forge one. No identity row: the commit proceeds, the identity is recorded with its snapshot and the committed decision names it. Equal: a no-op, one `merged` decision (its id a content id of the identity and `merged`) and an audit line. Differing: nothing is committed, and one pending `provider_revision` or `file_row_conflict` disposition is recorded or its `detail` (the names of the fields that differ) updated, never surfaced. The identity's transaction voided: a no-op. Every refusal is a deterministic `PayloadInvalid`. The engine moves to `dohflow-engine-5` (C.13): a replica of engine 4 would commit the row without the identity. The payload schema version stays 1.
+- `spec-version = 51` (personal-cfo-0g528.3, S3b part 2, schema version 78, `dohflow-engine-4`; provisional: it settles at merge) makes `dedupe_decisions` a class-1 table keyed to what a decision is about (B.2): it gains `identity_id` and `transaction_id`, and loses `staged_transaction_id` and the `flagged` decision, which becomes two class-3 columns on the staged row (`flag_reason`, `flag_matched_transaction_id`; they are in neither format). `CommitImportedTransaction` (and the retired `CommitStaged`'s replay) write a committed decision with its `transaction_id`; a replayed `CommitStaged` writes a flag on the staged row and no flagged or skipped decision, and the skip of a staged row writes none either, until `personal-cfo-5ymg8.6` makes it a command. Migration 78 converts the rows (a decision it cannot key stays, with NULL keys, and is counted) and, like 77, **refuses, atomically and before it writes anything, on a vault that holds a `sync_base` or a `sync_genesis` row**; it is a row-writing migration, so a replica refuses a snapshot below it (C.8). The write set of those three variants changes, so the engine moves to `dohflow-engine-4` (C.13).
+- `spec-version = 50` (personal-cfo-0g528.3, S3b part 1, schema version 77; provisional: it settles at merge) adds the two class-1 tables of ADR 0074 Addendum J (B.2 `import_identities`, `import_dispositions`): the cross-device identity of a committed import row, with the snapshot a later commit of it is compared against, and the decisions about an identity or a file. Both are in both formats and carry no class-3 reference. The migration **refuses, atomically and before it writes anything, on a vault that holds a `sync_base` or a `sync_genesis` row**, because it backfills identities for what the vault imported before, and a write to class-1 rows outside a command is in no log row and no envelope; a vault that never enabled Sync backfills, and a later genesis carries the rows to every replica. A replica **refuses a snapshot below that migration** (C.8). No wire layout, write-set rule, vector or `engine_version` change; the tables stay empty of new rows until the commit rule of a later part.
+- `spec-version = 49` (personal-cfo-0g528.2, AC9, schema version 76; provisional: it settles at merge) lets two attachments share one blob. The same bytes attached on two devices are two attachment ids (ADR 0013's random ids stand), and on a receiver they have one `StorageId_B`, so `attachments.storage_id` stops being unique and a blob is owned by the **set** of `attachments` rows and staged mappings that name it: written once, never overwritten, removed only with the last name, and by one rule everywhere a blob is removed. C.9 now says what a receiver does when a blob under the name is already held (check it, reuse it, stage a copy of the holder's crypto fields), the lookup of an attachment by its bytes returns the lowest id, and a rotation renames a shared blob once. A local fault replaces the refusal: a held blob that does not decrypt to the bytes, or is missing, is never a stage-9(b) verdict. No wire layout, write-set rule, vector or `engine_version` change.
+- `spec-version = 48` (personal-cfo-1cltt.7, slice D2; provisional: it settles at merge) changes the C.8 "Replica bootstrap" install normatively for a snapshot that carries a class-1b closure: the installer's single transaction becomes a build in which the closure is fetched, verified and materialized before the vault exists (a verified part waiting for its siblings is spooled as ciphertext), the `attachments` rows are created from the snapshot's row and the staged crypto, foreign keys are checked over the whole database at the end, and the re-export proof moves after the materialization; a failure is deterministic, transient or local. No wire layout, write-set rule, vector, `engine_version` or schema change.
+- `spec-version = 47` (personal-cfo-1cltt.7, slice D1, schema version 75; provisional: it settles at merge) adds the SQLite home of the live closure (B.2 `sync_live_closure`, C.9): derived, class 3, excluded from both formats, written only where the vault's class-1 state equals its accepted state (an accepted envelope's apply; the push path, which brings the table to the accepted head in the transaction that empties the outbox, because an own envelope is not applied when its push is accepted; the seed at bootstrap; the rebuild at a key epoch), never by a local command or a local-command replay. No wire layout, write-set rule, vector or `engine_version` change.
+- `spec-version = 46` (personal-cfo-1cltt.7, slice C, schema version 74; provisional: it settles at merge) **fixes the plaintext under an artifact's address** (planning ruling 2026-11-13 on a review of the genesis closure). C.3 addressed an attachment by its bytes alone while C.9 seals the attachment's id into its plaintext, so a shred followed by a re-import of the same bytes put a second, different plaintext under one address's key and zero nonce. (1) **An attachment's first id names its logical id**: `HMAC-SHA256(Expand(K_e, label "dohflow/sync-attachment-address/v1" ‖ uuid vault_id), storage_id_raw ‖ uuid attachment_id)`; a source batch part keeps the bytes-only address; re-addressing at a key-changing epoch is unchanged; only the producer computes a first id, so no receiver, decoder or engine rule changes. Vectors `attachment_artifact_id_epoch1` and `attachment_artifact_id_epoch1_other_id` are new; every existing vector is unchanged. (2) C.9's fixed-plaintext rule is stated as a producer procedure: at an artifact's first seal in an epoch, **before** the put, the producer records the SHA-256 of the complete transport plaintext and the `logical_metadata` bytes in its `sync_artifacts` row (two nullable device-local columns, `transport_plaintext_sha256` and `logical_metadata`; a producer's row writes both, a receiver's leaves them NULL), finds the row **by the logical id** on every later seal (never by an address recomputed from a storage id), rebuilds the plaintext from the stored metadata and the blob, and seals with the stored digest as its fixity; a mismatch is `ArtifactDescriptorChanged`, refused before any encryption, for batch parts as for attachments. (3) A resume of a genesis that names a saved closure asks the service which of its artifacts it holds, verifies each present one against the recorded `ciphertext_sha256`, and puts again only the missing ones. No wire layout, write-set rule, `engine_version` or existing vector change.
+- `spec-version = 45` (personal-cfo-1cltt.7, slice B; provisional: it settles at merge) replaces the sentence of C.9 "Bounds by object type" that said a client refuses a closure above the service's advertised maximum until the service accepts a closure sidecar of that size: a closure of more than 4096 ids is staged with `stageSnapshotClosure` and the request carries an empty list (sync-service-protocol 4.14), and a bootstrap reads a closure back with `getSnapshotClosure` and checks its commitment itself. No wire layout, write-set rule, vector, engine_version or schema change.
+- `spec-version = 44` (personal-cfo-1cltt.8; provisional: it settles at merge): a replica derives its class-2 state from the class-1 rows it installed, before the base is captured; every cursor and watermark is in the device's own op_seq space; transaction lists order by the sort key, then the creating command id, then the transaction id, then the account id. No wire layout, write-set rule, vector, engine_version or schema change.
+- `spec-version = 43` (personal-cfo-1cltt.5, slice C, schema version 73; provisional: it settles at merge) records, in the device-local `sync_genesis` row, **which snapshot the genesis was and the SHA-256 of the container this device sent for it** (`genesis_snapshot_id` and `genesis_container_sha256`), and adds the device-local `operation_log.issued_at` (the instant a command was issued, Unix microseconds, written by `apply` on every row, Sync on or off; NULL before the column), which the genesis-gap replay reads because a command taken before Sync was armed has no outbox row to hold it. The identity columns are written in the transaction that records the genesis as `Published` and before the saved container is dropped (C.8 "The genesis snapshot's id and a resume"): the saved container is the only other place either lives. A bootstrap that reconciles the genesis gap fetches the genesis snapshot and checks it against these, so it never trusts the service's copy of what this device published. A row recorded by an earlier build has neither (NULL). No wire layout, write-set rule, vector or `engine_version` change.
+- `spec-version = 41` (personal-cfo-bxsbz.5, schema version 72) lets a `Bound` `sync_outbox` row carry no
+  result. The accepted-envelope record (C.10) already allows an accepted command with no `result_ref`
+  and says a present one is 1 to 64 bytes, because an empty one would be a second encoding of an absent
+  one; migration 66 had required the column non-null on a `Bound` row. The `Bound` arm of the table's
+  check is now `bound_seq IS NOT NULL AND (result_ref IS NULL OR length(result_ref) BETWEEN 1 AND 64)`;
+  `Pending` and `Approved` still require NULL. The table is rebuilt in the migration transaction, and
+  the down migration fails closed rather than inventing a result. No wire layout, write-set rule,
+  vector or `engine_version` changes.
+- `spec-version = 40` (personal-cfo-0g528.2, part S2c part 2, first commit: the spec before any code; provisional, it settles at merge)
+  closes the cases in which one member, alone, could stop every replica at a position, and settles
+  what a receiver may judge. (1) **The ciphertext binding (T5).** A new header field 18,
+  `artifact_binding_commitment`, for both object types, commits to the `ciphertext_sha256` of every
+  artifact of field 17's list in that list's order (C.3); the delta manifest and `manifest.json` carry
+  the pairs inside the encrypted plaintext, and the sidecar the service stores stays ids only, so its
+  bounds stand. Stage 9 now splits by what the bytes are: bytes that do not hash to the bound value are
+  not determinable (9(a)); bytes that do, and fail the AEAD or the descriptor, are the producer's fault
+  (9(b)), so a malicious member cannot make "not determinable" permanent, and C.9's collusion residual
+  is closed. A producer binds only a hash it verified when it published or fetched. (2) **The batch
+  rules (T1, T2, T4).** A batch is valid only as its canonical split; a source record id held by two
+  batches of the delta, or by a delta batch and a different live batch, is a mismatch; and the
+  materializer judges against the live closure at the preceding position, never against which rows are
+  present. (3) **T3.** Materialization fails only for a device-local reason; every deterministic defect
+  is a 9(b) verdict first. (4) C.11 rewords `ArtifactClosureMismatch` and adds the service's
+  `ArtifactBindingMismatch`. The header grows by 33 bytes, and an envelope's delta manifest item
+  doubles from 32 to 64 bytes, so the protocol's `max_envelope_container_bytes` rises by
+  33 + 4096 × 32 to 17040163, and `max_snapshot_container_bytes` (section 7.1) by 33 to 1073742137 (the
+  snapshot's plaintext bound is unchanged). (5) **The device-local mapping (B.2 `sync_artifacts`,
+  schema version 70, provisional: it moves if another migration lands first).**
+  A class-3 table holds the mapping from `sync_artifact_id_e` to the local identity with the hash this
+  device verified, and, for a received attachment, the pre-apply staging of the receiver-local crypto
+  fields, which the attach command's `apply` consumes and clears in its own transaction, so no
+  second long-lived copy of key material exists. (6) **The device-local notice (B.2 `sync_notices`,
+  schema version 71, provisional like 70).** A class-3 table holds the notice that an import in
+  progress on this device was discarded because a received batch replaced its rows (C.9), so the user
+  is told and the import is run again. The C.4 header vectors change and binding vectors are added **with the code that implements this**; the
+  engine moves to `dohflow-engine-3` (C.13). The service's check is `personal-cfo-v98vd` AC31. `envelope-version` stays `1`: this is a pre-release amendment of the header and the
+  plaintext, and no object of the old shape exists in any release. The spec landed first; the code that implements it follows in the same PR stack (the header field and the closure and receive stages, the device-local mapping at schema version 70, and the engine pin).
+- `spec-version = 39` (personal-cfo-1cltt.5, schema version 69) adds the SQLite home of the void
+  ledger and of a replica's applied cursor: the class-3 tables `sync_voids` and `sync_position`
+  (inventory rows, both excluded from both formats), and states how a replica is born from a
+  snapshot (C.8 "Replica bootstrap"): the snapshot's rows are written into a new, unseeded vault
+  that carries the origin's `vault_id` and creation time, the recorded voids are seeded into the
+  ledger as `seeded` entries (never inputs to a fork check, so one member's snapshot cannot halt
+  every replica built from it), and the replica becomes the vault only when all of it, base image
+  included, is on disk. A snapshot is a valid root only if it is of this build's `engine_version`,
+  is not rooted inside a held void's range, and records no void at or above its root. No wire
+  layout, write-set rule, vector or `engine_version` change.
+- `spec-version = 36` (personal-cfo-1cltt.4, part C) states how the genesis snapshot is named and
+  resumed (C.8 "The genesis snapshot's id and a resume": a derived id, the saved container is what
+  a resume sends, a fresh container is sent only when the service does not hold the id, the persisted
+  genesis is the authority, a vault that has synced before never mints one, and a vault that changed after the export is `EnabledWithLocalChanges`, never `Enabled`). One vector
+  (`genesis_snapshot_id`). No wire layout, write-set rule, `engine_version` or schema change.
+- `spec-version = 35` (personal-cfo-1cltt.4, part B) states how a snapshot is published and where
+  its plaintext is read from (C.8 "Publishing a snapshot": a genesis by `installEpoch`, a later
+  snapshot by `publishSnapshot`, the live vault only for a genesis, no publish while halted or
+  stopped, a refused stage while enabling is not read as the vault being known) and the lifecycle
+  of the saved sealed snapshot file (C.4 "Saved sealed snapshot"). No wire layout, write-set rule,
+  vector or `engine_version` change, and no schema change.
+- `spec-version = 34` (personal-cfo-1cltt.4, schema version 68) adds the SQLite home of the counter
+  register and of the genesis a device mints at sync-enable: the class-3 tables
+  `sync_counter_register`, `sync_saved_snapshot` and `sync_genesis` (inventory rows, all excluded from
+  both formats), and states the birth rules the register and the verified state already follow:
+  C.4 ("Counter register and nonce state") says a register entry is never 0 and what a missing
+  entry, a missing witness or a witness of exactly 0 means, and C.6 freshness rule 5 says how the
+  verified state is born (a birth mark in the witness before the first persist) and how each
+  combination of persisted state and witness is judged. `sync_genesis.state` moves only forward
+  (`Persisted`, `Installed`, `Published`) and has two terminal states: `VaultKnown` (the service
+  refused the genesis because the vault already exists; the device bootstraps as a replica) and
+  `GenesisResumeLost` (an earlier attempt of this genesis reached the service and the container it
+  sent is gone, so a fresh export would not be what the service holds). Both are persisted so that
+  a restart never retries and never burns a counter on a fresh seal; nothing is published, minted
+  or discarded; `GenesisResumeLost` is shown in Sync status with the support path, because the
+  vault holds changes the service's snapshot lacks and bootstrapping would drop them. Neither state
+  can be left, and `GenesisResumeLost` is entered only from `Persisted` or `Installed`. The row also
+  records `export_high_water`, the `operation_log` high-water mark (the largest `op_seq`, `0` for an
+  empty log) read in the transaction that exported the genesis snapshot: `NULL` until an export is
+  made, replaced by a later export only while nothing has been sealed, and what the enable sequence
+  compares the log against once the genesis is published (C.8). No wire,
+  write-set, vector or `engine_version` change: the tables are device-local and outside every hash.
+- `spec-version = 33` (personal-cfo-bxsbz.4, schema version 67) adds the nullable device-local column
+  `sync_outbox.issued_at`: the command's original `issued_at`, in microseconds since the Unix epoch and
+  bounded as an envelope's is (C.6), written in the operation-log transaction while Sync is enabled.
+  A rebase re-applies an unpushed command under its complete original `CommandMeta`; the ids `apply`
+  derives and the `deleted_at` stamps it writes come from `issued_at`, and the envelope's
+  immutable-metadata commitment binds it, so a replay under any other value would fork from the
+  command's own envelope. A row with no recorded value (written before the column) is refused by
+  name. The column is excluded from both formats like the rest of the table. No wire layout,
+  write-set rule or vector changes, and no `engine_version` change.
 - `spec-version = 32` (personal-cfo-0g528.2, part S2b) settles how class-1b artifacts are addressed,
   grouped and referenced before any code depends on it. (1) C.3: an artifact's first id keeps its
   derivation and its vector, with `storage_id_raw` pinned as the 32 raw bytes of the local address; at a
@@ -283,7 +381,7 @@ synthetic no-app recovery test before any such public claim.
   reserved. (4) C.9: the delta is every class-1b artifact the payload references, a receiver
   fetches and verifies all of them, runs stage 9 of C.4's "found invalid" (split by determinism; set
   equality), then materializes them, then applies, so an invalid envelope binds nothing; an
-  already-held id is not fetched again; one binding per logical artifact per epoch, judged against the
+  already-held id may be left unfetched (C.9); one binding per logical artifact per epoch, judged against the
   live closure at the preceding position and never against the local mapping; receiver bounds by
   object type; the seal checks the transport plaintext digest before it encrypts. (5) C.11: `ArtifactRebootstrapRequired` is defined and
   `ArtifactClosureMismatch` is added. No other wire layout and no other vector changes. The service
@@ -530,7 +628,7 @@ therefore requires reviewing this inventory.
 <!-- inventory:start -->
 | Table | Class | Portable | Sync genesis | Rule |
 | --- | --- | --- | --- | --- |
-| `operation_log` | 1 | history | exclude | Portable export carries the rows as read-only imported history, never as a replayable stream. The Sync genesis carries resulting state, not pre-v2 history; the tail carries envelopes issued after op-log v2. `created_at` (the recording device's wall clock) and `hlc_timestamp` (an advisory per-process counter, ADR 0017) are device-local, and `node_id` is per vault (ADR 0074 §9); none of the three enters a cross-replica or snapshot comparison. The device-local columns `applied_base_seq` and `rebased_from` (Sync local state, personal-cfo-bxsbz.1) are likewise never part of a comparison, a digest or the export. |
+| `operation_log` | 1 | history | exclude | Portable export carries the rows as read-only imported history, never as a replayable stream. The Sync genesis carries resulting state, not pre-v2 history; the tail carries envelopes issued after op-log v2. `created_at` (the recording device's wall clock) and `hlc_timestamp` (an advisory per-process counter, ADR 0017) are device-local, and `node_id` is per vault (ADR 0074 §9); none of the three enters a cross-replica or snapshot comparison. The device-local columns `applied_base_seq` and `rebased_from` (Sync local state, personal-cfo-bxsbz.1) and `issued_at` (the instant the command was issued, Unix microseconds, the encoding of `sync_outbox.issued_at`; NULL for a row written before the column; personal-cfo-1cltt.5) are likewise never part of a comparison, a digest or the export. |
 | `ledger_accounts` | 1 | include | include | Canonical user intent. |
 | `accounts` | 1 | include | include | Canonical user intent. |
 | `ledger_transactions` | 1 | include | include | Canonical user intent. |
@@ -541,6 +639,8 @@ therefore requires reviewing this inventory.
 | `households` | 1 | include | include | The vault's one household row: name, household timezone (the field `SetHouseholdTimezone` changes), an optional platform household link (null with no account). Its id is derived from the vault id and is for local use only: it is never sent to the platform service. |
 | `household_members` | 1 | include | include | Household seats: display name, role (primary or partner; display and ownership metadata, NOT access control; no viewer role in v1), an optional platform member link, and a `deleted_at` tombstone. Exactly one live primary. |
 | `profiles` | 1 | include | include | Per-member non-secret display preferences (initials, color). No secret-bearing column. |
+| `import_dispositions` | 1 | include | include | A decision about an import identity or a file (ADR 0074 Addendum J): `skipped`, `import_anyway`, `provider_revision`, `file_row_conflict` or `restore_question`, `pending` or `resolved`, with the generation it answers. `subject_id` is an identity id, or for a restore question the file's question id. A resolved restore question carries an `outcome` (`restored`, `dismissed` or `import_anyway`) and, for `import_anyway`, the claimant's `claimed_source_batch_id`; `kind` is never rewritten, and `detail` is display and audit only (apply never reads it). Names no class-3 row. Written by apply only: a commit that meets an identity whose compared fields differ records one pending `provider_revision` or `file_row_conflict` (its `detail` names the fields that differ), which nothing surfaces yet. |
+| `import_identities` | 1 | include | include | The cross-device identity of a committed import row (ADR 0074 Addendum J): `kind` `provider` (the derived id of ADR 0013-A section 9 over `connection_id`, `provider_account_key` and `provider_txn_id`) or `file` (section 12 over the decoded file fingerprint and `row_ordinal`), mapped to the `transaction_id` committed for it, with a snapshot (`account_id`, `amount_minor`, `currency`, `posted_date`, and for a provider row `provider_description`) that a later commit of the same identity is compared against. The primary key is the derived id; each kind has its own components and `UNIQUE` constraint, and a `CHECK` ties each kind to exactly its columns. A void keeps the row. Written by `CommitImportedTransaction`'s apply when the row claims an identity (and once, for what a vault imported before, by migration 77's backfill). |
 | `income_sources` | 1 | include | include | Canonical user intent. |
 | `recurring_events` | 1 | include | include | Canonical user intent. |
 | `recurring_event_tags` | 1 | include | include | Canonical user intent. |
@@ -557,7 +657,7 @@ therefore requires reviewing this inventory.
 | `credit_card_cycles` | 1 | include | include | Canonical user intent. |
 | `credit_card_statements` | 1 | include | include | Canonical user intent. |
 | `change_journal_entries` | 1 | include | include | Canonical user intent. |
-| `attachments` | 4 | fields | fields | `id`, `plaintext_size`, `mime_type`, `original_filename` and `created_at` travel; `content_alg` and `ref_count` are rebuilt; `storage_id`, `wrapped_content_key`, `content_key_nonce` and `content_nonce` never travel. |
+| `attachments` | 4 | fields | fields | `id`, `plaintext_size`, `mime_type`, `original_filename` and `created_at` travel; `content_alg` and `ref_count` are rebuilt; `storage_id`, `wrapped_content_key`, `content_key_nonce` and `content_nonce` never travel. `storage_id` is not unique: two rows may share one blob (spec 49, C.9). |
 | `attachment_links` | 4 | include | include | Class-4 group routed to class 1 by ADR 0074 Decision 5. |
 | `source_batches` | 1b | include | artifact | Import provenance rows travel as data in the portable export; Sync carries them as opaque artifacts under the closure rule. |
 | `source_records` | 1b | include | artifact | Import provenance rows travel as data in the portable export; Sync carries them as opaque artifacts under the closure rule. |
@@ -594,7 +694,7 @@ therefore requires reviewing this inventory.
 | `staged_transactions` | 3 | exclude | exclude | Device-local state. |
 | `system_ledger_accounts` | 1 | include | include | The (role, currency) to ledger account map that apply reads to choose and create the system ledger accounts; consensus state, carried in genesis with the accounts it names (legacy random ids included). Corrected from class 3 by ADR 0074 Addendum G. |
 | `projection_cursors` | 3 | exclude | exclude | Device-local state. |
-| `dedupe_decisions` | 4 | include | include | Class-4 group routed to class 1 by ADR 0074 Decision 5. |
+| `dedupe_decisions` | 1 | include | include | An import decision follows the related history (ADR 0074 Addendum J item 6). Keyed to what it is about: `transaction_id` (the committed ledger transaction) and `identity_id` (its import identity), both nullable because a decision from before migration 78 may have neither. `decision` is `committed`, `skipped` or `merged`; a *flagged* decision is not a row of this table, it is the staged row's `flag_reason` and `flag_matched_transaction_id` (`staged_transactions` is class 3, so a flag never replicates). Names no staging row. Written by apply only: `CommitImportedTransaction` writes the committed row with its `transaction_id`. |
 | `balance_observations` | 1 | include | include | An account's balance as of a day (manual or connector). Written only by `RecordBalanceAssertion` and `RecordConnectorBalance`; a connector row's `source_record_id` is NULL on every command-written row. |
 | `scenarios` | 1 | include | include | A named scenario and its lifecycle. Written only by the scenario commands; a delete is a tombstone (`deleted_at`), and `base_run_id` is NULL on every command-written row. Recorded as class 1 by ADR 0074 Addendum H. |
 | `forecast_assumption_events` | 1 | include | include | A base override or scenario overlay row, immutable once written except for `status` and `superseded_by`. Written only by the assumption-event and scenario commands; `origin_run_id` is NULL on every command-written row. Recorded as class 1 by ADR 0074 Addendum H. |
@@ -609,8 +709,16 @@ therefore requires reviewing this inventory.
 | `durable_jobs` | 3 | exclude | exclude | Device-local state. |
 | `backup_history` | 3 | exclude | exclude | Device-local state. |
 | `sync_base` | 3 | exclude | exclude | Device-local state: whether Sync is enabled here, the server seq of the base image, the digest of `sync/base.db` and the base state. |
-| `sync_outbox` | 3 | exclude | exclude | Device-local state: the unpushed local commands with their write-set row keys and sealed containers. A command's envelope is what travels, never this row. |
+| `sync_outbox` | 3 | exclude | exclude | Device-local state: the unpushed local commands with their write-set row keys, original `issued_at` and sealed containers; a `Bound` row's `result_ref` is NULL (the service gave none) or 1 to 64 bytes, as in C.10. A command's envelope is what travels, never this row. |
 | `outbox_queue` | 3 | exclude | exclude | Device-local state: the commands a rebase queued for the user, with their reason, envelope and audit evidence. |
+| `sync_counter_register` | 3 | exclude | exclude | Device-local state: the durable `next_counter` of each `(vault_id, key_epoch, fingerprint, object_type)` context (C.4). A row is never 0. Written under the writer lock, so a restore rolls it back and the independent witness detects it. |
+| `sync_saved_snapshot` | 3 | exclude | exclude | Device-local state: the sealed snapshot saved beside the register for an exact-byte retransmission, with the hashes of what it was sealed from. |
+| `sync_genesis` | 3 | exclude | exclude | Device-local state: the genesis records this device minted at sync-enable, persisted before any key is installed from them, how far enabling got (`Persisted`, `Installed`, `Published`, or a terminal `VaultKnown` or `GenesisResumeLost`), the `operation_log` high-water mark of the export, and, once the genesis is `Published`, the id of the genesis snapshot and the SHA-256 of the container this device sent for it (`genesis_snapshot_id`, `genesis_container_sha256`; both or neither, NULL for a genesis recorded by an earlier build). The records never change. |
+| `sync_notices` | 3 | exclude | exclude | Device-local notices that Sync discarded something the user was in the middle of. The only kind is `import_discarded`: a received batch replaced the rows of an import still being reviewed on this device, and the staged import for that batch (`staged_transactions`, whose flag columns go with it, `staged_balances` and `staged_accounts`) was removed in the same transaction (C.9), so the user must run the import again. `source_name` is the file name the user chose, so the notice can name it; it is shown to the user and never logged. |
+| `sync_artifacts` | 3 | exclude | exclude | Device-local mapping from a class-1b artifact's service address in an epoch (`sync_artifact_id_e`) to the local identity that carries it, with the `ciphertext_sha256` this device verified when it published the artifact or fetched it (the only hash a producer binds; a cache for the no-refetch rule that never decides a verdict, C.9) and, for a producer, whether a durable receipt matched, the `transport_plaintext_sha256` of the complete transport plaintext it first sealed and the `logical_metadata` bytes that plaintext carried (both written at the first seal and before the put, both NULL on a receiver's row; C.9 "Fixed plaintext"). For an attachment received from a peer, the `staged_*` columns hold the receiver-local crypto fields from materialization until the attach command's `apply` creates the class-4 `attachments` row from them; the same transaction sets them to `NULL`, so the `attachments` row is the only long-lived copy of the key material. While staged, a key rotation re-wraps and re-addresses them like an `attachments` row. A backup carries the database and every blob as they are, so a restore returns a staged row together with its blob; a staged row whose blob is missing is a cache miss, and the artifact is fetched again from the retained closure. The portable export and every Sync snapshot exclude the table. Their presence is tied to `kind` = attachment, all present or all absent. |
+| `sync_live_closure` | 3 | exclude | exclude | Derived: the live closure (C.9) this replica holds for the epoch in force. Each row is a `sync_artifact_id` that a snapshot at the vault's **accepted** log position would carry, with the `ciphertext_sha256` that snapshot binds to it and the logical attachment or batch it belongs to (`logical_kind`, `logical_id`); an id has one row per epoch. The materializer and the stage-9 verdicts judge an envelope's delta against it, never against the `sync_artifacts` cache. It is written only where the vault's class-1 state equals the accepted state: in the transaction of an accepted envelope's apply, after the command's writes (the delta's `(id, hash)` rows are added, then every object that class-1 reachability no longer holds is removed: an attachment row is absent, or no provenance link reaches a batch, the rule that decides a genesis closure); by the push path, which brings the table to the accepted head in the transaction that empties the outbox (an own envelope is not applied when its push is accepted, so its delta reaches the table there); at bootstrap, seeded from the snapshot's closure; and at a key epoch, rebuilt from the re-addressed closure, which removes the rows of every other epoch. **No local command and no local-command replay writes it**: a prune run in a vault that holds an unpushed delete would drop an object the accepted log still holds live, so every writer refuses while the outbox holds a row. The base image carries it (it is a copy of the vault), and a rebase's scratch vault starts from it. The portable export and every Sync snapshot exclude the table. |
+| `sync_voids` | 3 | exclude | exclude | Device-local state: the void ledger, one row per void this replica skips (the void id, the range of log positions it skips, a dense `ordinal` in write order) with its `origin`: `seeded` from the snapshot the replica bootstrapped from, or `honored` here. Append-only; a row is never updated or deleted. The key is the `ordinal`, not the void id: one id can hold more than one entry (a snapshot may record one id at two ranges, and a recorded void may later be honored here as a new void). |
+| `sync_position` | 3 | exclude | exclude | Device-local state: the applied cursor of a replica that has bootstrapped: `snapshot_root` (the last position of the snapshot it was built from; NULL for an origin; never changes) and `next_to_apply` (only increases). Written with the void ledger in one transaction. |
 <!-- inventory:end -->
 
 Rules that apply to the whole inventory:
@@ -1198,10 +1306,12 @@ HKDF-SHA256-Expand with PRK `K` and output length 32.
 | `idempotency_key_tag` | `HMAC-SHA256(tag key, label "dohflow/sync-idem-tag/v1" ‖ uuid canonical_idempotency_key)` |
 | `immutable_metadata_commitment` | `SHA-256(label "dohflow/sync-meta-commit/v1" ‖ uuid command_id ‖ uuid correlation_id ‖ opt(uuid) causation_id ‖ u8 actor_type ‖ text(256) actor_id ‖ uuid idempotency_key ‖ i64 issued_at ‖ uuid device_id)` |
 | Key commitments | `SHA-256(label "dohflow/sync-epoch-key-commit/v1" ‖ key32 K_e)` and `SHA-256(label "dohflow/sync-tag-key-commit/v1" ‖ key32 S)` |
-| `sync_artifact_id_e` (first publication) | `HMAC-SHA256(Expand(K_e, label "dohflow/sync-artifact-address/v1" ‖ uuid vault_id), storage_id_raw)`, where `storage_id_raw` is the artifact's 32-byte local address (below) |
+| `sync_artifact_id_e` (first publication, source batch part) | `HMAC-SHA256(Expand(K_e, label "dohflow/sync-artifact-address/v1" ‖ uuid vault_id), storage_id_raw)`, where `storage_id_raw` is the part's 32-byte local address (below) |
+| `sync_artifact_id_e` (first publication, attachment) | `HMAC-SHA256(Expand(K_e, label "dohflow/sync-attachment-address/v1" ‖ uuid vault_id), storage_id_raw ‖ uuid attachment_id)`, where `storage_id_raw` is the attachment's 32-byte local address (below) and `attachment_id` is its logical id (C.9 seals the same id into the plaintext) |
 | `sync_artifact_id_{e+1}` (re-address at a key-changing epoch) | `HMAC-SHA256(Expand(K_{e+1}, label "dohflow/sync-artifact-readdress/v1" ‖ uuid vault_id ‖ u64 key_epoch_{e+1}), digest sync_artifact_id_e)` |
 | Artifact object key | `Expand(K_e, label "dohflow/sync-artifact-object/v1" ‖ u16 protocol_version ‖ uuid vault_id ‖ u64 key_epoch ‖ digest sync_artifact_id)` |
 | Artifact manifest commitment | `SHA-256(label "dohflow/sync-artifact-manifest/v1" ‖ list(digest, N) of the ids in strictly ascending byte order)`, with `N` = 4096 for an envelope's delta manifest and `N` = 2^20 for a snapshot's full closure. The label and the bytes are the same for both (a CBE1 list count is a `u32`); only the bound a producer and a receiver enforce differs. |
+| Artifact binding commitment | `SHA-256(label "dohflow/sync-artifact-binding/v1" ‖ list(digest, N) of the ciphertext_sha256 of each artifact, one per id of the manifest list, in that list's strictly ascending id order)`, with the same `N` as the manifest commitment. `ciphertext_sha256` is the SHA-256 of the AEAD output a container carries (its `ciphertext` field, tag included), the value an `ArtifactReceiptV1` carries; never a transport or blob plaintext digest. It is one sync-core function, which the service calls too. **An empty list** has the commitment `SHA-256(label ‖ u32 0)` (the vector `artifact_binding_commitment_empty`), which is not the empty manifest commitment: the labels differ. It is the value of field 18 for the genesis snapshot and for any snapshot whose closure is empty; an envelope without artifacts carries neither field 17 nor field 18 (C.4). `artifact_binding_commitment_2` pins the preimage for two hashes (`0x11` and `0x22` repeated 32 times, in that order). |
 | `canonical_envelope_digest` | `SHA-256(label "dohflow/sync-envelope-digest/v1" ‖ u32 len ‖ header bytes ‖ u64 len ‖ ciphertext)` |
 
 `issued_at` is a signed 64-bit count of microseconds since the Unix epoch, UTC.
@@ -1221,6 +1331,20 @@ epoch `e+1` holds `sync_artifact_id_e` in its local mapping, so any member can c
 while a device that knows `sync_artifact_id_e` but not `K_{e+1}` (a revoked device, the service)
 cannot link the two ids. A guessed plaintext cannot confirm an artifact's presence: the first id is
 keyed under the DEK and then under `K_e`. A client stores no address input; it keeps the ids.
+
+**An attachment's first id names its logical id.** C.9 seals the attachment's id into the plaintext
+(its `logical_metadata` carries `attachment_id`), so the address of an attachment is a function of
+the attachment id as well as the bytes: `storage_id_raw ‖ uuid attachment_id` is the HMAC message
+(the table above). An address that named the bytes alone would let one address carry two plaintexts:
+a shred followed by a re-import of the same bytes gives a new `attachment_id` at the same
+`storage_id_raw` in the same epoch, and a second plaintext under one address's key and zero nonce is
+exactly what the fixed-plaintext rule of C.9 forbids. The same bytes under two attachment ids are two
+addresses (vectors `attachment_artifact_id_epoch1` and `attachment_artifact_id_epoch1_other_id`). A
+source batch part keeps the bytes-only address: its blob carries the batch and record ids, so the
+plaintext is a function of the address. Only the producer ever computes a first id (a receiver cannot
+without the origin's DEK), so no receiver, decoder or engine rule changes; re-addressing is unchanged.
+The `artifact_id_epoch1` vector below uses the bytes-only derivation: the sample artifact exercises
+sealing and opening, which do not check how an address was derived.
 
 ## C.4 AEAD objects: envelopes and snapshots
 
@@ -1247,6 +1371,7 @@ The header is the AAD of the object's AEAD. Its fields, in order:
 | 15 | `engine_version` | `text(64)` | |
 | 16 | `schema_version` | `u32` | the vault schema version of the producer |
 | 17 | `artifact_manifest_commitment` | `opt(digest)` | an envelope: the delta manifest commitment, present **only when the delta manifest is non-empty** (absent otherwise; at most 4096 ids); a snapshot: always present, the commitment of its full closure even when that closure is empty (at most 2^20 ids, C.3) |
+| 18 | `artifact_binding_commitment` | `opt(digest)` | present exactly when field 17 is present: an envelope with a non-empty delta manifest, and always for a snapshot (its value for an empty closure is the commitment of the empty list, C.3 and the vector `artifact_binding_commitment_empty`; an envelope with an empty delta carries neither field). It commits to the ciphertext SHA-256 of every artifact of field 17's list, in that list's order (C.3), so the artifact bytes a replica must accept are fixed by the sealed object and not by whatever the service serves for an id |
 
 The service-assigned `seq` is **not** in the header: it does not exist until the
 service accepts the already sealed object, and the service binds it to the
@@ -1282,11 +1407,15 @@ index reconciliation, a receiver:
 3. for an envelope, requires a UUIDv4 idempotency key (C.5);
 4. checks the manifest commitment rule of header field 17: the plaintext's delta
    manifest is strictly ascending and duplicate-free and holds at most 4096 ids (a snapshot's
-   closure at most 2^20, C.3, enforced by the snapshot opener), and the header's commitment
+   closure at most 2^20, C.3, enforced by the snapshot opener, which also recomputes fields 17 and 18
+   from `manifest.json`), and the header's commitment
    is its commitment, or both are empty and the header field is absent. A header that
    carries a commitment for an empty delta manifest (even the commitment of the empty
    list) is refused, because it would be a second valid encoding of the same envelope
-   with a different `canonical_envelope_digest`;
+   with a different `canonical_envelope_digest`. Field 18 follows the same rule: the plaintext
+   carries, for every id of the delta manifest, the `ciphertext_sha256` bound to it; the header's
+   field 18 is the binding commitment of those hashes in the ids' order, or both are empty and the
+   field is absent (a header that carries field 18 without field 17, or the reverse, is refused);
 5. checks that the header's `object_id` is the plaintext's `command_id`, that its
    `device_id` is the plaintext's `device_id`, and that its `nonce_domain` is the one
    derived (C.3) for its epoch, device fingerprint and object type;
@@ -1304,8 +1433,11 @@ index reconciliation, a receiver:
 `label "dohflow/sync-envelope-plaintext/v1" ‖ uuid command_id ‖ uuid
 correlation_id ‖ opt(uuid) causation_id ‖ u8 actor_type ‖ text(256) actor_id ‖
 uuid idempotency_key ‖ i64 issued_at ‖ uuid device_id ‖ digest write_set_hash ‖
-list(digest, 4096) delta_manifest ‖ bytes(2^24) payload`. The delta manifest is
-in strictly ascending byte order, like every manifest list.
+list(digest sync_artifact_id ‖ digest ciphertext_sha256, 4096) delta_manifest ‖
+bytes(2^24) payload`. The delta manifest is in strictly ascending byte order of the ids, like
+every manifest list; each item is an id followed by the `ciphertext_sha256` the producer bound to it (C.3, C.9).
+The ids and the hashes travel only inside this encrypted plaintext: the sidecar the service
+stores stays the ids alone, so its bounds are unchanged.
 
 `payload` is canonical JSON (C.1.2). Together with the header, the envelope
 therefore carries the complete original `CommandMeta` (`command_id`,
@@ -1422,18 +1554,36 @@ or cannot yet judge it, by this sequence of stages, in this order:
    invalid** (a flipped ciphertext or tag byte, a truncated ciphertext).
 7. **The opened plaintext does not decode: invalid** (a producer fault).
 8. **A receiver check of this section fails: invalid.**
-9. **The closure (an envelope with a non-empty delta, C.9).** (a) *Not determinable* while any id in the
-   delta is not yet held and verified: not yet fetched, undeliverable by the service
-   (`ArtifactMissing`), or failing the **outer** AEAD on fetch. These are faults of the service or the
-   transport, not facts about the envelope: they are retried, they can end in the device state
-   `ArtifactRebootstrapRequired` (C.11), and they are never a basis to honor a void. (b) *Invalid*
-   (`ArtifactClosureMismatch`) once every artifact in the delta is held and verified and any of these
-   holds: the set equality of C.9 fails; a part index of a batch is missing or duplicated; parts
-   disagree on `batch_id` or `part_count`; a source record the payload names is in no referenced batch,
-   or in more than one; an authenticated artifact fails its own descriptor (length or plaintext
-   digest), is of kind 3 or 4, or has malformed `logical_metadata`; or the delta binds a logical batch
-   or attachment that the live closure at the preceding position (what a snapshot there would carry)
-   already binds in this epoch to a different id (set) (C.9, one binding).
+9. **The closure (an envelope with a non-empty delta, C.9).** The delta names each artifact with the
+   `ciphertext_sha256` its producer bound to it (header field 18, C.3). (a) *Not determinable* while any
+   id in the delta is not yet held and verified: not yet fetched, undeliverable by the service
+   (`ArtifactMissing`), or **delivered as bytes whose SHA-256 is not the one bound for that id**. The
+   last is a fault of the service or the transport, not a fact about the envelope: the sealed object
+   fixes which bytes are the artifact, and bytes that are not those are not it. These are retried, can
+   end in the device state `ArtifactRebootstrapRequired` (C.11), and are never a basis to honor a void,
+   so a member that references an id whose stored bytes are anything else cannot hold the vault at a
+   position. (b) *Invalid* (`ArtifactClosureMismatch`) once every artifact in the delta is held and
+   verified, and any of these holds:
+   - the set equality of C.9 fails: the logical ids the delta's artifacts bind are not the logical ids
+     the payload references;
+   - a part index of a batch is missing or duplicated, or parts disagree on `batch_id` or
+     `part_count`;
+   - a source record the payload names is in no referenced batch, or in more than one;
+   - bytes that match the bound hash but fail the outer AEAD, or an authenticated artifact that fails
+     its own descriptor (length or plaintext digest), is of kind 3 or 4, or has malformed
+     `logical_metadata`: the producer bound a hash of an artifact that is not valid, which is the
+     producer's fault and voidable;
+   - an id that the live closure at the preceding position holds with a hash other than the one
+     bound (the live closure is the set of `(id, ciphertext_sha256)` pairs, C.9); a local mapping
+     entry outside the live closure is a cache and never decides a verdict;
+   - a batch whose parts decode but are not the canonical split of the batch (C.9 "Parts and the
+     bounds": two parts carrying one record, an undecodable part, a part with no record, records out of
+     order across parts, a part over `2^22`, a non-greedy split);
+   - a source record id held by more than one batch of the delta, or by a delta batch and a different
+     batch of the live closure at the preceding position (C.9);
+   - or the delta binds a logical batch or attachment that the live closure at the preceding position
+     (what a snapshot there would carry) already binds in this epoch to a different id (set) (C.9,
+     one binding).
 
 Otherwise the envelope is valid. **A not-determinable envelope is never a basis to honor a void.**
 If it counted, a replica with a missing key or one that is behind would honor a void for a valid
@@ -1452,12 +1602,49 @@ advance **before** encrypting. The register has an independent anti-rollback
 witness that a backup restore does not restore; a missing, restored or
 inconsistent witness is `NonceStateLost`, and the client must not encrypt in
 that context. It re-enrolls with a fresh device key pair and fingerprint, or
-bootstraps a fresh epoch. Each derived key has a cap of `2^32` invocations;
+bootstraps a fresh epoch. **A register entry is never `0`**: the first advance of a context goes
+to `1`, which is what lets the witness mean something by `0`. A context with no register entry
+and a witness of exactly `0`, or none, is fresh. A witness of `1` or more with no register entry,
+a register entry with no witness entry, and a register entry below the witness are each
+`NonceStateLost`; a register entry at or above the witness is consistent (a crash between the
+register advance and the witness advance), and the witness is raised to it. Each derived key has a cap of `2^32` invocations;
 before the next invocation the client completes a fresh-key epoch rotation. The
 service records the first `(key_epoch, fingerprint, object_type, nonce)` it
 receives and accepts only an exact-byte retry afterwards, as a duplicate-detection
 backstop and never as the security source. The same independent witness also
 protects the newest verified membership head and the accepted epoch chain (C.6).
+
+### Saved sealed snapshot
+
+A snapshot's container can be up to 1 GiB, so the exact bytes sealed for a publish are a **file**,
+never a database row, kept so that a retransmission of the same publish sends the same ciphertext
+and burns no second counter. The device-local table `sync_saved_snapshot` holds the record that
+names it (ids, the plaintext's SHA-256, the container's SHA-256 and length, the counter). The file's
+lifecycle:
+
+- **Path.** `sync/snapshots/<snapshot id as 32 lowercase hex digits>.snapshot`, in the `sync/`
+  directory beside `vault.db`. Its temporary name is `.<same name>.tmp` in the same directory.
+- **Write.** Atomic: to the temporary name, flushed to disk, renamed over the final name, and the
+  directory flushed, so a crash leaves the old file or the new one whole. The register's record is
+  written only after the file is.
+- **Reuse.** Only when the record, the file's length and the file's SHA-256 all agree, the header
+  still names the key epoch and device, and the register has advanced past the saved counter. A
+  file that is missing or fails any check is not reusable: the publish reseals with a fresh
+  counter and the record is replaced.
+- **Dropped** once the publish is accepted (a re-snapshot published, a genesis installed), or when a
+  genesis is refused as `VaultKnown`. Any other answer, `Unavailable` included, keeps the file: the
+  client then resends exactly these bytes, because resealing the same snapshot id with a new
+  counter would be a different byte string and an `ObjectConflict`.
+- **Replaced** when a seal is for a different publish: the record is replaced and the earlier
+  file is removed.
+- **Backups.** Excluded. A backup is `vault.db`, the envelope and the attachment blobs; a restore
+  clears `sync/` and the restored register row names a file that is gone, which the rule above
+  treats as not reusable.
+- **Deletion.** Removed with the vault (the whole `sync/` directory goes).
+- **Key rotation.** Not re-encrypted: it is ciphertext under the epoch key, not a copy of vault
+  data. A rotation neither reads nor rewrites it, and a seal under a new epoch is a new publish.
+- **Sweeps.** Any housekeeping of `sync/` temporary files must leave `snapshots/` alone: its
+  temporary names belong to a write in flight.
 
 ## C.5 Idempotency keys and the tag
 
@@ -1734,7 +1921,23 @@ requires all of the following. The checks above are evaluated for each record
    the accepted epoch chain and the per-position record map are persisted under the
    same independent anti-rollback witness as the nonce counters (C.4). Older
    restored state is `StateRolledBack`, handled like `NonceStateLost` by
-   re-enrollment, and is never silently accepted.
+   re-enrollment, and is never silently accepted. The verified state has a **birth
+   mark**, which the vault records in the witness **before** it first persists any
+   verified state. The vault is then judged on each start by what it holds against
+   what the witness holds:
+
+   | Persisted verified state | Witness | Verdict |
+   | --- | --- | --- |
+   | none | none | fresh: the vault has not begun |
+   | none | the birth mark | fresh: begun, nothing persisted yet |
+   | some | the birth mark only | ahead: the crash window between the first persist and recording its mark; the state's mark is recorded |
+   | some | a mark equal to the state's, or behind it | consistent; the witness is raised to the state's mark |
+   | some | a mark ahead of the state's, or diverged from it | `StateRolledBack` |
+   | some | none | `StateRolledBack`: a state the witness never saw |
+   | none | a real mark | `StateRolledBack`: the vault lost state the witness saw |
+
+   A crash between the birth mark and the first persist, and one between the first
+   persist and recording its mark, both resume without re-enrollment.
 
 ### Detection and recovery
 
@@ -1857,7 +2060,11 @@ files are the `data/<table>.jsonl` files in ascending path order. The manifest
 (canonical JSON) lists every table file with its row count and SHA-256, and the
 **complete closure manifest** of `sync_artifact_id_e` values (at most 2^20, strictly
 ascending; a vault whose closure is larger fails with `SnapshotTooLarge`); its commitment is
-the header's `artifact_manifest_commitment`. The set of files must equal the set
+the header's `artifact_manifest_commitment`, and the commitment of the closure's `ciphertext_sha256`
+values in the same order is the header's `artifact_binding_commitment` (field 18). The snapshot opener
+recomputes both commitments from `manifest.json` and refuses the snapshot as deterministically invalid
+on any difference from the header: such a snapshot is deterministically invalid at every opener,
+never "not determinable", so a member acting alone cannot leave every bootstrap stuck. The set of files must equal the set
 the manifest names, with none missing and none extra.
 
 The household timezone travels as the `household_timezone` column of the class-1 `households`
@@ -1878,7 +2085,7 @@ Canonical JSON (C.1.2), so every integer in it is a decimal string and every mem
 | `vault_created_at` | the origin vault's creation time, the `created_at` of its `vault_metadata` row |
 | `tables` | one object per table file, ascending by `name`: `name`, `row_count` (a decimal string), `sha256` (of the file's bytes, lowercase hex), `state_digest` (below; `null` for a folded child) and `columns`, an array of `name` and `kind` in file order |
 | `voids` | the honored voids the snapshot records, as `void_id` (lowercase hex), `first` and `last` (decimal strings), strictly ascending and disjoint, as the C.10 ledger encodes them (ADR 0074 Addendum D rule 8) |
-| `artifacts` | the complete closure manifest: `sync_artifact_id_e` values as lowercase hex, strictly ascending, at most 2^20 (empty until the artifact closure ships, `personal-cfo-1cltt.7`) |
+| `artifacts` | the complete closure manifest: an array of objects `{"id": "<sync_artifact_id_e as lowercase hex>", "ciphertext_sha256": "<64 lowercase hex>"}`, strictly ascending by `id`, at most 2^20 (empty until the artifact closure ships, `personal-cfo-1cltt.7`). The header's fields 17 and 18 are the commitments of the ids and of the hashes |
 
 An unknown member, a value out of its form (a count with a leading zero, a hash that is not 32
 bytes of lowercase hex, a range that runs backwards or overlaps the previous one) or a manifest
@@ -1927,6 +2134,197 @@ Publication follows ADR 0074 Decision 1: the service accepts a snapshot only whe
 `base_seq` equals the current head and the snapshot, its artifact closure and
 every closure pin are durable in one compare-and-swap transaction.
 
+### Publishing a snapshot
+
+A **genesis** (the first snapshot of a vault, sealed under epoch 1) is published by `installEpoch`
+with `reason 1`, `base_seq` `0`, the genesis records exactly as the device persisted them, and the
+snapshot's closure sidecar (empty until class-1b artifacts join the genesis). A later snapshot (a
+re-snapshot that truncates a tail) is published by `publishSnapshot` with `base_seq` equal to the
+head and to the snapshot's own; a snapshot that starts a key epoch is never sent there. A client
+stages the snapshot first. A refused stage while enabling is not evidence of anything, because the
+service refuses the account credential at `stageSnapshot` once the genesis is installed (which is
+the state after a lost `installEpoch` response): the client goes on to `installEpoch` with the same
+bytes, and only that answer says the vault is known (`VaultExists`, R39), after which the genesis is
+never published or re-minted and nothing in the vault is discarded.
+
+**The genesis snapshot's id and a resume.** The genesis snapshot's `object_id` is not random: it is
+the first 16 bytes of `SHA-256("dohflow/genesis-snapshot-id/v1" ‖ genesis_epoch_record_id)` with the
+UUID version (4) and variant bits set, so a client that resumes after a crash or a lost response
+names the snapshot its first attempt named without persisting anything more.
+`genesis_epoch_record_id` is the identifier of the vault's genesis epoch record (C.6 "Signed record
+container": `SHA-256` of the record's body bytes, 32 raw bytes). The body carries the `vault_id`, so
+the id binds the vault: no two vaults share one. This is the **one** `object_id` that is not drawn
+from a CSPRNG: C.5's rule is about idempotency keys, and an `object_id` is only an identifier the
+service stores. The derived id is version-4 formatted for the wire and is unpredictable to anyone
+without the genesis epoch record, which the service already holds, so it reveals nothing new. The
+vector `genesis_snapshot_id` (C.14) pins one input and its 16 bytes. A resume sends the
+**saved container** of that snapshot (C.4 "Saved sealed snapshot") exactly as it was sealed, and
+reads nothing from the vault: if the vault changed in between, re-exporting would build a different
+snapshot under an id the service may already hold. The client exports the live vault and seals again
+**only when the service does not hold the id**. A container sealed in this attempt has never been
+sent, so if the service answers `ObjectConflict` at the stage (an earlier attempt staged another
+container under the derived id), or answers `installEpoch` with an exact retry of a genesis it has
+already installed (the `200` of protocol 4.4), the service holds an earlier attempt's snapshot that
+this device can no longer send, and publishing the new one would either be refused or leave the
+service's snapshot installed while the origin holds changes no envelope carries. The client then
+stops in the persisted terminal state `GenesisResumeLost` (vault-format B.2, `sync_genesis`):
+nothing is published, minted or discarded, a restart does not retry (every retry would seal again
+and burn a counter), and Sync status shows it with the support path. A resume that sends the **saved**
+container is different: it is the container the service already holds, so a refused stage, an
+`ObjectConflict` or an already-published answer all go on to `installEpoch`, whose `200` decides. The
+client records the outcome (`Published`, `VaultKnown` or `GenesisResumeLost`) **before** it drops the
+saved container, and for a `Published` genesis it records in the same transaction the snapshot's id and
+the SHA-256 of the container it sent (`genesis_snapshot_id`, `genesis_container_sha256`). The enable sequence persists the genesis records before it installs any key from
+them, and a vault that holds a persisted genesis never mints another. A vault that holds a sync base
+or any outbox row and no persisted genesis never mints a genesis; it joins as a replica. And no
+genesis is exported from the live vault once it holds either.
+
+**The vault after the export.** The genesis snapshot is exactly the state the export read, and the
+`operation_log` high-water mark of that same read transaction is persisted with the genesis
+(`export_high_water`, B.2 `sync_genesis`) before anything is sealed. A command taken after the
+export is not in the genesis, and until the device is armed (a `sync_base` row exists) it is not
+recorded in the outbox either, so no envelope will ever carry it. Once the genesis is published the
+client therefore compares the log with the mark: equal is `Enabled`; a log that has grown past it is
+`EnabledWithLocalChanges`, never `Enabled`, and the device is not armed while that is so.
+
+**Arming after the export (the genesis gap).** The device is armed on its genesis, never on its live
+vault, so that the log and the device agree on what the server has seen (`personal-cfo-1cltt.5`).
+The reconciliation refuses, before it writes anything to the live vault, unless: the genesis is
+`Published` and `genesis_snapshot_id` and `genesis_container_sha256` are recorded (a genesis recorded
+by an earlier build has neither, and the service's copy is not trusted in its place); the device has
+no `sync_base` row and no outbox row; the service's log head is `0` and the snapshot it holds is the
+one recorded; and every `operation_log` row after `export_high_water` has its `issued_at` and a
+payload this build decodes, and can become an envelope (an `actor_id`, idempotency key and payload that a seal accepts: `dispatch` does not bound them, so a command that could never be sent is refused by name here rather than queued) (`operation_log.issued_at`, the instant the command was issued, is the
+only place a command taken before arming keeps it, because it has no outbox row). It then fetches
+the genesis container (streamed to a file under `max_snapshot_container_bytes`, and equal to the
+recorded digest), opens it with `K_1`, installs it into a throwaway replica and takes that replica's
+base image as the base: **the base is the fetched genesis, whatever the live vault holds.** The gap
+is replayed on a scratch copy of that base, in log order, each command under its recorded ids and
+`issued_at`, and every step is proved: the write-set hash the replay produces is the one the log
+recorded, and the class-1 state at the end is the live vault's, table by table; a command that is
+refused, or reproduced differently, refuses arming by name. Arming itself is one transaction in the
+live vault: it re-reads the log's high-water mark (a command taken since aborts it), writes the
+replayed commands into the outbox as `Pending` in log order with their recorded issue times, places
+the genesis base image, and writes `sync_base` (`Ready`, position `0`) and `sync_position`
+(`snapshot_root` NULL, `next_to_apply` 1). A head that has moved past the genesis is refused; how a
+device recovers from that is not this section's.
+
+**Where the plaintext is read from.** Only a genesis is read from the live vault, at sync-enable,
+before any outbox row exists. The live vault holds the effects of local commands no envelope has
+sequenced, so every other snapshot is read from a state equal to the log at the snapshot's head,
+and the client refuses to publish a snapshot after the genesis whose source is the live vault
+(before it seals, spends a counter or makes a request).
+
+**While halted or stopped.** A replica halted at a poisoned position, or stopped at an invalid
+envelope or an engine version it does not run, publishes no snapshot (ADR 0074 Addendum D rule 5);
+the client refuses locally, before it seals, spends a counter or makes a request.
+
+### Replica bootstrap
+
+A device with no vault becomes a replica by installing a snapshot, never by seeding (`personal-cfo-1cltt.5`).
+
+**Install.** The installer is the exact inverse of the export. Into a new vault at the snapshot's
+schema version that holds no identity and no row of any replicated table, one transaction writes the
+origin's `vault_id` and `vault_created_at` (from the manifest) first, then every row of every table
+the manifest lists, in the manifest's order, with foreign keys deferred to the commit (a snapshot that
+carries a closure is installed with foreign keys off and without its `attachments` rows: see **The
+closure** below). A new vault is
+seeded only when it is created (`vault_metadata` and the seed rows are one transaction), and a replica
+is never created that way: its seed rows are the origin's, so a legacy origin whose seeded rows hold
+random ids keeps them. Every data-file line must be the one canonical encoding of its row (B.3: a
+decimal integer with no sign, leading zero or `-0`; a lowercase hyphenated uuid; padded base64 with
+zero trailing bits; exactly the table's columns). Before it commits, the installed state is exported
+again inside the same transaction and must equal the snapshot table by table (the same file hash, row
+count and state digest); any difference installs nothing. A snapshot that lists a table or column this
+build does not replicate, or omits one it does, is refused whole. A snapshot that needs artifacts (a
+non-empty closure, an attachment row) is refused by the installer on its own and built whole by the
+bootstrap: its proof moves to the end of the build, after the closure is materialized. A snapshot of a **newer** schema is update-required and never installed; one of
+an equal or older schema installs by migrating the new vault to the snapshot's version first and to the
+build's afterwards, so no migration ever runs over rows it was not written for. **A snapshot below a row-writing migration is
+refused up front:** a snapshot of a schema below a migration that writes class-1 rows outside a command
+(a backfill; the build lists them in one place, and the armed-vault refusal reads the same list) is
+refused before anything is created, as a deterministic failure that names the snapshot's schema and that
+migration, because the migration would run over the installed rows and write class-1 rows that no log
+row explains. At spec 52 those migrations are 77 and 78; a snapshot is refused for the first of them above its schema (ADR 0074 Addendum J item 7).
+
+**The closure.** A snapshot's closure is every class-1b artifact its rows depend on, and a replica
+fetches **all** of it before it exists, because a manifest binds no id to a logical row: only opening
+an artifact says what it is. In the build at `<vault>.bootstrapping`, after the rows are installed
+(foreign keys off, no `attachments` rows) and the vault is at the build's schema, one pass over the
+manifest's ids in order fetches each artifact, checks the bytes hash to the value the manifest binds,
+opens it (the outer AEAD, then the descriptor) and keeps only its id, binding, record ids and hash. An
+attachment is materialized at once (its bytes re-encrypted under this device's own key). A batch is
+materialized when its last part arrives; because ids are keyed hashes, the parts of different batches
+interleave, so a verified part that waits for its siblings is **spooled to disk as ciphertext**, never
+as plaintext, in a directory removed whatever the outcome. Then the stage-9(b) checks of C.9 run over
+what the pass collected (every batch complete and its split canonical, one binding per logical
+object, one batch per record). The `attachments` rows are then created: the columns that travel
+(`plaintext_size`, `mime_type`, `original_filename`, `created_at`) come from the **snapshot's row**,
+and only the crypto fields come from the artifact's staging (a media type that differs from the
+artifact's is a later edit of the row, not an error), and the staging is cleared in the same
+transaction; the row's plaintext size must equal the artifact's; `ref_count` is rebuilt from the
+links; a row with no artifact, or an artifact with no row, is a defect of the snapshot. The live
+closure (B.2 `sync_live_closure`) is seeded from what was fetched. Foreign keys are then turned on,
+`foreign_key_check` over the whole database must return nothing (a row naming a row that is not there
+is a defect of the snapshot), and the installed state is exported again and must equal the snapshot
+table by table, as the installer's proof does, except that it runs at this build's schema and
+does not compare the schema version (the columns were checked equal when the snapshot was installed).
+A snapshot with no closure keeps foreign keys on throughout, so the install's commit-time check
+stands. **A failure is one of three kinds**: deterministic (the
+snapshot is bad at every replica: an object that hashes to the bound value but does not authenticate
+or validate, a wrong closure, a row and an artifact that disagree, a dangling row; its root is never
+picked again, and a materialize error caused by an artifact's content is deterministic exactly as the
+closure check would rule, so the verdict does not depend on arrival order), transient (the service's:
+`ArtifactMissing`, an unreachable service, bytes that are not the bound ones; the same root is
+retried) or local (this device's disk, key or write, `ArtifactMaterializationFailed`; it never marks
+the root invalid). The commit point is the rename of the build; any failure before it discards the
+build.
+
+**Valid roots.** A snapshot may be the root a replica builds on only if its `engine_version` equals
+this build's (any other is update-required itself), the root is not inside the range of any void the
+replica holds (a first bootstrap holds none, so it passes the ranges of the void records positioned
+after the root, which it must pull anyway, before it installs anything), and every void the snapshot
+records lies strictly below the root and the records ascend without overlap. A recorded range reaching
+the root would make the seeded ledger skip positions every other replica applies. The same rule
+admits a re-bootstrap out of a stop (C.10): there is one rule set.
+
+**The ledger.** The replica's void ledger (B.2 `sync_voids`) is seeded from the snapshot's recorded
+voids with origin `seeded`, in ascending order, and its cursor (`sync_position`) starts at
+`next_to_apply = root + 1` with `snapshot_root = root`; both are written in one transaction. A
+`seeded` entry is history: the engine skips its positions and a snapshot the replica later publishes
+records it, but it never feeds the same-void-at-two-positions fork check or the already-covered
+outcome, which concern voids this replica honored. A void whose id a snapshot recorded below the root
+and which later appears past the root is judged as a new void, and is then a second entry for that id (the
+ledger is keyed by position in it, not by id). A snapshot may record one id at two ranges; each is its own
+entry.
+
+**Becoming the vault.** The replica is built at `<vault>.bootstrapping` beside the vault path, under
+the vault's lease: the install, the ledger, the derived class-2 state and the first base image
+(`sync_base` `Ready` at `root`, credentials stripped) all land there, and so does the snapshot's closure
+when it has one (**The closure** above). Only then is the file
+synced and renamed to the vault path and the directory synced. A vault that exists therefore always has
+its base, so no command can be taken, unrecorded, between the install and the base. A start that finds
+a `<vault>.bootstrapping` file discards that file (and its journal files) and begins again; it also discards `sync/base.db` when, and only when, no vault exists at the path and that file is the base the abandoned replica recorded (its `Ready` digest equals the file's), and touches no other base image; a vault
+file that already exists is never replaced.
+
+**Class-2 state on a replica** (`personal-cfo-1cltt.8`). Class 2 is never shipped, so the replica
+derives it from the class-1 rows it installed, once, before the base is captured: the transaction
+display read model, the commitments, the recurring instances and the Money Inbox, by the same full
+rebuilds an origin and a rebase run (the forecast tables are written by the forecast itself, from the
+same class-1 inputs). No derivation reads `operation_log` to decide which rows exist, because a
+replica's log holds no row for anything that came in its snapshot. Every cursor and watermark
+(`projection_cursors.last_applied_op_seq`, `transaction_display_rows_read_model.last_projected_op_seq`,
+the commitments and Money Inbox log head, `forecast_input_snapshots.ledger_cutoff_op_seq`) is in the
+device's own `op_seq` space on every device and never a Sync position: a full rebuild sets each cursor it
+maintains to the device's current `MAX(op_seq)` (0 on an empty log), and a forecast input snapshot records
+`MAX(op_seq)` when it is captured; the incremental display path then processes the
+operations the device logs afterwards, which are every envelope it applies and every command it runs. A
+row's `last_projected_op_seq` is the device's own log position for the transaction's creating command,
+0 where it holds none. Transaction lists order by the sort key, then the creating command's id (a
+UUIDv7, so command order), then the transaction id, then the account id (a transfer's two legs are
+on different accounts, so the last key separates them): class-1 data only, so every device orders the same
+rows the same way.
+
 ## C.9 Artifact transport
 
 A class-1b artifact (an attachment's bytes, or a source batch's records) is
@@ -1968,6 +2366,15 @@ whole: never refused and never truncated**. Each part has its own address (C.3: 
 is the keyed hash of its own blob bytes) and its own sealed object; all the parts of a batch are
 published together.
 
+**A batch is valid only as its canonical split.** A receiver joins the parts of a batch in index order
+and checks that the deterministic split above, applied to the joined rows, reproduces **exactly** the
+blobs it received, at the same indices. This covers, in one rule, two parts carrying one record, a
+part that does not decode, a part (other than part 0) with no record, a part 0 with no record, records
+out of order across parts, a part over `2^22` bytes, and a split that is not greedy. A batch that
+fails it is `ArtifactClosureMismatch` at stage 9(b) of C.4: a producer that follows this section
+cannot produce one, so it is the producer's fault and voidable. The decoder's acceptance set is part of
+what the engine version names (C.13).
+
 **Publication and immutability.** A batch is published at the first commit that references one of its
 records, as all its parts, with a durable receipt for each before the envelope is sealed. From then on
 it is immutable: adding a record to it, changing a carried column, and deleting any of its rows (or
@@ -1991,8 +2398,8 @@ delta, then runs stage 9 of C.4's "When an envelope is found invalid", then mate
 applies the envelope**; an envelope found invalid materializes nothing and binds nothing. Stage 9 checks
 that the logical ids bound to the delta's artifacts equal the logical ids the payload
 references, and that a batch's parts are exactly `0` to `part_count - 1`. An id the service cannot
-deliver is `ArtifactMissing` and, like any fetch that fails the outer AEAD, leaves the envelope *not
-determinable*: it is retried and never a basis to honor a void. Once every artifact is held and
+deliver is `ArtifactMissing` and, like fetched bytes whose SHA-256 is not the bound hash, leaves the
+envelope *not determinable*: it is retried and never a basis to honor a void. Once every artifact is held and
 verified the result is deterministic (an artifact is immutable by its address), and a wrong closure
 (an artifact bound to a logical id that no reference names, a reference with no artifact, a batch with
 a part missing or duplicated, and the other cases of stage 9) is `ArtifactClosureMismatch`: a
@@ -2001,31 +2408,65 @@ apply, so junk cannot be pinned through a valid envelope. The producer runs the 
 its local artifacts before it uploads. The check is part of what the engine version names (C.13),
 from the engine that implements it. A snapshot's closure is fetched the same way at bootstrap.
 
-*An id already held is not fetched again.* An id that is already in the receiver's mapping for this
-epoch counts as verified, because an artifact is immutable by its address; only its binding enters
-the set-equality check. A commit that references a 12-part batch does not download it again.
+*An id already held MAY be left unfetched.* An id that is already in the receiver's mapping for this
+epoch counts as verified **when the hash recorded for it equals the hash bound for it**, because an
+artifact is immutable by its address; only its binding enters the set-equality check. A receiver MAY
+then skip the fetch, but only when it can still run every stage-9 check from what it holds (a cache
+saves a fetch, never a decode); a receiver that keeps no plaintext fetches, and that is correct. A mapping
+entry whose recorded hash differs, and that the live closure at the preceding position does not hold,
+is a cache miss: the receiver fetches the bytes and judges them as any fetcher would (they hash to
+the bound value or they are not determinable; they authenticate or the producer is at fault). A commit that references a 12-part batch need not download it again.
 
 *One binding per logical artifact per epoch.* Within an epoch a logical batch is bound to exactly one
 set of part ids and a logical attachment to exactly one id. "Already bound" is judged against the
 **live closure at the preceding log position** (`N - 1`), a function of replicated state: exactly what a
-snapshot at `N - 1` would carry. It is never judged against a replica's local mapping, which is device
+snapshot at `N - 1` would carry, **as a set of `(id, ciphertext_sha256)` pairs**: the live closure
+holds each id with the hash its snapshot manifest binds. It is never judged against a replica's local mapping, which is device
 history and a cache used only for the no-refetch rule above (a replica that tailed the log keeps
 mappings for artifacts that are no longer live; one bootstrapped from a later snapshot in the same
 epoch holds only the live closure; both must reach the same verdict). A delta that binds a batch or
 attachment of the live closure to a different id (set) is `ArtifactClosureMismatch`; without this rule
-two envelopes could materialize two different versions of one batch.
+two envelopes could materialize two different versions of one batch. A replica holds the live closure in `sync_live_closure` (B.2), derived from the snapshot it bootstrapped from and the deltas of the envelopes it accepted; it is never rebuilt from class-1 rows alone, because an id and its hash are not a function of them.
+
+*One batch per source record.* A source record id is held by at most one batch of the delta, and a
+record id held by a batch of the delta is not held by a *different* batch of the live closure at the
+preceding position; either is `ArtifactClosureMismatch`. Without it a record id could be materialized
+from two batches, and the row that wins would depend on the order a replica happened to fetch in.
+
+*The materializer judges against the live closure, never against which rows are present.* The batch
+rows a replica holds locally are a cache of artifacts that were once live; a tailing replica keeps
+them after an envelope stops referencing the batch, and one bootstrapped from a later snapshot never
+had them. The rows of a logical batch that is **not** in the live closure at the preceding position
+are therefore replaced by materialization (a re-published batch with different rows, or a reused
+record id of a batch no longer live, ends the same way on both replicas), and the rows of a batch that
+is live are never touched. Both kinds of replica end with equal class-1 state.
 
 *Bounds by object type.* An envelope's delta holds at most 4096 ids: a longer list does not decode, so
 the envelope is invalid at stage 7. A snapshot's closure holds at most 2^20: a longer one is refused by
-the snapshot opener (and at export) with `SnapshotTooLarge`. Until the service accepts a closure
-sidecar of that size (`personal-cfo-v98vd`), a client refuses a closure above the service's advertised
-maximum with the same error **before** the compare-and-swap and never publishes a partial list of pins.
+the snapshot opener (and at export) with `SnapshotTooLarge`. A closure of more than 4096 ids is not
+sent in the request: it is staged as a closure sidecar (sync-service-protocol 4.14) after the snapshot
+and before it is published or installed, and the request then carries an empty list; a closure of 4096
+ids or fewer stays in the request. A retry stages the same bytes again. A replica that bootstraps from
+a snapshot reads its closure back with `getSnapshotClosure` and checks its commitment against the
+header (field 17) itself, never trusting the service's bytes.
 
-*Residual.* The fixed-plaintext rule binds honest producers. A member that holds `K_e` and colludes
-with the service could produce two valid ciphertexts under one id and serve them to different
-replicas, which would split a stage-9 verdict. This is the class of C.6's malicious-member residual.
-Binding each delta id's ciphertext SHA-256 into the envelope would close it, but that is a format
-change and is not made here.
+*The binding.* The fixed-plaintext rule binds honest producers; the ciphertext binding binds the rest.
+Every artifact the delta (or a snapshot's closure) names is named with the `ciphertext_sha256` of its
+AEAD output, committed by header field 18 (C.3, C.4), so the bytes a replica must accept for an id are
+fixed by the sealed object. A member that holds `K_e` and colludes with the service can no longer
+serve two valid ciphertexts under one id to different replicas: bytes that do not hash to the bound
+value are "not determinable" (stage 9(a)) and never a verdict, and bytes that do are one fixed object
+that every replica judges alike. A member acting **alone** can reference an id whose stored bytes fail
+the outer AEAD, but it must bind a hash: bytes that fail the AEAD and match the hash are the producer's
+fault (9(b), voidable), and bytes that do not match are the service's or the transport's (9(a),
+retried), so a malicious member cannot make "not determinable" last forever on its own. A producer
+binds **only a hash it verified** when it published the artifact or fetched it, which it records per
+id in its device-local mapping; it never binds a transport or blob plaintext digest. An id already in
+the mapping with a recorded hash equal to the bound one counts as verified, and the fetch may be skipped (C.9); the live closure is what decides a verdict about an id's hash. This closes the collusion
+residual of C.6's malicious-member class for artifacts. What it does not close: a member that holds
+`K_e` and can predict the blob an honest device will publish can squat that artifact's id with other
+bytes first, and so block that device's command. That is a member denial of service in C.6's residual
+class, with no data revealed and no replica corrupted; revoking the member (C.7) is the remedy. The same class holds a second case: a member that learns the random id of a batch a peer is still importing (an id that does not leave the peer's device before the batch's first commit) can publish a batch under it, which replaces the peer's uncommitted source rows and discards its staged import for that batch, so the import must be re-run and the user is told; nothing replicated is affected, and revoking the member is the remedy.
 
 **Plaintext (`SyncArtifactTransportV1`).** `label
 "dohflow/sync-artifact-transport/v1" ‖ digest sync_artifact_id ‖ u8
@@ -2049,7 +2490,18 @@ moment. Before every seal it rebuilds the plaintext, hashes it, and **never seal
 different plaintext under the same `(key_epoch, sync_artifact_id)`**: any mismatch (the descriptor, the
 blob bytes or the id) is refused before encryption with the typed error `ArtifactDescriptorChanged`.
 The record is written before the object is put, so a retry after a crash rebuilds identical bytes
-(the encryption is deterministic) and the service answers with the original receipt. A later
+(the encryption is deterministic) and the service answers with the original receipt. **Where it is
+kept:** the producer's `sync_artifacts` row carries the digest (`transport_plaintext_sha256`) **and**
+the `logical_metadata` bytes that plaintext carried, written in the transaction that records the
+mapping, at the first seal and before the put (a crash between the put and the receipt must still leave
+them). Every later seal of that logical object finds the row by the **logical id** (the attachment id,
+or the batch id and part index), never by an address recomputed from a storage id, which a key
+rotation changes; it rebuilds the plaintext from the stored metadata and the blob, and seals with the
+stored digest as its fixity, so a changed blob, descriptor or id is `ArtifactDescriptorChanged`.
+Because the metadata is stored, a later MIME or filename edit never re-seals and never strands the
+artifact. A resume asks the service which artifacts it holds (`getArtifactStatus`), accepts a present
+one only if its `ciphertext_sha256` is the recorded one, and puts again only a missing one, from the
+stored descriptor. A later
 change to a row's filename or MIME type updates only the class-1 attachment row
 (which Sync already replicates as a field) and never re-seals the artifact; the
 object keeps its original descriptor until the next epoch re-seals it under a new
@@ -2063,19 +2515,26 @@ service-visible field. The service sees only vault routing metadata, the opaque
 artifact kind and logical metadata stay inside the encrypted object.
 
 **Receiver materialization.** A receiver verifies the outer AEAD, then the
-descriptor's length and plaintext digest, **before** it materializes anything. It
-then derives its own `StorageId_B` under its DEK, generates a fresh content key,
-re-encrypts the bytes, wraps the key under its DEK, writes the blob and row
-atomically, and records only a device-local mapping from `sync_artifact_id_e` to
-the local identity. A failure is `ArtifactMaterializationFailed`, leaves the live
-vault unchanged, and discards temporary plaintext and ciphertext. A received
+descriptor's length and plaintext digest, **before** it materializes anything.
+It then derives its own `StorageId_B` under its DEK. If no `attachments` row or
+other artifact's staging names that blob, it generates a fresh content key,
+re-encrypts the bytes, wraps the key under its DEK and writes the blob; if one
+does, it decrypts the held blob under the holder's key, checks that it equals
+these bytes and copies the holder's wrapped key and nonces, so identical bytes
+are one blob (below). It then atomically records only a device-local mapping
+from `sync_artifact_id_e` to the local identity, with the receiver-local crypto
+fields staged beside it. A failure is `ArtifactMaterializationFailed`, leaves
+the live vault unchanged, and discards temporary plaintext and ciphertext. **Materialization fails only for a
+reason local to the device** (the disk, the DEK, a write): every deterministic defect of an artifact or
+a batch is found at stage 9(b) of C.4 *before* materialization, as `ArtifactClosureMismatch`, so no
+replica can reach a materialization failure that another replica does not. A received
 canonical reference keeps the origin's `sync_artifact_id_e`. Materialization **never writes the
 class-4 `attachments` row**: it stores the receiver-local crypto fields beside the mapping, and the
 attach command's `apply` creates the row from them, so a missing mapping at `apply` is
 `ArtifactMissing` and a row never exists without bytes. For a source batch, materialization writes the
 class-1b batch, record and parser-run rows (outside any command), before the envelope that references
 them is applied. Origin storage ids, wrapped keys and nonces never enter a write-set hash, and an
-existing blob with the same `StorageId_B` is reused, never overwritten.
+existing blob with the same `StorageId_B` is reused, never overwritten. **Two attachment ids may carry the same bytes** (two devices attached one file), and on a receiver they share one blob: the materializer asks first whether the artifact is already here **by attachment id** (the apply may have consumed its staging), and otherwise, when an `attachments` row or another artifact's staging already holds the name, it decrypts the held blob under the holder's key, compares it with the artifact's bytes, and stages a **copy of the holder's crypto fields** (the blob is encrypted once, so nothing is re-encrypted and no nonce is reused); it never writes a second blob. A held blob that does not decrypt to the bytes (`BlobConflict`) or is missing (`BlobMissing`) is a **local** fault, never a stage-9(b) verdict and never an overwrite, and the blob and the staging are left as they were. A file that **only the base image names** (a row deleted here since the base was taken) is not an orphan: a fresh materialization never overwrites it under a new content key, and refuses with the local fault `BlobInBaseImage` until a later change reuses it under the base's own crypto fields. The blob is owned by the set of rows and stagings naming it: deleting an attachment removes its row, and the file goes only when no row, no staging, no base image and no swap or rebase in progress still names it (one rule for an unlink, the orphan sweep and a materialization's own cleanup, checked after the commit under the writer lock). A rotation renames a shared blob once. A lookup of an attachment by its bytes returns the lowest id. A local-origin row and a received row that share a blob keep their own addresses: a received row's address is its mapping's, and publishing it from its blob is refused (`AttachmentMapped`).
 
 **Receipts and pins.** `ArtifactReceiptV1` is `label "dohflow/sync-receipt/v1" ‖
 uuid vault_id ‖ u64 key_epoch ‖ digest sync_artifact_id ‖ u64 ciphertext_length ‖
@@ -2313,6 +2772,7 @@ log position `V` the service assigns when it appends the void is not in the body
 `GrantHeadNotAdd`, `EpochRecordMissing`, `EpochEquivocation`,
 `MembershipChainFork`, `SyncHalted`, `StateRolledBack`, `ArtifactDescriptorChanged`,
 `ArtifactMaterializationFailed`, `ArtifactRebootstrapRequired`, `ArtifactClosureMismatch`,
+`ArtifactBindingMismatch`,
 `AuthenticatedEnvelopeInvalid` (an envelope that authenticates but fails the receiver checks at a
 log position, C.4 "Push and producer rules"; neither a fork nor retryable) and
 `ArtifactMissing` (an artifact id the service cannot deliver; a cutover that cannot fetch the old
@@ -2320,8 +2780,12 @@ bytes of an artifact is refused with it, C.9). Each fails closed,
 mutates nothing, and retains diagnostic evidence.
 
 `SnapshotTooLarge` covers a snapshot plaintext above 2^30 bytes (C.8) and a closure above 2^20 ids
-(C.3). `ArtifactClosureMismatch` is a wrong closure, found once every artifact of an envelope's delta
-is held and verified: stage 9(b) of C.4 and C.9 list the cases. `ArtifactRebootstrapRequired` is a **device** state, not a service error: a
+(C.3). `ArtifactClosureMismatch` is a delta whose artifacts, once held and verified, are not a valid closure
+of the payload: a wrong set, a batch that cannot be joined, or a rebinding; stage 9(b) of C.4 and C.9
+list the cases. `ArtifactBindingMismatch` is the **service's** refusal, made only where every receipt is
+already required (a push after the receipt check, `publishSnapshot`, `installEpoch`), when header field
+18 is not the binding commitment (C.3) of the stored ciphertexts' SHA-256 values in the order of field 17's
+list; the protocol document names the steps. `ArtifactRebootstrapRequired` is a **device** state, not a service error: a
 required artifact is neither held by this device nor fetchable from the service within its published
 retention window (ADR 0074 Decision 1; sync-service-protocol 4.10). The device retains its outbox,
 bootstraps from the current complete snapshot, and uploads any artifact it still holds locally before it
@@ -2424,7 +2888,9 @@ typed outcomes of Part B apply unchanged.
   without it. (A vault reading back its own operation-log rows
   is not gated by this.) The value
   an operation-log row stores is the one the producing build wrote, unchanged. (The first
-  value is `dohflow-engine-1`.)
+  value is `dohflow-engine-1`.) The stage-9(b) verdicts of C.4 (the canonical-split rule, the record-id
+  rules and the hash binding of C.9) and the batch decoder's acceptance set are part of what the engine
+  version names; the change that adds them is `dohflow-engine-3`.
 
 ## C.14 Conformance tests and vectors
 
@@ -2509,8 +2975,10 @@ written `N x 0xNN`.
 | Idempotency key | `4a3b2c1d-9e8f-4a7b-8c6d-5e4f3a2b1c0d` as 16 raw bytes |
 | Command metadata | `command_id` `01938f2e-7c1a-7b3d-9a4e-123456789abc`; `correlation_id` 16 x `0x22`; `causation_id` absent; `actor_type` 1; `actor_id` `device-a-user`; `issued_at` 1_790_000_000_000_000; `device_id` = device A |
 | Sample header fields | `base_seq` 41; `payload_schema_version` 1; `engine_version` `dohflow-0.3.0`; `schema_version` 55; `invocation_counter` 0; the snapshot's `object_id` 16 x `0x33`; `nonce_domain` and fingerprint as derived for device A |
-| Envelope plaintext | `write_set_hash` 32 x `0x44`; payload `{"amount_minor":"-1250","currency":"USD"}`; the delta manifest is the two sample artifact ids in ascending byte order |
+| Genesis snapshot id | `genesis_epoch_record_id` 32 x `0x5a` (the input of `genesis_snapshot_id`, C.8) |
+| Envelope plaintext | `write_set_hash` 32 x `0x44`; payload `{"amount_minor":"-1250","currency":"USD"}`; the delta manifest is the two sample artifact ids in ascending byte order, each followed by its ciphertext hash (32 x `0x31` for `artifact_id_epoch1`, 32 x `0x32` for the other); the sample envelope and snapshot headers carry field 17 `artifact_manifest_commitment` and field 18 `artifact_binding_commitment` (the binding of those two hashes in id order) |
 | Local storage ids | 32 x `0x5a` and 32 x `0x6b`; the manifest commitment covers the two epoch-1 artifact ids |
+| Attachment ids (the attachment-address vectors) | 16 x `0x07` for `attachment_artifact_id_epoch1`, 16 x `0x08` for `attachment_artifact_id_epoch1_other_id`; both over the storage id 32 x `0x5a` and `K_e` of epoch 1 |
 | Sample artifact | `artifact_kind` 1; plaintext `synthetic document` (18 bytes); `logical_metadata` `{"mime_type":"text/plain"}`; the address and keys of the first storage id at epoch 1 |
 | Void | `seq` 42; `command_id` and `envelope_digest` those of the sample envelope; `reason` 1; signer device A; `issued_at` 1_790_000_003_000_000 |
 | Membership | record 1: `version` 1, `prev_id` absent, `action` 1 (add), signer and added device A, `issued_at` 1_790_000_001_000_000; record 2: `version` 2, `prev_id` the id of record 1, `action` 1, signer device A, added device B, `issued_at` 1_790_000_002_000_000 |
@@ -2610,21 +3078,27 @@ the canonical manifest whose bytes the export vectors seal.
 <!-- sync-vector: artifact_id_epoch1=d250092c040686d891c21151a01b44a593e22451b71f872fbf367c9327fd90de -->
 <!-- sync-vector: artifact_id_epoch2=b8532c2b8f48fc07410d0fcaab93293882b32a0dc4cbb6d9263ddd4d5b708273 -->
 <!-- sync-vector: artifact_id_readdress_epoch2=684c15bc0b06fbaa3d36a0ee22f46e32c230390ab1b98f934c004016d0dba999 -->
+<!-- sync-vector: attachment_artifact_id_epoch1=82d7d60728017d61dfb971b8d8ac4f484cb432b88bd4ddef742880aa787e4f3f -->
+<!-- sync-vector: attachment_artifact_id_epoch1_other_id=347c6a6e9d8143f366d297b4616729b5e0c6d92e542cbd1486b3a868c5344185 -->
+<!-- sync-vector: genesis_snapshot_id=2485cd189d53493584d44603bc2083d4 -->
 <!-- sync-vector: artifact_manifest_commitment=e9f048d0e627a918249c19bd2df94315be7373469a5af23869cd32c65cd88631 -->
+<!-- sync-vector: artifact_binding_commitment=f646c659aaa2849bee882e638824f465c31be3d29ecdd49416278e34c3d71817 -->
+<!-- sync-vector: artifact_binding_commitment_empty=e30750db1b856820b86032ab3235ce315e98dec24c6e34ef76243ad2a1be7bef -->
+<!-- sync-vector: artifact_binding_commitment_2=92bae898ceb1bdb96c06faec67b4812accb9f066056b01debd998d00da274990 -->
 <!-- sync-vector: write_set_hash_sample=5e2ef15d19742bcf1f39b0071f115a9c5b1f427f11eb3eb3468cf08bbdfe3f11 -->
 <!-- sync-vector: artifact_object_key=57441986f4b6610011f5efa0aa280eb3dd5f415d6275d4e823e03048851944e1 -->
 <!-- sync-vector: artifact_aad=001c646f68666c6f772f73796e632d61727469666163742d6161642f76310001111111111111111111111111111111110000000000000001d250092c040686d891c21151a01b44a593e22451b71f872fbf367c9327fd90de -->
 <!-- sync-vector: artifact_object_ciphertext=f1f50189e96ae26161ba2f22e85de9e62984dcab08765606008cca460cc1fb9196f03d2e5812253729b9deb7ea32b967dba157284121dd8874b4594124d7db5a4b935776569576d048cbd279d2086033abafa954db60a99b90f37fcdc750299eaccf4906b3a9c7203ba567abfbd4c32d2e550266430b335d6c540338abfbb4f6a8e8bf06eec43c19e20b7446e292e714976718297e6deecfe928162de967c50141ffd6f4e76eccf2a7425b7b6f2765dd684badf75a -->
 <!-- sync-vector: artifact_container=44465341000100000000000000b5f1f50189e96ae26161ba2f22e85de9e62984dcab08765606008cca460cc1fb9196f03d2e5812253729b9deb7ea32b967dba157284121dd8874b4594124d7db5a4b935776569576d048cbd279d2086033abafa954db60a99b90f37fcdc750299eaccf4906b3a9c7203ba567abfbd4c32d2e550266430b335d6c540338abfbb4f6a8e8bf06eec43c19e20b7446e292e714976718297e6deecfe928162de967c50141ffd6f4e76eccf2a7425b7b6f2765dd684badf75a -->
 <!-- sync-vector: artifact_receipt=0017646f68666c6f772f73796e632d726563656970742f7631111111111111111111111111111111110000000000000001d250092c040686d891c21151a01b44a593e22451b71f872fbf367c9327fd90de00000000000000b543fbedf8f595f55a08335e9d8615ed1d5a4f84c20370464082af140c2dc0cec2 -->
-<!-- sync-vector: header_envelope=0016646f68666c6f772f73796e632d6865616465722f763100011111111111111111111111111111111100000000000000010101938f2e7c1a7b3d9a4e123456789abc0106fa9d92e5203243401aa8c29e960bb67d25c7f9b7d148279ce2ad2fea1a5e1b01885a1199f22775ad785e88bac193d96ef2c4ba0d84665d83c77ae72035b68053a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1d3804ba59759f53af251f158f18364a228fa5c5db0f31edd8fcb5d4fde71c60803f7cf2600000000000000000000000000000029000000010000000d646f68666c6f772d302e332e300000003701e9f048d0e627a918249c19bd2df94315be7373469a5af23869cd32c65cd88631 -->
-<!-- sync-vector: header_snapshot=0016646f68666c6f772f73796e632d6865616465722f7631000111111111111111111111111111111111000000000000000102333333333333333333333333333333330000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1d3804ba59759f53af251f158f18364a228fa5c5db0f31edd8fcb5d4fde71c608fc89840d00000000000000000000000000000029000000010000000d646f68666c6f772d302e332e300000003701e9f048d0e627a918249c19bd2df94315be7373469a5af23869cd32c65cd88631 -->
-<!-- sync-vector: envelope_plaintext=0022646f68666c6f772f73796e632d656e76656c6f70652d706c61696e746578742f763101938f2e7c1a7b3d9a4e123456789abc2222222222222222222222222222222200010000000d6465766963652d612d757365724a3b2c1d9e8f4a7b8c6d5e4f3a2b1c0d00065bfeda25e000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a144444444444444444444444444444444444444444444444444444444444444440000000233a46ad663dbac24a2db72929a54f8d144a68eb05f092048e4952a187c02d0b3d250092c040686d891c21151a01b44a593e22451b71f872fbf367c9327fd90de000000297b22616d6f756e745f6d696e6f72223a222d31323530222c2263757272656e6379223a22555344227d -->
-<!-- sync-vector: envelope_ciphertext=269513d4bfcfeed5008ee354fe9fb09a4c87f5fb50f5ad2dfdf339b51f68d87fe7c4bc4b71e2df9aa4a90c49dd0235908081d9552773d5b820257dccca1abdf35763f16fbe8313bded923fe001c9b413b7ebbfcb39b2d7a97720992fca3b2f62c886f6854422267face5c2c68598cdafba37d9ec070967180e3c12baaa495002c9bb98c824c03a52fb8e3820f9d712cd1fa2633fbd38c02390cb80bac93f8192a0ada76eb353e300b5f9239c99c9987e8d369f0c3bc5351283db45172723d044efa9554ecf8ee6a3b519142aa991f2ac2b497786e22216f035e8763d699d4db37f57493990bbd86ce94c1fd1ca31a07f9b243c4072559eb112dcf5b03332e108da208543c1ab02ebc4f76fabd720246f597a557f04e71b3ef35ead78b5834efd -->
-<!-- sync-vector: envelope_digest=fb917cb47e6be62c9e6858395376a24807af5af3151b998fabc0c12db03e80a5 -->
-<!-- sync-vector: envelope_container=444653590001000001030016646f68666c6f772f73796e632d6865616465722f763100011111111111111111111111111111111100000000000000010101938f2e7c1a7b3d9a4e123456789abc0106fa9d92e5203243401aa8c29e960bb67d25c7f9b7d148279ce2ad2fea1a5e1b01885a1199f22775ad785e88bac193d96ef2c4ba0d84665d83c77ae72035b68053a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1d3804ba59759f53af251f158f18364a228fa5c5db0f31edd8fcb5d4fde71c60803f7cf2600000000000000000000000000000029000000010000000d646f68666c6f772d302e332e300000003701e9f048d0e627a918249c19bd2df94315be7373469a5af23869cd32c65cd886310000000000000120269513d4bfcfeed5008ee354fe9fb09a4c87f5fb50f5ad2dfdf339b51f68d87fe7c4bc4b71e2df9aa4a90c49dd0235908081d9552773d5b820257dccca1abdf35763f16fbe8313bded923fe001c9b413b7ebbfcb39b2d7a97720992fca3b2f62c886f6854422267face5c2c68598cdafba37d9ec070967180e3c12baaa495002c9bb98c824c03a52fb8e3820f9d712cd1fa2633fbd38c02390cb80bac93f8192a0ada76eb353e300b5f9239c99c9987e8d369f0c3bc5351283db45172723d044efa9554ecf8ee6a3b519142aa991f2ac2b497786e22216f035e8763d699d4db37f57493990bbd86ce94c1fd1ca31a07f9b243c4072559eb112dcf5b03332e108da208543c1ab02ebc4f76fabd720246f597a557f04e71b3ef35ead78b5834efd -->
-<!-- sync-vector: void_body=0014646f68666c6f772f73796e632d766f69642f76310001000111111111111111111111111111111111000000000000002a01938f2e7c1a7b3d9a4e123456789abcfb917cb47e6be62c9e6858395376a24807af5af3151b998fabc0c12db03e80a501d3804ba59759f53af251f158f18364a228fa5c5db0f31edd8fcb5d4fde71c60800065bfeda53a6c0 -->
-<!-- sync-vector: void_id=15c06220b78a3158a8375eaaaa8f38d02a15af57bbc9a787359fa78546df1beb -->
+<!-- sync-vector: header_envelope=0016646f68666c6f772f73796e632d6865616465722f763100011111111111111111111111111111111100000000000000010101938f2e7c1a7b3d9a4e123456789abc0106fa9d92e5203243401aa8c29e960bb67d25c7f9b7d148279ce2ad2fea1a5e1b01885a1199f22775ad785e88bac193d96ef2c4ba0d84665d83c77ae72035b68053a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1d3804ba59759f53af251f158f18364a228fa5c5db0f31edd8fcb5d4fde71c60803f7cf2600000000000000000000000000000029000000010000000d646f68666c6f772d302e332e300000003701e9f048d0e627a918249c19bd2df94315be7373469a5af23869cd32c65cd8863101f646c659aaa2849bee882e638824f465c31be3d29ecdd49416278e34c3d71817 -->
+<!-- sync-vector: header_snapshot=0016646f68666c6f772f73796e632d6865616465722f7631000111111111111111111111111111111111000000000000000102333333333333333333333333333333330000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1d3804ba59759f53af251f158f18364a228fa5c5db0f31edd8fcb5d4fde71c608fc89840d00000000000000000000000000000029000000010000000d646f68666c6f772d302e332e300000003701e9f048d0e627a918249c19bd2df94315be7373469a5af23869cd32c65cd8863101f646c659aaa2849bee882e638824f465c31be3d29ecdd49416278e34c3d71817 -->
+<!-- sync-vector: envelope_plaintext=0022646f68666c6f772f73796e632d656e76656c6f70652d706c61696e746578742f763101938f2e7c1a7b3d9a4e123456789abc2222222222222222222222222222222200010000000d6465766963652d612d757365724a3b2c1d9e8f4a7b8c6d5e4f3a2b1c0d00065bfeda25e000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a144444444444444444444444444444444444444444444444444444444444444440000000233a46ad663dbac24a2db72929a54f8d144a68eb05f092048e4952a187c02d0b33232323232323232323232323232323232323232323232323232323232323232d250092c040686d891c21151a01b44a593e22451b71f872fbf367c9327fd90de3131313131313131313131313131313131313131313131313131313131313131000000297b22616d6f756e745f6d696e6f72223a222d31323530222c2263757272656e6379223a22555344227d -->
+<!-- sync-vector: envelope_ciphertext=269513d4bfcfeed5008ee354fe9fb09a4c87f5fb50f5ad2dfdf339b51f68d87fe7c4bc4b71e2df9aa4a90c49dd0235908081d9552773d5b820257dccca1abdf35763f16fbe8313bded923fe001c9b413b7ebbfcb39b2d7a97720992fca3b2f62c886f6854422267face5c2c68598cdafba37d9ec070967180e3c12baaa495002c9bb98c824c03a52fb8e3820f9d712cd1fa2633fbd38c02390cb80bac93f8192a0ada76eb353e300b5f9239c99c9987e8d369f0c3bc5351283db45172723d044efa955aeadb5f89581adfe8959b2913e023fe02732347575185d6bb06dd3eca6b0f5a5ebc0b2dd13cdabaa2f7d4e8580ed09f7bce253f524206ae83a356c5e0d44c5290095f450a3d7fc7ccfb5553723fb126a193828cb2ba35915498eaa774abf4a8479785698a8a43ffc3924ec0823f17ab4b186b3c9c474d897650862298d42cadc90add534dede7d469b12b7d0f6bc077e9d0d3b5130d602eb99e045837c -->
+<!-- sync-vector: envelope_digest=797caa9d50d0c4b068714acae83eded976d7a26972817cbbdffab5eb99096c95 -->
+<!-- sync-vector: envelope_container=444653590001000001240016646f68666c6f772f73796e632d6865616465722f763100011111111111111111111111111111111100000000000000010101938f2e7c1a7b3d9a4e123456789abc0106fa9d92e5203243401aa8c29e960bb67d25c7f9b7d148279ce2ad2fea1a5e1b01885a1199f22775ad785e88bac193d96ef2c4ba0d84665d83c77ae72035b68053a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1d3804ba59759f53af251f158f18364a228fa5c5db0f31edd8fcb5d4fde71c60803f7cf2600000000000000000000000000000029000000010000000d646f68666c6f772d302e332e300000003701e9f048d0e627a918249c19bd2df94315be7373469a5af23869cd32c65cd8863101f646c659aaa2849bee882e638824f465c31be3d29ecdd49416278e34c3d718170000000000000160269513d4bfcfeed5008ee354fe9fb09a4c87f5fb50f5ad2dfdf339b51f68d87fe7c4bc4b71e2df9aa4a90c49dd0235908081d9552773d5b820257dccca1abdf35763f16fbe8313bded923fe001c9b413b7ebbfcb39b2d7a97720992fca3b2f62c886f6854422267face5c2c68598cdafba37d9ec070967180e3c12baaa495002c9bb98c824c03a52fb8e3820f9d712cd1fa2633fbd38c02390cb80bac93f8192a0ada76eb353e300b5f9239c99c9987e8d369f0c3bc5351283db45172723d044efa955aeadb5f89581adfe8959b2913e023fe02732347575185d6bb06dd3eca6b0f5a5ebc0b2dd13cdabaa2f7d4e8580ed09f7bce253f524206ae83a356c5e0d44c5290095f450a3d7fc7ccfb5553723fb126a193828cb2ba35915498eaa774abf4a8479785698a8a43ffc3924ec0823f17ab4b186b3c9c474d897650862298d42cadc90add534dede7d469b12b7d0f6bc077e9d0d3b5130d602eb99e045837c -->
+<!-- sync-vector: void_body=0014646f68666c6f772f73796e632d766f69642f76310001000111111111111111111111111111111111000000000000002a01938f2e7c1a7b3d9a4e123456789abc797caa9d50d0c4b068714acae83eded976d7a26972817cbbdffab5eb99096c9501d3804ba59759f53af251f158f18364a228fa5c5db0f31edd8fcb5d4fde71c60800065bfeda53a6c0 -->
+<!-- sync-vector: void_id=1710501ef2390f7bfb2350b142bd2b2a2ab466bc98376df39390892e5504e62d -->
 <!-- sync-vector: membership_body_1=001a646f68666c6f772f73796e632d6d656d626572736869702f76310001000100201111111111111111111111111111111100000000000000010001d3804ba59759f53af251f158f18364a228fa5c5db0f31edd8fcb5d4fde71c608a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e100000020c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c100065bfeda352240 -->
 <!-- sync-vector: membership_id_1=453a0ac4429a0e0a7d7e8b425defb17fe6f56833361f1a07e9290725bf9e82a0 -->
 <!-- sync-vector: membership_body_2=001a646f68666c6f772f73796e632d6d656d626572736869702f763100010001002011111111111111111111111111111111000000000000000201453a0ac4429a0e0a7d7e8b425defb17fe6f56833361f1a07e9290725bf9e82a001d3804ba59759f53af251f158f18364a228fa5c5db0f31edd8fcb5d4fde71c608b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e200000020c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c200065bfeda446480 -->

@@ -11,8 +11,8 @@ use thiserror::Error;
 
 use crate::cbe::{Reader, WireError, Writer};
 use crate::header::{
-    ClearHeader, IdempotencyKeyTag, ManifestCommitment, MetadataCommitment, NonceDomain,
-    ObjectKind, OBJECT_ENVELOPE,
+    BindingCommitment, ClearHeader, IdempotencyKeyTag, ManifestCommitment, MetadataCommitment,
+    NonceDomain, ObjectKind, OBJECT_ENVELOPE,
 };
 
 /// The plaintext's label.
@@ -218,6 +218,15 @@ fn manifest_bytes(ids: &[[u8; 32]]) -> Vec<u8> {
     manifest_bytes_bounded(ids, MAX_MANIFEST_ENTRIES)
 }
 
+/// The first bytes of the commitment's preimage: the label and the `u32` count of the list (C.3).
+/// [`manifest_bytes_bounded`] writes the same bytes before the ids, and the incremental
+/// `ClosureCommitter` starts its hash here; a test pins that the two agree.
+pub(crate) fn manifest_preimage_head(count: u32) -> Vec<u8> {
+    let mut w = Writer::with_label("dohflow/sync-artifact-manifest/v1");
+    w.u32(count);
+    w.finish()
+}
+
 /// The commitment's preimage with the list bound of the object type: 4096 for an envelope's delta,
 /// 2^20 for a snapshot's closure. The label and the bytes are the same for both (C.3).
 pub(crate) fn manifest_bytes_bounded(ids: &[[u8; 32]], max: usize) -> Vec<u8> {
@@ -227,6 +236,244 @@ pub(crate) fn manifest_bytes_bounded(ids: &[[u8; 32]], max: usize) -> Vec<u8> {
     })
     .expect("a manifest within its bound always fits");
     w.finish()
+}
+
+/// The first bytes of the binding commitment's preimage: the label and the `u32` count of the list (C.3).
+/// [`BindingCommitter`] starts its hash here, and [`binding_commitment`] is [`BindingCommitter`] over
+/// a slice, so the commitment has one definition.
+fn binding_preimage_head(count: u32) -> Vec<u8> {
+    let mut w = Writer::with_label("dohflow/sync-artifact-binding/v1");
+    w.u32(count);
+    w.finish()
+}
+
+/// Why a stream of ciphertext hashes is not the list it was declared to be. Only a count and a bound can
+/// be wrong: a hash is any 32 bytes, and the order is the caller's (the committer never sees the ids).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum BindingError {
+    /// The declared count is above the list bound of the object type.
+    #[error("the binding list holds more hashes than its bound")]
+    TooManyHashes,
+    /// The stream ended inside a hash.
+    #[error("the binding list is not a whole number of 32-byte hashes")]
+    NotWholeHashes,
+    /// The stream held more or fewer hashes than the count it was declared with.
+    #[error("the binding list does not hold the number of hashes declared")]
+    CountMismatch,
+}
+
+/// The binding commitment of a manifest's ciphertext hashes (C.3, header field 18) computed **as the
+/// hashes stream**, holding none of them: one hash state and at most one partial hash
+/// (personal-cfo-v98vd AC31). This is the one definition of the commitment: [`binding_commitment`]
+/// is this committer over a slice, so the client's producer and receiver, and the service that
+/// pages the receipt hashes of a closure of up to 2^20 ids (32 MiB of hashes) through it, all call
+/// the same code.
+///
+/// The hashes are fed **in the strictly ascending order of the ids they belong to**; the committer
+/// never sees the ids and does not sort. A chunk's size is the caller's, and may end inside a hash.
+/// An error is sticky: after one, `push` and `finish` answer it again.
+pub struct BindingCommitter {
+    hasher: Sha256,
+    declared: u64,
+    seen: u64,
+    pending: [u8; 32],
+    pending_len: usize,
+    failed: Option<BindingError>,
+}
+
+impl BindingCommitter {
+    /// A committer for a list of exactly `count` hashes, with the list bound `max` of the object type
+    /// (4096 for an envelope's delta, 2^20 for a snapshot's closure).
+    ///
+    /// # Errors
+    /// [`BindingError::TooManyHashes`] when `count` is above `max` (or above what a `u32` count holds).
+    pub fn new(count: u64, max: usize) -> Result<Self, BindingError> {
+        if count > max as u64 {
+            return Err(BindingError::TooManyHashes);
+        }
+        let head_count = u32::try_from(count).map_err(|_| BindingError::TooManyHashes)?;
+        let mut hasher = Sha256::new();
+        hasher.update(binding_preimage_head(head_count));
+        Ok(Self {
+            hasher,
+            declared: count,
+            seen: 0,
+            pending: [0; 32],
+            pending_len: 0,
+            failed: None,
+        })
+    }
+
+    /// Feeds the next bytes of the hashes, of any size: a chunk may end inside a hash.
+    ///
+    /// # Errors
+    /// [`BindingError::CountMismatch`] for a hash past the declared count.
+    pub fn push(&mut self, mut chunk: &[u8]) -> Result<(), BindingError> {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        let result = (|| {
+            if self.pending_len > 0 {
+                let take = (32 - self.pending_len).min(chunk.len());
+                self.pending[self.pending_len..self.pending_len + take]
+                    .copy_from_slice(&chunk[..take]);
+                self.pending_len += take;
+                chunk = &chunk[take..];
+                if self.pending_len < 32 {
+                    return Ok(());
+                }
+                self.pending_len = 0;
+                self.take(self.pending)?;
+            }
+            let (whole, rest) = chunk.as_chunks::<32>();
+            for hash in whole {
+                self.take(*hash)?;
+            }
+            self.pending[..rest.len()].copy_from_slice(rest);
+            self.pending_len = rest.len();
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.failed = Some(error);
+        }
+        result
+    }
+
+    fn take(&mut self, hash: [u8; 32]) -> Result<(), BindingError> {
+        if self.seen == self.declared {
+            return Err(BindingError::CountMismatch);
+        }
+        self.hasher.update(hash);
+        self.seen += 1;
+        Ok(())
+    }
+
+    /// The binding commitment, once the hashes have ended.
+    ///
+    /// # Errors
+    /// [`BindingError::NotWholeHashes`] when the stream ended inside a hash,
+    /// [`BindingError::CountMismatch`] when it held fewer hashes than declared, or the error that
+    /// stopped an earlier `push`.
+    pub fn finish(self) -> Result<BindingCommitment, BindingError> {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        if self.pending_len != 0 {
+            return Err(BindingError::NotWholeHashes);
+        }
+        if self.seen != self.declared {
+            return Err(BindingError::CountMismatch);
+        }
+        Ok(BindingCommitment::from_derived(
+            self.hasher.finalize().into(),
+        ))
+    }
+}
+
+/// The binding commitment of a manifest's ciphertext hashes (C.3, header field 18):
+/// `SHA-256(label "dohflow/sync-artifact-binding/v1" ‖ list(digest, N) of the ciphertext_sha256 of
+/// each artifact, in the strictly ascending order of the ids they belong to)`, with `N` the bound of
+/// the object type (4096 for an envelope's delta, 2^20 for a snapshot's closure). The caller passes
+/// the hashes **in id order**; the function does not sort them, because it never sees the ids.
+///
+/// This is [`BindingCommitter`] over a slice, the one definition of the commitment: the client's
+/// producer and receiver and the service's check at the steps that require every receipt all call it
+/// (the service, for a closure too large to hold, through the committer).
+///
+/// # Errors
+/// [`WireError::TooLong`] if there are more than `max` hashes.
+pub fn binding_commitment(
+    hashes_in_id_order: &[[u8; 32]],
+    max: usize,
+) -> Result<BindingCommitment, WireError> {
+    let mut committer = BindingCommitter::new(hashes_in_id_order.len() as u64, max)
+        .map_err(|_| WireError::TooLong)?;
+    for hash in hashes_in_id_order {
+        committer
+            .push(hash)
+            .expect("a slice of the declared length is never over its count");
+    }
+    Ok(committer
+        .finish()
+        .expect("a slice of the declared length is a whole list"))
+}
+
+/// One artifact of a delta or a closure as the sealed object names it: its service address and the
+/// SHA-256 of its AEAD output (C.3, C.9). The hash is one the producer **verified** when it published
+/// or fetched the artifact, never a transport or blob plaintext digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundArtifact {
+    /// `sync_artifact_id_e`.
+    pub id: [u8; 32],
+    /// The SHA-256 of the artifact's AEAD output (its container's `ciphertext` field).
+    pub ciphertext_sha256: [u8; 32],
+}
+
+/// An envelope's delta manifest with the hash bound to each id (C.4): strictly ascending by id,
+/// duplicate-free, at most [`MAX_MANIFEST_ENTRIES`]. The ids' commitment is header field 17 and the
+/// hashes' commitment is field 18.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundManifest(Vec<BoundArtifact>);
+
+impl BoundManifest {
+    /// Order `entries` by id and refuse a duplicate id or more than [`MAX_MANIFEST_ENTRIES`].
+    ///
+    /// # Errors
+    /// [`WireError::TooLong`], [`WireError::ListNotAscending`] (a duplicate id).
+    pub fn new(mut entries: Vec<BoundArtifact>) -> Result<Self, WireError> {
+        if entries.len() > MAX_MANIFEST_ENTRIES {
+            return Err(WireError::TooLong);
+        }
+        entries.sort_unstable_by_key(|entry| entry.id);
+        if entries.windows(2).any(|pair| pair[0].id == pair[1].id) {
+            return Err(WireError::ListNotAscending);
+        }
+        Ok(Self(entries))
+    }
+
+    /// The empty manifest.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    /// The entries, strictly ascending by id.
+    #[must_use]
+    pub fn entries(&self) -> &[BoundArtifact] {
+        &self.0
+    }
+
+    /// The ids, strictly ascending.
+    #[must_use]
+    pub fn ids(&self) -> Vec<[u8; 32]> {
+        self.0.iter().map(|entry| entry.id).collect()
+    }
+
+    /// Whether the manifest is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The ids alone, as the sidecar and the manifest commitment see them.
+    #[must_use]
+    pub fn manifest(&self) -> ArtifactManifest {
+        ArtifactManifest(self.ids())
+    }
+
+    /// The ids' commitment (header field 17).
+    #[must_use]
+    pub fn commitment(&self) -> ManifestCommitment {
+        self.manifest().commitment()
+    }
+
+    /// The hashes' commitment (header field 18), in the ids' order.
+    #[must_use]
+    pub fn binding(&self) -> BindingCommitment {
+        let hashes: Vec<[u8; 32]> = self.0.iter().map(|e| e.ciphertext_sha256).collect();
+        binding_commitment(&hashes, MAX_MANIFEST_ENTRIES)
+            .expect("a manifest within its bound always fits")
+    }
 }
 
 /// `EnvelopePlaintextV1` (C.4): what is encrypted under the envelope's AEAD key.
@@ -239,8 +486,9 @@ pub struct EnvelopePlaintext {
     pub meta: ImmutableMeta,
     /// The class-1 write-set hash (C.4).
     pub write_set_hash: [u8; 32],
-    /// The delta manifest, strictly ascending; empty when the command adds no artifact.
-    pub delta_manifest: ArtifactManifest,
+    /// The delta manifest with the hash bound to each id, strictly ascending by id; empty when the
+    /// command adds no artifact.
+    pub delta_manifest: BoundManifest,
     /// The canonical-JSON command payload, at most [`MAX_PAYLOAD`] bytes.
     pub payload: Vec<u8>,
 }
@@ -249,7 +497,7 @@ impl core::fmt::Debug for EnvelopePlaintext {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("EnvelopePlaintext")
             .field("payload_len", &self.payload.len())
-            .field("delta_manifest_len", &self.delta_manifest.ids().len())
+            .field("delta_manifest_len", &self.delta_manifest.entries().len())
             .field(
                 "write_set_hash",
                 &format_args!(
@@ -264,8 +512,8 @@ impl core::fmt::Debug for EnvelopePlaintext {
 impl EnvelopePlaintext {
     /// The plaintext's canonical bytes: `label ‖ uuid command_id ‖ uuid correlation_id ‖
     /// opt(uuid) causation_id ‖ u8 actor_type ‖ text(256) actor_id ‖ uuid idempotency_key ‖
-    /// i64 issued_at ‖ uuid device_id ‖ digest write_set_hash ‖ list(digest, 4096)
-    /// delta_manifest ‖ bytes(2^24) payload`.
+    /// i64 issued_at ‖ uuid device_id ‖ digest write_set_hash ‖ list(digest sync_artifact_id ‖
+    /// digest ciphertext_sha256, 4096) delta_manifest ‖ bytes(2^24) payload`.
     ///
     /// # Errors
     /// [`WireError::UnknownActorType`], [`WireError::TooLong`].
@@ -273,9 +521,13 @@ impl EnvelopePlaintext {
         let mut w = Writer::with_label(PLAINTEXT_LABEL);
         self.meta.write_fields(&mut w)?;
         w.fixed(&self.meta.device_id).fixed(&self.write_set_hash);
-        w.list(MAX_MANIFEST_ENTRIES, self.delta_manifest.ids(), |w, id| {
-            w.fixed(id);
-        })?;
+        w.list(
+            MAX_MANIFEST_ENTRIES,
+            self.delta_manifest.entries(),
+            |w, entry| {
+                w.fixed(&entry.id).fixed(&entry.ciphertext_sha256);
+            },
+        )?;
         w.bytes(MAX_PAYLOAD, &self.payload)?;
         Ok(w.finish())
     }
@@ -300,8 +552,13 @@ impl EnvelopePlaintext {
         let issued_at = r.i64()?;
         let device_id = r.fixed::<16>()?;
         let write_set_hash = r.fixed::<32>()?;
-        let delta = r.list(MAX_MANIFEST_ENTRIES, 32, |r| r.fixed::<32>())?;
-        if delta.windows(2).any(|pair| pair[0] >= pair[1]) {
+        let delta = r.list(MAX_MANIFEST_ENTRIES, 64, |r| {
+            Ok(BoundArtifact {
+                id: r.fixed::<32>()?,
+                ciphertext_sha256: r.fixed::<32>()?,
+            })
+        })?;
+        if delta.windows(2).any(|pair| pair[0].id >= pair[1].id) {
             return Err(WireError::ListNotAscending);
         }
         let payload = r.bytes(MAX_PAYLOAD)?.to_vec();
@@ -318,7 +575,7 @@ impl EnvelopePlaintext {
                 device_id,
             },
             write_set_hash,
-            delta_manifest: ArtifactManifest(delta),
+            delta_manifest: BoundManifest(delta),
             payload,
         })
     }
@@ -391,6 +648,10 @@ pub enum ReceiverError {
     /// non-empty one, or not the manifest's commitment.
     #[error("the manifest commitment does not match the delta manifest")]
     ManifestCommitmentMismatch,
+    /// Header field 18 is not the binding commitment of the delta's ciphertext hashes in the ids'
+    /// order, or is present without (or absent with) field 17.
+    #[error("the artifact binding commitment does not match the delta manifest")]
+    BindingCommitmentMismatch,
     /// The plaintext's own fields could not be committed (an unknown actor type, an oversize
     /// actor id).
     #[error("the plaintext metadata is not encodable")]
@@ -429,6 +690,7 @@ pub fn check_envelope<'a>(
         idempotency_key_tag,
         immutable_metadata_commitment,
         artifact_manifest_commitment,
+        artifact_binding_commitment,
     } = &header.object
     else {
         return Err(ReceiverError::NotAnEnvelope);
@@ -470,6 +732,17 @@ pub fn check_envelope<'a>(
     };
     if !manifest_ok {
         return Err(ReceiverError::ManifestCommitmentMismatch);
+    }
+    // Field 18 follows field 17: present exactly when the delta is non-empty, and then the
+    // commitment of the hashes bound to the ids, in the ids' order.
+    let binding_ok = match artifact_binding_commitment {
+        None => plaintext.delta_manifest.is_empty(),
+        Some(found) => {
+            !plaintext.delta_manifest.is_empty() && *found == plaintext.delta_manifest.binding()
+        }
+    };
+    if !binding_ok {
+        return Err(ReceiverError::BindingCommitmentMismatch);
     }
     if !issued_at_in_range(plaintext.meta.issued_at) {
         return Err(ReceiverError::IssuedAtOutOfRange);

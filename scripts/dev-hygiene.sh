@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # dev-hygiene.sh — stop build caches and stale worktrees from filling the build
-# machine (personal-cfo-0rein.6, personal-cfo-0rein.12).
+# machine (personal-cfo-0rein.6, personal-cfo-0rein.12, personal-cfo-0rein.13,
+# personal-cfo-0rein.16).
 #
 # READ-ONLY BY DEFAULT. `--report` (the default) changes nothing. `--clean` is
 # explicit. Without --scratch it does exactly two things, nothing else:
@@ -10,7 +11,11 @@
 #      that has been idle for at least --idle-days days (default 3), has no
 #      uncommitted changes, has no commits that exist on no remote, and has no
 #      running cargo/rustc process; and
-#   2. `git worktree prune` for registrations whose directory is already gone.
+#   2. `git worktree prune` for registrations whose directory is already gone,
+#      and ONLY when every prunable registration's directory is gone. If any
+#      prunable registration still has a directory (a gutted tree: its `.git` link
+#      is gone, git calls it prunable), the whole prune is skipped, the plan says
+#      so and lists them, and pruning them is the owner's call.
 #
 # `--clean --scratch` (Tier 2, owner-authorized 2026-11-04: "File with both
 # tiers") adds, for the per-session scratch folders of the DohFlow lane checkouts
@@ -32,9 +37,25 @@
 # worktree (AGENTS.md section 1: non-destructive by default). Other projects'
 # folders under the scratch root are measured as one size and never opened.
 #
+# `--cap-check` (personal-cfo-0rein.13) is read-only too: for the worktree it is
+# run from, and no other, it lists each cargo target directory with its size, the
+# total against the cap, and whether a cargo/rustc process works in it. It never
+# cleans anything. Exit status: 0 under the cap; 1 over the cap and quiet; 2 over
+# the cap and a build is running (or could not be ruled out). Usage errors exit 64.
+#
+# `--verify-tree PATH` (personal-cfo-0rein.16) is read-only too, and runs before a
+# quality gate: macOS empties /private/tmp every night at 00:00 and can leave a
+# checkout with its `.git` link or some tracked files gone, and a gate run over
+# such a tree can pass with test files missing. It exits 0 when PATH is the top of
+# a checkout whose `git status` works and shows no tracked file deleted; 1, with a
+# plain message, when the directory is gone, has no working `.git`, or has tracked
+# files deleted. Usage errors exit 64. It changes nothing.
+#
 # Usage:
-#   scripts/dev-hygiene.sh [--report] [--json] [--no-pr]
+#   scripts/dev-hygiene.sh [--report] [--json] [--no-pr] [--target-cap-gib N]
 #   scripts/dev-hygiene.sh --clean [--scratch] [--idle-days N] [--yes] [--no-pr]
+#   scripts/dev-hygiene.sh --cap-check [--target-cap-gib N]
+#   scripts/dev-hygiene.sh --verify-tree PATH
 #   scripts/dev-hygiene.sh --help
 #
 # Options:
@@ -47,7 +68,20 @@
 #   --idle-days N     Idle threshold in days for --clean (default 3).
 #   --no-pr           Do not ask GitHub for pull request states: every scratch
 #                     worktree is then "unknown" and Tier 2 does nothing.
+#   --target-cap-gib N  The cap on one worktree's cargo targets, every workspace
+#                     counted together (default 16). The report flags a worktree
+#                     over it; --cap-check exits non-zero over it.
+#   --cap-check       Check the worktree this is run from against the cap. Never
+#                     cleans. See above for the exit status.
+#   --verify-tree P   Check that the checkout at P is whole before a gate runs. Never
+#                     changes anything. See above for the exit status.
 #   --scratch-dir D   Session scratch directory (default /private/tmp/claude-<uid>).
+#                     macOS clears /private/tmp nightly: work here is good for the
+#                     day it was made.
+#   --scratch-root D  The named scratch root outside /tmp for worktrees that must
+#                     outlive the day (default $HOME/dohflow-scratch, layout
+#                     <lane>/<purpose>/<worktree>). Reported and cleaned under the
+#                     same rules as --scratch-dir.
 #   --repo DIR        Repository to inspect (default: this script's repository).
 #
 # "Last activity" of a worktree is the newest modification time of its git
@@ -63,9 +97,13 @@
 # SHA for a detached HEAD), against the checkout's own origin. A squash merge
 # counts as merged through the PR, never through ancestry.
 #
-# Environment: DEV_HYGIENE_AFTER_CONFIRM_HOOK and DEV_HYGIENE_BIG_KIB, honored
-# only when DEV_HYGIENE_TESTING=1 (tests only): the first runs between the
-# confirmation and the apply step; the second replaces the 20 GiB session flag.
+# Environment: DEV_HYGIENE_AFTER_CONFIRM_HOOK, DEV_HYGIENE_BIG_KIB and
+# DEV_HYGIENE_CAP_KIB, honored only when DEV_HYGIENE_TESTING=1 (tests only): the
+# first runs between the confirmation and the apply step; the second replaces the
+# 20 GiB session flag; the third replaces the target cap with a size in KiB.
+# DEV_HYGIENE_OS overrides the operating system name for the Time Machine snapshot
+# line only (tests only, with DEV_HYGIENE_TESTING=1), so that line can be tested
+# anywhere; how files are stat'ed always follows the real operating system.
 # DEV_HYGIENE_PROCESS_NAMES overrides the process names treated as "a build is
 # running" (default "cargo rustc rust-analyzer"); the tests use it.
 #
@@ -83,14 +121,19 @@ ASSUME_YES=0
 IDLE_DAYS=3
 SCRATCH_CLEAN=0
 NO_PR=0
+CAP_CHECK=0
+TARGET_CAP_GIB=16
 SCRATCH_DIR="/private/tmp/claude-$(id -u)"
+DURABLE_DIR="${HOME:-/nonexistent}/dohflow-scratch"
+VERIFY_PATH="" VERIFY=0
 REPO=""
 
 usage() {
   sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
 }
 
-die() { echo "dev-hygiene: $*" >&2; exit 2; }
+# Usage errors exit 64, so that exit status 2 keeps its one meaning under --cap-check.
+die() { echo "dev-hygiene: $*" >&2; exit 64; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -100,12 +143,22 @@ while [ $# -gt 0 ]; do
     --yes) ASSUME_YES=1 ;;
     --scratch) SCRATCH_CLEAN=1 ;;
     --no-pr) NO_PR=1 ;;
+    --cap-check) CAP_CHECK=1 ;;
+    --target-cap-gib)
+      [ $# -ge 2 ] || die "--target-cap-gib needs a number"
+      TARGET_CAP_GIB="$2"; shift ;;
     --idle-days)
       [ $# -ge 2 ] || die "--idle-days needs a number"
       IDLE_DAYS="$2"; shift ;;
     --scratch-dir)
       [ $# -ge 2 ] || die "--scratch-dir needs a path"
       SCRATCH_DIR="$2"; shift ;;
+    --scratch-root)
+      [ $# -ge 2 ] || die "--scratch-root needs a path"
+      DURABLE_DIR="$2"; shift ;;
+    --verify-tree)
+      [ $# -ge 2 ] || die "--verify-tree needs a path"
+      VERIFY=1 VERIFY_PATH="$2"; shift ;;
     --repo)
       [ $# -ge 2 ] || die "--repo needs a path"
       REPO="$2"; shift ;;
@@ -118,6 +171,25 @@ done
 case "$IDLE_DAYS" in
   ''|*[!0-9]*) die "--idle-days must be a whole number of days, got '$IDLE_DAYS'" ;;
 esac
+case "$TARGET_CAP_GIB" in
+  ''|*[!0-9]*|0|0[0-9]*) die "--target-cap-gib must be a whole number of GiB, 1 or more, got '$TARGET_CAP_GIB'" ;;
+esac
+# At most 1 PiB, so that the KiB conversion below can never overflow.
+if [ "${#TARGET_CAP_GIB}" -gt 7 ] || [ "$TARGET_CAP_GIB" -gt 1048576 ]; then
+  die "--target-cap-gib must be at most 1048576 GiB, got '$TARGET_CAP_GIB'"
+fi
+if [ "$CAP_CHECK" = 1 ] && { [ "$MODE" = clean ] || [ "$FORMAT" = json ] || [ "$ASSUME_YES" = 1 ] || [ "$SCRATCH_CLEAN" = 1 ]; }; then
+  die "--cap-check is read-only and stands alone: it cannot be combined with --clean, --json, --yes or --scratch"
+fi
+if [ "$VERIFY" = 1 ] && { [ "$CAP_CHECK" = 1 ] || [ "$MODE" = clean ] || [ "$FORMAT" = json ] || [ "$ASSUME_YES" = 1 ] || [ "$SCRATCH_CLEAN" = 1 ] || [ -n "$REPO" ]; }; then
+  die "--verify-tree is read-only and stands alone: it cannot be combined with --clean, --json, --yes, --scratch, --cap-check or --repo"
+fi
+if [ -z "$VERIFY_PATH" ] && [ "$VERIFY" = 1 ]; then
+  die "--verify-tree needs a path"
+fi
+if [ "$CAP_CHECK" = 1 ] && [ -n "$REPO" ]; then
+  die "--cap-check checks the worktree it runs from; --repo does not apply"
+fi
 if [ "$ASSUME_YES" = 1 ] && [ "$MODE" != clean ]; then
   die "--yes only makes sense with --clean"
 fi
@@ -128,13 +200,19 @@ if [ "$FORMAT" = json ] && [ "$MODE" = clean ]; then
   die "--json is a report format; it cannot be combined with --clean"
 fi
 
-if [ -z "$REPO" ]; then
-  REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# --cap-check looks only at the worktree it runs from, and --verify-tree only at
+# the path it is given, so neither needs a repository for the script itself
+# (each does its own git check).
+if [ "$CAP_CHECK" != 1 ] && [ "$VERIFY" != 1 ]; then
+  if [ -z "$REPO" ]; then
+    REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+  fi
+  git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || die "not a git repository: $REPO"
 fi
-git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || die "not a git repository: $REPO"
 
 # git and lsof report physical paths, so compare against the physical scratch root.
 if [ -d "$SCRATCH_DIR" ]; then SCRATCH_DIR="$(cd "$SCRATCH_DIR" && pwd -P)"; fi
+if [ -d "$DURABLE_DIR" ]; then DURABLE_DIR="$(cd "$DURABLE_DIR" && pwd -P)"; fi
 
 NOW="$(date +%s)"
 TAB="$(printf '\t')"
@@ -147,6 +225,10 @@ NL="
 # ---------------------------------------------------------------------------
 
 OS="$(uname)"
+SNAP_OS="$OS"
+if [ "${DEV_HYGIENE_TESTING:-}" = 1 ] && [ -n "${DEV_HYGIENE_OS:-}" ]; then SNAP_OS="$DEV_HYGIENE_OS"; fi
+CAP_KIB=$(( TARGET_CAP_GIB * 1024 * 1024 ))
+if [ "${DEV_HYGIENE_TESTING:-}" = 1 ] && [ -n "${DEV_HYGIENE_CAP_KIB:-}" ]; then CAP_KIB="$DEV_HYGIENE_CAP_KIB"; fi
 
 mtime() {
   if [ "$OS" = Darwin ]; then
@@ -172,13 +254,77 @@ json_str() {
   printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk 'BEGIN { ORS = "" } { print }'
 }
 
+# deleted_count PORCELAIN-V1: how many tracked files the working tree has lost
+# (a second status column of D: ` D`, `MD`, `AD`). A staged deletion (`D `) is a
+# deliberate change, not a gutted tree.
+deleted_count() {
+  printf '%s\n' "$1" | awk 'substr($0, 2, 1) == "D" { n++ } END { print n + 0 }'
+}
+
+# ---------------------------------------------------------------------------
+# --verify-tree (personal-cfo-0rein.16). Read-only. Run before a quality gate.
+#
+# macOS runs /usr/libexec/tmp_cleaner at 00:00 and empties /private/tmp by age. It
+# has removed the `.git` link and older files from scratch worktrees and left the
+# directories behind. A gate over such a tree can pass with test files missing,
+# so a gate counts only in a tree this check calls whole.
+# ---------------------------------------------------------------------------
+
+verify_tree() {
+  local p="$1" phys top porcelain n shown
+  local hint="Do not run gates here. Recreate the worktree from the PR head (outside /private/tmp if it must outlive the day), then run the gates there."
+  if [ ! -d "$p" ]; then
+    echo "dev-hygiene --verify-tree: NOT USABLE — $p is not a directory (removed or never created)."
+    echo "  $hint"
+    return 1
+  fi
+  phys="$(cd "$p" && pwd -P)"
+  if [ ! -e "$phys/.git" ]; then
+    top="$(git -C "$phys" rev-parse --show-toplevel 2>/dev/null)" && top="$(cd "$top" && pwd -P)"
+    if [ -n "$top" ]; then
+      echo "dev-hygiene --verify-tree: NOT USABLE — $phys is not the top of a checkout (git finds one at $top)."
+      echo "  Pass the checkout's own directory. If $phys should be its own worktree, its .git link is gone: $hint"
+    else
+      echo "dev-hygiene --verify-tree: NOT USABLE — $phys has no .git (the checkout was emptied, usually by the nightly /private/tmp cleaner)."
+      echo "  $hint"
+    fi
+    return 1
+  fi
+  top="$(git -C "$phys" rev-parse --show-toplevel 2>/dev/null)" || {
+    echo "dev-hygiene --verify-tree: NOT USABLE — git cannot read $phys (its .git link points at a repository or worktree entry that is gone)."
+    echo "  $hint"
+    return 1
+  }
+  top="$(cd "$top" && pwd -P)"
+  if [ "$top" != "$phys" ]; then
+    echo "dev-hygiene --verify-tree: NOT USABLE — $phys is not the top of a checkout (git reports $top). Pass the checkout's own directory."
+    return 1
+  fi
+  porcelain="$(git -C "$phys" status --porcelain 2>/dev/null </dev/null)" || {
+    echo "dev-hygiene --verify-tree: NOT USABLE — git status fails in $phys."
+    echo "  $hint"
+    return 1
+  }
+  n="$(deleted_count "$porcelain")"
+  if [ "$n" -gt 0 ]; then
+    echo "dev-hygiene --verify-tree: NOT USABLE — $n tracked file(s) are deleted from $phys (a partly emptied tree). First ones:"
+    shown="$(printf '%s\n' "$porcelain" | awk 'substr($0, 2, 1) == "D" { print "    " substr($0, 4) }' | head -n 5)"
+    printf '%s\n' "$shown"
+    echo "  $hint"
+    return 1
+  fi
+  echo "dev-hygiene --verify-tree: ok — $phys has a working .git and no tracked file deleted."
+  return 0
+}
+
 # ---------------------------------------------------------------------------
 # Per-worktree inspection. Sets the W_* globals.
 # ---------------------------------------------------------------------------
 
 W_PATH="" W_BRANCH="" W_HEAD="" W_MISSING=0 W_TARGETS="" W_TARGET_KIB=0
 W_ACTIVITY="" W_IDLE_DAYS="" W_DIRTY="" W_UNPUSHED="" W_MERGED="" W_GONE=0
-W_BUSY=0 W_CURRENT=0 W_SKIP="" W_ELIGIBLE=0
+W_BUSY=0 W_CURRENT=0 W_SKIP="" W_ELIGIBLE=0 W_TSIZES="" W_OVER=0
+W_PRUNABLE=0 W_GUTTED=""
 
 # Cargo target directories (a directory named `target` that holds CACHEDIR.TAG)
 # up to four levels down, never descending into node_modules, .git or a target,
@@ -310,14 +456,35 @@ RECORDS
   return 1
 }
 
+measure_targets() {
+  # Sizes every directory in W_TARGETS on its own: W_TSIZES (one "kib<US>path"
+  # per line), their sum W_TARGET_KIB, and W_OVER when the sum passes the cap.
+  local t k
+  W_TARGET_KIB=0 W_TSIZES="" W_OVER=0
+  while IFS= read -r t; do
+    [ -n "$t" ] || continue
+    k="$(du_kib "$t")"
+    W_TARGET_KIB=$(( W_TARGET_KIB + ${k:-0} ))
+    W_TSIZES="${W_TSIZES}${k:-0}${US}${t}${NL}"
+  done <<EOF
+$W_TARGETS
+EOF
+  [ "$W_TARGET_KIB" -gt "$CAP_KIB" ] && W_OVER=1
+  return 0
+}
+
 inspect_worktree() {
-  # inspect_worktree PATH BRANCH HEAD MISSING
-  W_PATH="$1" W_BRANCH="$2" W_HEAD="$3" W_MISSING="$4"
+  # inspect_worktree PATH BRANCH HEAD MISSING [PRUNABLE]
+  W_PATH="$1" W_BRANCH="$2" W_HEAD="$3" W_MISSING="$4" W_PRUNABLE="${5:-0}"
   W_TARGETS="" W_TARGET_KIB=0 W_ACTIVITY="" W_IDLE_DAYS="" W_DIRTY="" W_UNPUSHED=""
-  W_MERGED="" W_GONE=0 W_BUSY=0 W_CURRENT=0 W_SKIP="" W_ELIGIBLE=0
+  W_MERGED="" W_GONE=0 W_BUSY=0 W_CURRENT=0 W_SKIP="" W_ELIGIBLE=0 W_TSIZES="" W_OVER=0 W_GUTTED=""
 
   if [ "$W_MISSING" = 1 ]; then
-    W_SKIP="directory is gone (git worktree prune handles the registration)"
+    if [ -d "$W_PATH" ]; then
+      W_SKIP="gutted: the directory remains but git calls the registration prunable (git worktree prune handles the registration, never the files)"
+    else
+      W_SKIP="directory is gone (git worktree prune handles the registration)"
+    fi
     return
   fi
 
@@ -327,14 +494,7 @@ inspect_worktree() {
   if [ "$here" = "$(cd "$W_PATH" 2>/dev/null && pwd -P)" ]; then W_CURRENT=1; fi
 
   W_TARGETS="$(find_targets "$W_PATH")"
-  local t k
-  while IFS= read -r t; do
-    [ -n "$t" ] || continue
-    k="$(du_kib "$t")"
-    W_TARGET_KIB=$(( W_TARGET_KIB + ${k:-0} ))
-  done <<EOF
-$W_TARGETS
-EOF
+  measure_targets
 
   W_ACTIVITY="$(worktree_activity "$W_PATH")"
   if [ -n "$W_ACTIVITY" ]; then
@@ -345,8 +505,12 @@ EOF
   local porcelain
   if porcelain="$(git -C "$W_PATH" status --porcelain 2>/dev/null)"; then
     if [ -n "$porcelain" ]; then W_DIRTY=1; else W_DIRTY=0; fi
+    W_GUTTED="$(deleted_count "$porcelain")"
   else
     W_DIRTY=""   # unknown: treated as unsafe
+    # Gutted only when git cannot open the tree at all (its .git link is gone or
+    # points nowhere); a corrupt index is just "status unreadable".
+    git -C "$W_PATH" rev-parse --git-dir >/dev/null 2>&1 || W_GUTTED=nogit
   fi
 
   if W_UNPUSHED="$(git -C "$W_PATH" rev-list --count HEAD --not --remotes 2>/dev/null)"; then
@@ -390,10 +554,30 @@ EOF
   fi
 }
 
+# gutted_registrations: the registered worktrees git calls prunable whose directory
+# still exists (a gutted tree), one path per line. `git worktree prune` would drop
+# their registration too, so --clean prunes nothing while any exist.
+gutted_registrations() {
+  local line path="" prunable=0 listing
+  listing="$(git -C "$REPO" worktree list --porcelain 2>/dev/null)"
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      "worktree "*)
+        [ "$prunable" = 1 ] && [ -d "$path" ] && printf '%s\n' "$path"
+        path="${line#worktree }"; prunable=0 ;;
+      "prunable"*) prunable=1 ;;
+    esac
+  done <<LISTING
+$listing
+LISTING
+  [ "$prunable" = 1 ] && [ -d "$path" ] && printf '%s\n' "$path"
+  return 0
+}
+
 # Calls $1 once per registered worktree, after inspecting it. Skips bare
 # entries. Parses `git worktree list --porcelain` (blank-line separated records).
 for_each_worktree() {
-  local cb="$1" line path="" branch="" head="" bare=0 missing=0 have=0 listing
+  local cb="$1" line path="" branch="" head="" bare=0 missing=0 prunable=0 have=0 listing
   # Read the whole listing first so commands run per worktree can never consume
   # the loop's input.
   listing="$(git -C "$REPO" worktree list --porcelain 2>/dev/null)"
@@ -401,20 +585,20 @@ for_each_worktree() {
     case "$line" in
       "worktree "*)
         if [ "$have" = 1 ] && [ "$bare" = 0 ]; then
-          inspect_worktree "$path" "$branch" "$head" "$missing"; "$cb"
+          inspect_worktree "$path" "$branch" "$head" "$missing" "$prunable"; "$cb"
         fi
-        path="${line#worktree }"; branch=""; head=""; bare=0; missing=0; have=1
+        path="${line#worktree }"; branch=""; head=""; bare=0; missing=0; prunable=0; have=1
         [ -d "$path" ] || missing=1 ;;
       "HEAD "*) head="${line#HEAD }" ;;
       "branch refs/heads/"*) branch="${line#branch refs/heads/}" ;;
       "bare") bare=1 ;;
-      "prunable"*) missing=1 ;;
+      "prunable"*) missing=1; prunable=1 ;;
     esac
   done <<EOF
 $listing
 EOF
   if [ "$have" = 1 ] && [ "$bare" = 0 ]; then
-    inspect_worktree "$path" "$branch" "$head" "$missing"; "$cb"
+    inspect_worktree "$path" "$branch" "$head" "$missing" "$prunable"; "$cb"
   fi
 }
 
@@ -435,6 +619,26 @@ read_disk() {
 
 scratch_kib=""
 
+# macOS Time Machine local snapshots (personal-cfo-0rein.13): they keep deleted
+# build output alive, so freed space may not return until the owner thins them.
+# Read-only (`tmutil listlocalsnapshots`), skipped silently where tmutil does not
+# exist. This script never thins a snapshot and never runs sudo.
+LOCAL_SNAPSHOTS=""
+read_snapshots() {
+  local out n
+  LOCAL_SNAPSHOTS=""
+  [ "$SNAP_OS" = Darwin ] || return 0
+  command -v tmutil >/dev/null 2>&1 || return 0
+  out="$(tmutil listlocalsnapshots / 2>/dev/null </dev/null)" || return 0
+  n="$(printf '%s\n' "$out" | grep -c '^com\.apple\.TimeMachine\.' || true)"
+  LOCAL_SNAPSHOTS="${n:-0}"
+}
+
+snapshots_delay() {
+  # True when snapshots exist and free space is under 15%.
+  [ -n "$LOCAL_SNAPSHOTS" ] && [ "$LOCAL_SNAPSHOTS" -gt 0 ] && low_disk
+}
+
 low_disk() {
   [ -n "$disk_pct_free" ] && awk -v p="$disk_pct_free" 'BEGIN { exit !(p < 15) }'
 }
@@ -442,16 +646,23 @@ low_disk() {
 # ---------------------------------------------------------------------------
 # Session scratch (personal-cfo-0rein.12)
 #
-# Layout: $SCRATCH_DIR/<project slug>/<session uuid>/. DohFlow has one slug per
-# lane checkout; the root also holds other projects' folders, which are measured
-# as one size and never opened. scan_scratch walks it ONCE, read-only, into SCAN:
-# one record per line, fields joined by $US.
+# Two roots are scanned (personal-cfo-0rein.16). The /tmp root,
+# $SCRATCH_DIR/<project slug>/<session uuid>/, is emptied by macOS every night at
+# 00:00; DohFlow has one slug per lane checkout there, and the root also holds
+# other projects' folders, which are measured as one size and never opened. The
+# named root outside /tmp, $DURABLE_DIR/<lane>/<purpose>/, holds worktrees that must
+# outlive the day: it is all DohFlow, so every folder in it is a session. Both go
+# through the same scan and the same Tier 2 conditions. scan_scratch walks them
+# ONCE, read-only, into SCAN: one record per line, fields joined by $US.
 #
-#   S slug uuid path kib activity idle_days busy current   a session folder
-#   C path kind branch head dirty unpushed pr_state pr_number ignored_ok common
+#   S slug uuid path kib activity idle_days busy current root   a session folder
+#   C path kind branch head dirty unpushed pr_state pr_number ignored_ok common gutted
 #                                                          a checkout inside it
 #   T path kib owner pr_state                              a cargo target dir
-#   F slug kib                                             another project
+#   F slug kib root                                        another project
+#
+# gutted is 0 for a whole tree, N for N tracked files deleted (a partly emptied
+# tree), and "nogit" when git cannot read it (its .git link points nowhere).
 #
 # kind is "registered" (a linked worktree git itself lists) or "unregistered"
 # (a clone, a copy, a stale .git file). Within a session every C comes before
@@ -556,7 +767,7 @@ scan_checkout() {
   # scan_checkout DIR: appends one C record to CK_BUF and raises CK_ACT to the
   # mtime of the checkout's git index, HEAD and reflog.
   local d="$1" kind=unregistered branch="" head="" dirty="" unpushed="" gitfile="" gitdir="" back="" ign ignok=1 common=""
-  local st line admin m
+  local st line admin m gutted=0
   if [ -f "$d/.git" ]; then
     read -r gitfile < "$d/.git" 2>/dev/null || gitfile=""
     gitfile="${gitfile#gitdir: }"
@@ -575,7 +786,7 @@ scan_checkout() {
   fi
   # One status call: branch, HEAD, changes, and ignored entries.
   if st="$(git -C "$d" status --porcelain=v2 --branch --ignored 2>/dev/null </dev/null)"; then
-    dirty=0
+    dirty=0 gutted=0
     while IFS= read -r line; do
       case "$line" in
         "# branch.oid "*) head="${line#\# branch.oid }"; [ "$head" = "(initial)" ] && head="" ;;
@@ -585,11 +796,20 @@ scan_checkout() {
           ign="${line#! }"; ign="${ign%/}"
           case "${ign##*/}" in target|node_modules) ;; *) ignok=0 ;; esac ;;
         "") ;;
+        "1 "*|"2 "*)
+          # ordinary and renamed entries: "1 XY ...". A second column of D is a
+          # tracked file missing from the working tree.
+          dirty=1
+          [ "${line:3:1}" = D ] && gutted=$((gutted + 1)) ;;
         *) dirty=1 ;;
       esac
     done <<STATUS
 $st
 STATUS
+  else
+    # Gutted when git cannot open the tree at all (its .git link points nowhere);
+    # a corrupt index is just an unreadable status, which already counts as dirty.
+    git -C "$d" rev-parse --git-dir >/dev/null 2>&1 </dev/null || gutted=nogit
   fi
   if [ -n "$head" ]; then
     unpushed="$(git -C "$d" rev-list --count HEAD --not --remotes 2>/dev/null </dev/null)" || unpushed=""
@@ -608,12 +828,12 @@ GITDIRS
     [ -n "$m" ] && { [ -z "$CK_ACT" ] || [ "$m" -gt "$CK_ACT" ]; } && CK_ACT="$m"
   fi
   pr_lookup "$d" "$branch" "$head"
-  CK_BUF="${CK_BUF}C${US}${d}${US}${kind}${US}${branch}${US}${head}${US}${dirty}${US}${unpushed}${US}${PR_STATE}${US}${PR_NUM}${US}${ignok}${US}${common}${NL}"
+  CK_BUF="${CK_BUF}C${US}${d}${US}${kind}${US}${branch}${US}${head}${US}${dirty}${US}${unpushed}${US}${PR_STATE}${US}${PR_NUM}${US}${ignok}${US}${common}${US}${gutted}${NL}"
 }
 
 scan_session() {
-  # scan_session DIR SLUG: appends the S, C and T records of one session folder.
-  local s="$1" slug="$2" uuid="${1##*/}" du_out kib act m idle busy=0 cur=0 here
+  # scan_session DIR SLUG ROOT: appends the S, C and T records of one session folder.
+  local s="$1" slug="$2" root="$3" uuid="${1##*/}" du_out kib act m idle busy=0 cur=0 here
   local gits g t tkib owner best ck targets tpr
   du_out="$(du -k -d 7 "$s" 2>/dev/null)"
   kib="$(printf '%s\n' "$du_out" | awk -F'\t' -v p="$s" '$2 == p { print $1; exit }')"
@@ -644,7 +864,7 @@ GITS
   case "$here/" in "$s"/*) cur=1 ;; esac
   case "$(cd "$REPO" 2>/dev/null && pwd -P)/" in "$s"/*) cur=1 ;; esac
 
-  SCAN="${SCAN}S${US}${slug}${US}${uuid}${US}${s}${US}${kib}${US}${act}${US}${idle}${US}${busy}${US}${cur}${NL}${CK_BUF}"
+  SCAN="${SCAN}S${US}${slug}${US}${uuid}${US}${s}${US}${kib}${US}${act}${US}${idle}${US}${busy}${US}${cur}${US}${root}${NL}${CK_BUF}"
 
   while IFS= read -r t; do
     [ -n "$t" ] || continue
@@ -670,21 +890,27 @@ TARGETS
 
 scan_scratch() {
   SCAN="" PRCACHE=""
-  [ -d "$SCRATCH_DIR" ] || return 0
-  local sd slug s
-  for sd in "$SCRATCH_DIR"/*/; do
-    sd="${sd%/}"
-    [ -d "$sd" ] && [ ! -L "$sd" ] || continue
-    slug="${sd##*/}"
-    if is_dohflow_slug "$slug"; then
-      for s in "$sd"/*/; do
-        s="${s%/}"
-        [ -d "$s" ] && [ ! -L "$s" ] || continue
-        scan_session "$s" "$slug"
-      done
-    else
-      SCAN="${SCAN}F${US}${slug}${US}$(du_kib "$sd")${NL}"
-    fi
+  local sd slug s all_doh root
+  for root in "$SCRATCH_DIR" "$DURABLE_DIR"; do
+    [ -d "$root" ] && [ ! -L "$root" ] || continue
+    # The /tmp root is shared with other projects, so only DohFlow slugs are
+    # opened there; the named root is DohFlow's own.
+    all_doh=0
+    [ "$root" = "$DURABLE_DIR" ] && all_doh=1
+    for sd in "$root"/*/; do
+      sd="${sd%/}"
+      [ -d "$sd" ] && [ ! -L "$sd" ] || continue
+      slug="${sd##*/}"
+      if [ "$all_doh" = 1 ] || is_dohflow_slug "$slug"; then
+        for s in "$sd"/*/; do
+          s="${s%/}"
+          [ -d "$s" ] && [ ! -L "$s" ] || continue
+          scan_session "$s" "$slug" "$root"
+        done
+      else
+        SCAN="${SCAN}F${US}${slug}${US}$(du_kib "$sd")${US}${root}${NL}"
+      fi
+    done
   done
 }
 
@@ -699,13 +925,13 @@ T2_ACTIONS="" T2_VERDICT=""
 
 evaluate_scratch() {
   T2_ACTIONS="" T2_VERDICT=""
-  local rec tag a b c d e f g h i j sess="" why rmwt="" v
+  local rec tag a b c d e f g h i j k sess="" why rmwt="" v
   while IFS= read -r rec; do
     [ -n "$rec" ] || continue
-    IFS="$US" read -r tag a b c d e f g h i j <<<"$rec"
+    IFS="$US" read -r tag a b c d e f g h i j k <<<"$rec"
     case "$tag" in
       S)
-        # a=slug b=uuid c=path d=kib e=activity f=idle g=busy h=current
+        # a=slug b=uuid c=path d=kib e=activity f=idle g=busy h=current i=root
         sess=""
         if [ "$h" = 1 ]; then sess="this is the folder (or repository) the script runs from"
         elif [ "$g" = 1 ]; then sess="a cargo/rustc process is running in it (or could not be checked)"
@@ -713,10 +939,12 @@ evaluate_scratch() {
         elif [ "$f" -lt "$IDLE_DAYS" ]; then sess="active ${f} day(s) ago, threshold is ${IDLE_DAYS}"
         fi ;;
       C)
-        # a=path b=kind c=branch d=head e=dirty f=unpushed g=pr_state h=pr_num i=ignored_ok j=common
+        # a=path b=kind c=branch d=head e=dirty f=unpushed g=pr_state h=pr_num i=ignored_ok j=common k=gutted
         why="$sess"
         if [ -n "$why" ]; then :
         elif [ "$b" != registered ]; then why="unregistered copy: removing it stays an explicit, owner-approved act"
+        elif [ "$k" = nogit ]; then why="gutted: git cannot read the tree (no working .git)"
+        elif [ "$k" != 0 ] && [ -n "$k" ]; then why="gutted: ${k} tracked file(s) deleted"
         elif [ "$e" != 0 ]; then why="uncommitted changes (or status unreadable)"
         elif [ "$f" != 0 ]; then why="commits that exist on no remote (or unreadable)"
         elif [ "$g" != merged ] && [ "$g" != closed ]; then why="pull request state is ${g} (only merged or closed qualifies)"
@@ -758,11 +986,34 @@ text_row() {
   echo
   echo "  $W_PATH"
   if [ "$W_MISSING" = 1 ]; then
-    echo "    registration: directory is gone (prunable)"
+    if [ -d "$W_PATH" ]; then
+      echo "    registration: PRUNABLE and GUTTED — the directory remains but its .git link is gone (git calls it prunable)."
+      echo "                  Do not run gates in it. Recreate it from the PR head; prune and removal stay the owner's call."
+    else
+      echo "    registration: directory is gone (prunable)"
+    fi
     return
   fi
   echo "    branch:       ${W_BRANCH:-(detached at ${W_HEAD:0:8})}"
-  echo "    target:       $(human "$W_TARGET_KIB")$( [ -z "$W_TARGETS" ] && echo ' (no cargo target dir)')"
+  if [ -z "$W_TARGETS" ]; then
+    echo "    target:       $(human 0) (no cargo target dir)"
+  else
+    echo "    target:       $(human "$W_TARGET_KIB") in $(printf '%s' "$W_TSIZES" | grep -c .) cargo target dir(s), every workspace counted"
+    local trec tk tp
+    while IFS= read -r trec; do
+      [ -n "$trec" ] || continue
+      tk="${trec%%"$US"*}"; tp="${trec#*"$US"}"
+      echo "                  $(human "$tk")  ${tp#"$W_PATH"/}"
+    done <<TSIZES
+$W_TSIZES
+TSIZES
+    if [ "$W_OVER" = 1 ]; then
+      echo "    OVER THE CAP: $(human "$W_TARGET_KIB") against $(human "$CAP_KIB") (--target-cap-gib). An implementation session"
+      echo "                  runs scripts/dev-hygiene.sh --cap-check at a quiet point and, if it says over, cargo clean"
+      echo "                  in its own worktree's target dirs (docs/agent/WORKFLOW_ROLES.md). Nobody else cleans it;"
+      echo "                  a review or escalation worktree follows its own 15 GiB rule."
+    fi
+  fi
   if [ -n "$W_ACTIVITY" ]; then
     echo "    last active:  $(date -r "$W_ACTIVITY" '+%Y-%m-%d %H:%M' 2>/dev/null || date -d "@$W_ACTIVITY" '+%Y-%m-%d %H:%M' 2>/dev/null) (${W_IDLE_DAYS} day(s) ago)"
   else
@@ -772,6 +1023,12 @@ text_row() {
   [ "$W_DIRTY" = 1 ] && state="UNCOMMITTED CHANGES"
   [ -z "$W_DIRTY" ] && state="status unreadable"
   echo "    working tree: $state"
+  if [ "$W_GUTTED" = nogit ]; then
+    echo "    GUTTED:       git cannot read this tree (no working .git). Do not run gates in it."
+  elif [ -n "$W_GUTTED" ] && [ "$W_GUTTED" -gt 0 ]; then
+    echo "    GUTTED:       $W_GUTTED tracked file(s) are deleted (a partly emptied tree). Do not run gates in it;"
+    echo "                  recreate it from the PR head. scripts/dev-hygiene.sh --verify-tree <path> says the same."
+  fi
   if [ -z "$W_UNPUSHED" ]; then
     echo "    unpushed:     unreadable"
   else
@@ -800,12 +1057,32 @@ json_tri() {
   fi
 }
 
+# gutted_bool K / gutted_num K: JSON for a gutted column (0 whole, N tracked files
+# deleted, nogit when git cannot read the tree). Functions, not an inline case in
+# $( ): bash 3.2 mis-parses a case pattern's ")" inside a command substitution.
+gutted_bool() {
+  case "$1" in
+    ''|0) echo false ;;
+    *) echo true ;;
+  esac
+}
+gutted_num() {
+  case "$1" in
+    ''|nogit) echo null ;;
+    *) echo "$1" ;;
+  esac
+}
+
 JSON_FIRST=1
 json_row() {
   [ "$JSON_FIRST" = 1 ] && JSON_FIRST=0 || printf ','
   printf '\n    {"path":"%s","branch":' "$(json_str "$W_PATH")"
   if [ -n "$W_BRANCH" ]; then printf '"%s"' "$(json_str "$W_BRANCH")"; else printf 'null'; fi
   printf ',"head":"%s","directory_missing":%s' "$(json_str "$W_HEAD")" "$([ "$W_MISSING" = 1 ] && echo true || echo false)"
+  printf ',"prunable":%s,"gutted":%s,"tracked_files_deleted":%s' \
+    "$([ "$W_PRUNABLE" = 1 ] && echo true || echo false)" \
+    "$(if [ "$W_MISSING" = 1 ] && [ -d "$W_PATH" ]; then echo true; else gutted_bool "$W_GUTTED"; fi)" \
+    "$(gutted_num "$W_GUTTED")"
   printf ',"target_dirs":['
   local first=1 t
   while IFS= read -r t; do
@@ -815,7 +1092,17 @@ json_row() {
   done <<EOF
 $W_TARGETS
 EOF
-  printf '],"target_kib":%s' "$W_TARGET_KIB"
+  printf '],"targets":['
+  local trec tk tp tfirst=1
+  while IFS= read -r trec; do
+    [ -n "$trec" ] || continue
+    tk="${trec%%"$US"*}"; tp="${trec#*"$US"}"
+    [ "$tfirst" = 1 ] && tfirst=0 || printf ','
+    printf '{"path":"%s","kib":%s}' "$(json_str "$tp")" "$tk"
+  done <<TSIZES
+$W_TSIZES
+TSIZES
+  printf '],"target_kib":%s,"over_cap":%s' "$W_TARGET_KIB" "$([ "$W_OVER" = 1 ] && echo true || echo false)"
   printf ',"last_activity":%s,"idle_days":%s' "${W_ACTIVITY:-null}" "${W_IDLE_DAYS:-null}"
   printf ',"dirty":%s' "$(json_tri "$W_DIRTY")"
   printf ',"unpushed_commits":%s' "${W_UNPUSHED:-null}"
@@ -834,10 +1121,12 @@ slug_label() {
 }
 
 scratch_totals() {
-  # Sets SC_DOH_KIB, SC_OTHER_KIB and scratch_kib (their sum) from SCAN.
-  SC_DOH_KIB="$(printf '%s' "$SCAN" | awk -F"$US" '$1 == "S" { n += $5 } END { print n + 0 }')"
-  SC_OTHER_KIB="$(printf '%s' "$SCAN" | awk -F"$US" '$1 == "F" { n += $3 } END { print n + 0 }')"
+  # Sets SC_DOH_KIB, SC_OTHER_KIB and scratch_kib (their sum) for the /tmp root,
+  # and DUR_KIB for the named root outside /tmp, from SCAN.
+  SC_DOH_KIB="$(printf '%s' "$SCAN" | awk -F"$US" -v r="$SCRATCH_DIR" '$1 == "S" && $10 == r { n += $5 } END { print n + 0 }')"
+  SC_OTHER_KIB="$(printf '%s' "$SCAN" | awk -F"$US" -v r="$SCRATCH_DIR" '$1 == "F" && $4 == r { n += $3 } END { print n + 0 }')"
   scratch_kib=$(( SC_DOH_KIB + SC_OTHER_KIB ))
+  DUR_KIB="$(printf '%s' "$SCAN" | awk -F"$US" -v r="$DURABLE_DIR" '$1 == "S" && $10 == r { n += $5 } END { print n + 0 }')"
 }
 
 date_of() {
@@ -854,23 +1143,28 @@ t2_text() {
   if [ "$1" = ok ]; then echo "would $2"; else echo "skipped — $1"; fi
 }
 
-scratch_text() {
-  local rec tag a b c d e f g h i j v flags state br
-  if [ ! -d "$SCRATCH_DIR" ]; then
-    echo "Session scratch ($SCRATCH_DIR): not present"
-    return
-  fi
-  echo "Session scratch ($SCRATCH_DIR): $(human "$scratch_kib") — DohFlow sessions $(human "$SC_DOH_KIB"), other projects $(human "$SC_OTHER_KIB") (report only unless --clean --scratch)"
-  if low_disk; then
-    echo "  ** Free space is under 15% and scratch holds $(human "$scratch_kib"). Ask the owner before any --clean --scratch. **"
-  fi
-  echo
-  echo "DohFlow session folders (one du walk each; PR state from gh, unknown when it cannot be had):"
+gutted_text() {
+  # gutted_text K: the report line for a checkout git cannot read, or one with
+  # tracked files deleted (empty for a whole tree).
+  case "$1" in
+    ''|0) ;;
+    nogit) echo "                  GUTTED — git cannot read this tree (no working .git). Do not run gates in it; recreate it from the PR head." ;;
+    *) echo "                  GUTTED — $1 tracked file(s) are deleted (a partly emptied tree). Do not run gates in it; recreate it from the PR head." ;;
+  esac
+}
+
+# scratch_sessions_text ROOT: the session folders (with their checkouts and cargo
+# targets) of one scratch root, from SCAN.
+scratch_sessions_text() {
+  local root="$1" rec tag a b c d e f g h i j k v flags state br show=0
   while IFS= read -r rec; do
     [ -n "$rec" ] || continue
-    IFS="$US" read -r tag a b c d e f g h i j <<<"$rec"
+    IFS="$US" read -r tag a b c d e f g h i j k <<<"$rec"
     case "$tag" in
       S)
+        show=0
+        [ "$i" = "$root" ] || continue
+        show=1
         flags=""
         [ "${d:-0}" -gt "$BIG_KIB" ] && flags="$flags  ** OVER $(human "$BIG_KIB") **"
         [ "$g" = 1 ] && flags="$flags  [cargo/rustc running]"
@@ -879,10 +1173,12 @@ scratch_text() {
         echo "  $(slug_label "$a") / $b   $(human "${d:-0}")${flags}"
         if [ -n "$e" ]; then echo "    last active:  $(date_of "$e") (${f} day(s) ago)"; else echo "    last active:  unknown"; fi ;;
       C)
+        [ "$show" = 1 ] || continue
         br="${c:-(detached at ${d:0:8})}"
         state="clean"; [ "$e" = 1 ] && state="UNCOMMITTED CHANGES"; [ -z "$e" ] && state="status unreadable"
         echo "    checkout:     $a  [$b]"
         echo "                  $br; $state; ${f:-unreadable} unpushed; $(pr_text "$g" "$h")"
+        gutted_text "$k"
         v="$(verdict_for "$a")"
         if [ "$v" = ok ] && [ "$i" != 1 ]; then
           echo "                  --clean --scratch: would not remove it: ignored files other than target/ and node_modules/ are present"
@@ -890,28 +1186,52 @@ scratch_text() {
           echo "                  --clean --scratch: $(t2_text "$v" 'remove the worktree (plain, never forced)')"
         fi ;;
       T)
+        [ "$show" = 1 ] || continue
         echo "    cargo target: $(human "$b")  $a"
         echo "                  $([ -n "$c" ] && echo "owner $c" || echo "no owning checkout"); $(pr_text "$d" "")"
         echo "                  --clean --scratch: $(t2_text "$(verdict_for "$a")" 'run cargo clean')" ;;
-      F) : ;;
+      F) show=0 ;;
     esac
   done <<SCANNED
 $SCAN
 SCANNED
-  if [ "$(printf '%s' "$SCAN" | awk -F"$US" '$1 == "S"' | wc -l | tr -d ' ')" = 0 ]; then
+  if [ "$(printf '%s' "$SCAN" | awk -F"$US" -v r="$root" '$1 == "S" && $10 == r' | wc -l | tr -d ' ')" = 0 ]; then
     echo "  (none)"
   fi
-  echo
-  echo "Other projects under the scratch root (size only, never opened):"
-  if [ "$(printf '%s' "$SCAN" | awk -F"$US" '$1 == "F"' | wc -l | tr -d ' ')" = 0 ]; then
-    echo "  (none)"
+}
+
+scratch_text() {
+  local rec tag a b c
+  if [ ! -d "$SCRATCH_DIR" ]; then
+    echo "Session scratch ($SCRATCH_DIR): not present"
   else
-    while IFS= read -r rec; do
-      IFS="$US" read -r tag a b <<<"$rec"
-      [ "$tag" = F ] && echo "  $(human "$b")  $(slug_label "$a")"
-    done <<SCANNED
-$SCAN
+    echo "Session scratch ($SCRATCH_DIR): $(human "$scratch_kib") — DohFlow sessions $(human "$SC_DOH_KIB"), other projects $(human "$SC_OTHER_KIB") (report only unless --clean --scratch)"
+    echo "  ** macOS empties /private/tmp every night at 00:00: a worktree here is good only for the day it was made. **"
+    if low_disk; then
+      echo "  ** Free space is under 15% and scratch holds $(human "$scratch_kib"). Ask the owner before any --clean --scratch. **"
+    fi
+    echo
+    echo "DohFlow session folders (one du walk each; PR state from gh, unknown when it cannot be had):"
+    scratch_sessions_text "$SCRATCH_DIR"
+    echo
+    echo "Other projects under the scratch root (size only, never opened):"
+    if [ "$(printf '%s' "$SCAN" | awk -F"$US" -v r="$SCRATCH_DIR" '$1 == "F" && $4 == r' | wc -l | tr -d ' ')" = 0 ]; then
+      echo "  (none)"
+    else
+      while IFS= read -r rec; do
+        IFS="$US" read -r tag a b c <<<"$rec"
+        [ "$tag" = F ] && echo "  $(human "$b")  $(slug_label "$a")"
+      done <<SCANNED
+$(printf '%s' "$SCAN" | awk -F"$US" -v r="$SCRATCH_DIR" '$1 == "F" && $4 == r')
 SCANNED
+    fi
+  fi
+  echo
+  if [ ! -d "$DURABLE_DIR" ]; then
+    echo "Named scratch root outside /tmp ($DURABLE_DIR): not present"
+  else
+    echo "Named scratch root outside /tmp ($DURABLE_DIR): $(human "$DUR_KIB") (survives the nightly cleaner; same Tier 2 rules as /tmp scratch)"
+    scratch_sessions_text "$DURABLE_DIR"
   fi
   echo
   if [ -z "$T2_ACTIONS" ]; then
@@ -934,18 +1254,18 @@ ACTIONS
 
 # json_scratch: the "sessions", "other_projects" and "tier2_candidates" members.
 json_scratch() {
-  local rec tag a b c d e f g h i j first_s=1 first_c=1 first_t=1 part="" first_o=1
+  local rec tag a b c d e f g h i j k first_s=1 first_c=1 first_t=1 part="" first_o=1
   printf '"sessions":['
   while IFS= read -r rec; do
     [ -n "$rec" ] || continue
-    IFS="$US" read -r tag a b c d e f g h i j <<<"$rec"
+    IFS="$US" read -r tag a b c d e f g h i j k <<<"$rec"
     case "$tag" in
       S)
         if [ -n "$part" ]; then
           if [ "$part" = ck ]; then printf '],"targets":[]}'; else printf ']}'; fi
         fi
         [ "$first_s" = 1 ] && first_s=0 || printf ','
-        printf '\n    {"slug":"%s","uuid":"%s","path":"%s","kib":%s' "$(json_str "$a")" "$(json_str "$b")" "$(json_str "$c")" "${d:-null}"
+        printf '\n    {"slug":"%s","uuid":"%s","path":"%s","root":"%s","kib":%s' "$(json_str "$a")" "$(json_str "$b")" "$(json_str "$c")" "$(json_str "$i")" "${d:-null}"
         printf ',"last_activity":%s,"idle_days":%s,"cargo_running":%s' "${e:-null}" "${f:-null}" "$([ "$g" = 1 ] && echo true || echo false)"
         printf ',"over_size_flag":%s,"run_from_here":%s,"checkouts":[' "$([ "${d:-0}" -gt "$BIG_KIB" ] && echo true || echo false)" "$([ "$h" = 1 ] && echo true || echo false)"
         part=ck first_c=1 first_t=1 ;;
@@ -955,6 +1275,9 @@ json_scratch() {
         if [ -n "$c" ]; then printf '"%s"' "$(json_str "$c")"; else printf 'null'; fi
         printf ',"head":"%s","dirty":%s,"unpushed_commits":%s' "$(json_str "$d")" "$(json_tri "$e")" "${f:-null}"
         printf ',"pr_state":"%s","pr_number":%s' "$g" "${h:-null}"
+        printf ',"gutted":%s,"tracked_files_deleted":%s' \
+          "$(gutted_bool "$k")" \
+          "$(gutted_num "$k")"
         printf ',"tier2":"%s"}' "$(json_str "$(verdict_for "$a")")" ;;
       T)
         if [ "$part" = ck ]; then printf '],"targets":['; part=t; fi
@@ -972,7 +1295,7 @@ SCANNED
   printf '\n  ],\n  "other_projects":['
   while IFS= read -r rec; do
     [ -n "$rec" ] || continue
-    IFS="$US" read -r tag a b <<<"$rec"
+    IFS="$US" read -r tag a b c <<<"$rec"
     [ "$tag" = F ] || continue
     [ "$first_o" = 1 ] && first_o=0 || printf ','
     printf '{"slug":"%s","kib":%s}' "$(json_str "$a")" "${b:-null}"
@@ -994,6 +1317,7 @@ ACTIONS
 
 report() {
   read_disk
+  read_snapshots
   scan_scratch
   scratch_totals
   evaluate_scratch
@@ -1001,8 +1325,12 @@ report() {
     printf '{\n  "generated_at":%s,\n  "idle_days_threshold":%s,\n' "$NOW" "$IDLE_DAYS"
     printf '  "disk":{"total_kib":%s,"avail_kib":%s,"percent_free":%s,"under_15_percent":%s},\n' \
       "${disk_total_kib:-null}" "${disk_avail_kib:-null}" "${disk_pct_free:-null}" "$(low_disk && echo true || echo false)"
+    printf '  "local_snapshots":%s,"snapshots_may_delay_freed_space":%s,"target_cap_kib":%s,\n' \
+      "${LOCAL_SNAPSHOTS:-null}" "$(snapshots_delay && echo true || echo false)" "$CAP_KIB"
     printf '  "scratch":{"path":"%s","kib":%s,"dohflow_kib":%s,"other_projects_kib":%s,"session_flag_kib":%s,\n  ' \
       "$(json_str "$SCRATCH_DIR")" "${scratch_kib:-null}" "$SC_DOH_KIB" "$SC_OTHER_KIB" "$BIG_KIB"
+    printf '"named_root":{"path":"%s","present":%s,"kib":%s},\n  ' \
+      "$(json_str "$DURABLE_DIR")" "$([ -d "$DURABLE_DIR" ] && echo true || echo false)" "${DUR_KIB:-0}"
     json_scratch
     printf '},\n  "worktrees":['
     for_each_worktree json_row
@@ -1019,7 +1347,16 @@ report() {
   else
     echo "Disk: unreadable"
   fi
+  if [ -n "$LOCAL_SNAPSHOTS" ]; then
+    echo "Time Machine local snapshots: $LOCAL_SNAPSHOTS"
+    if snapshots_delay; then
+      echo "  ** Local snapshots exist and free space is under 15%: space freed by a clean may not return until the"
+      echo "     owner thins them. See the owner-side note in docs/agent/WORKFLOW_ROLES.md (Build-machine hygiene)."
+      echo "     Agents never run thinlocalsnapshots or sudo. **"
+    fi
+  fi
   echo
+  echo "Per-worktree cargo target cap: $(human "$CAP_KIB"), every workspace counted together (--target-cap-gib)."
   echo "Registered worktrees:"
   for_each_worktree text_row
   echo
@@ -1090,7 +1427,7 @@ TARGETS
 scratch_plan_text() {
   # What --clean --scratch will do, and why it leaves the rest alone.
   local rec tag a b c d e f g h i j v
-  echo "Scratch (--scratch) under $SCRATCH_DIR:"
+  echo "Scratch (--scratch) under $SCRATCH_DIR and $DURABLE_DIR:"
   while IFS= read -r rec; do
     [ -n "$rec" ] || continue
     IFS="$US" read -r tag a b c d e f g h i j <<<"$rec"
@@ -1133,7 +1470,7 @@ apply_scratch() {
       *) echo "  skipped ${rec#*"$US"} — changed since the plan"; continue ;;
     esac
     IFS="$US" read -r tag a <<<"$rec"
-    case "$a" in "$SCRATCH_DIR"/*) ;; *) echo "  skipped $a — outside the scratch directory"; continue ;; esac
+    case "$a" in "$SCRATCH_DIR"/*|"$DURABLE_DIR"/*) ;; *) echo "  skipped $a — outside the scratch directories"; continue ;; esac
     [ ! -L "$a" ] || { echo "  skipped $a — a symbolic link"; continue; }
     if [ "$tag" = CARGO ]; then
       d="$(dirname "$a")"
@@ -1166,10 +1503,18 @@ clean() {
   echo
   for_each_worktree plan_row
   echo
-  local prune_list
+  local prune_list gutted n_gutted
   prune_list="$(git -C "$REPO" worktree prune --dry-run -v 2>&1)"
-  if [ -n "$prune_list" ]; then
-    echo "Registrations to prune (directory already gone):"
+  gutted="$(gutted_registrations)"
+  if [ -n "$gutted" ]; then
+    # git worktree prune would also drop these registrations, and a gutted tree's
+    # registration is the evidence of what happened: prune nothing at all.
+    n_gutted="$(printf '%s\n' "$gutted" | grep -c .)"
+    echo "prune skipped: $n_gutted gutted registration(s) still have a directory; pruning them is the owner's call:"
+    printf '%s\n' "$gutted" | sed 's/^/  /'
+    prune_list=""
+  elif [ -n "$prune_list" ]; then
+    echo "Registrations to prune (the directory is already gone; nothing else is touched):"
     printf '%s\n' "$prune_list" | sed 's/^/  /'
   else
     echo "No registrations to prune."
@@ -1217,12 +1562,74 @@ clean() {
   echo "cargo clean ran on $CLEANED target dir(s); about $(human "$CLEANED_KIB") was in them."
 
   if [ -n "$prune_list" ]; then
-    git -C "$REPO" worktree prune -v
+    # Re-check after the prompt: a tree may have been gutted while it waited.
+    if [ -n "$(gutted_registrations)" ]; then
+      echo "  prune skipped: a gutted registration appeared since the plan; pruning is the owner's call"
+    else
+      git -C "$REPO" worktree prune -v
+    fi
   fi
   read_disk
   [ -n "$disk_avail_kib" ] && echo "Disk now: $(human "$disk_avail_kib") free (${disk_pct_free}% free). Time Machine local snapshots may hold freed space for a while (docs/agent/WORKFLOW_ROLES.md)."
 }
 
+# --cap-check (personal-cfo-0rein.13): the worktree this is run from, and no
+# other. Read-only. Exit 0 under the cap, 1 over it and quiet, 2 over it with a
+# build running (or one that could not be ruled out).
+cap_check() {
+  local top trec tk tp d
+  top="$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null)" || die "--cap-check must be run inside a git worktree"
+  top="$(cd "$top" && pwd -P)"
+  W_PATH="$top"
+  W_TARGETS="$(find_targets "$top")"
+  measure_targets
+  echo "dev-hygiene --cap-check (read-only) — $top"
+  if [ -z "$W_TARGETS" ]; then
+    echo "  no cargo target dir"
+  else
+    while IFS= read -r trec; do
+      [ -n "$trec" ] || continue
+      tk="${trec%%"$US"*}"; tp="${trec#*"$US"}"
+      echo "  $(human "$tk")  ${tp#"$top"/}"
+    done <<TSIZES
+$W_TSIZES
+TSIZES
+  fi
+  echo "  total $(human "$W_TARGET_KIB") against the cap of $(human "$CAP_KIB")"
+  if cargo_busy "$top"; then
+    echo "  cargo/rustc: a process is running in this worktree (or that could not be ruled out)"
+    W_BUSY=1
+  else
+    echo "  cargo/rustc: none running"
+  fi
+  if [ "$W_OVER" != 1 ]; then
+    echo "  Under the cap. Nothing to do."
+    return 0
+  fi
+  if [ "$W_BUSY" = 1 ]; then
+    echo "  OVER THE CAP, and a build is running: do not clean. Check again when it has finished."
+    return 2
+  fi
+  echo "  OVER THE CAP, and quiet. Clean your own target dirs (nothing else, never rm):"
+  while IFS= read -r tp; do
+    [ -n "$tp" ] || continue
+    d="$(dirname "$tp")"
+    echo "    cargo clean --manifest-path \"$d/Cargo.toml\" --target-dir \"$tp\""
+  done <<TARGETS
+$W_TARGETS
+TARGETS
+  echo "  This script did not clean anything."
+  return 1
+}
+
+if [ "$VERIFY" = 1 ]; then
+  verify_tree "$VERIFY_PATH"
+  exit $?
+fi
+if [ "$CAP_CHECK" = 1 ]; then
+  cap_check
+  exit $?
+fi
 case "$MODE" in
   report) report ;;
   clean) clean ;;

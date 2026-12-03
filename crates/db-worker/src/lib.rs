@@ -64,15 +64,19 @@ mod write_set_tests;
 pub use connectors::{ConnectorConnectionRow, ConnectorFeed, ConnectorLinkRow};
 mod commitments;
 mod debt;
+mod dedupe_reshape;
 mod forecast;
 mod forecast_actualize;
 mod forecast_backtest;
 mod forecast_events;
 mod forecast_overrides;
 mod forecast_persist;
+mod import_identity;
+mod import_identity_backfill;
 mod ingestion;
 mod jobs;
 pub mod logical_export;
+mod wal_guard;
 pub use jobs::{
     DurableJobView, JobStoreError, CONNECTOR_REFRESH_JOB_KIND, LOCK_RELEASING_JOB_KINDS,
 };
@@ -84,6 +88,7 @@ mod merchant_memory;
 mod migrations;
 mod money_inbox;
 mod projection;
+pub mod rebase;
 mod recurring_debt;
 mod recurring_detection;
 mod recurring_instances;
@@ -91,8 +96,21 @@ mod rekey;
 pub use rekey::{available_space, verify_rekeyed_copy, BlobRename};
 mod scenarios;
 mod schedule_sources;
+pub mod snapshot_install;
 mod spend_by_category;
 mod staged_import;
+pub mod sync_artifacts;
+pub mod sync_bootstrap;
+pub mod sync_bootstrap_artifacts;
+pub mod sync_enable;
+pub mod sync_genesis;
+pub mod sync_genesis_gap;
+pub mod sync_live_closure;
+pub mod sync_materialize;
+pub mod sync_produce;
+pub mod sync_receive;
+pub mod sync_references;
+pub mod sync_register;
 pub mod sync_state;
 
 pub use assumptions::{
@@ -103,6 +121,7 @@ pub use attachments::AttachmentMeta;
 pub use backup_history::{BackupHistoryEntry, BackupHistoryKind};
 pub use categories::CategoryView;
 pub use commitments::CommitmentView;
+pub use import_identity::{ImportIdentityClaim, ImportIdentityComponents};
 pub use money_inbox::MoneyInboxItem;
 pub use staged_import::StagedDecision;
 
@@ -117,7 +136,7 @@ pub const CURRENT_SCHEMA_VERSION: i64 = migrations::CURRENT_VERSION;
 /// same write-set hash from the same command, which is what lets a replica verify a write set.
 /// It is bumped by hand, in the same change, whenever a change makes `apply` write something
 /// different for an unchanged payload; a mismatch tells a client to update before it continues.
-pub const ENGINE_VERSION: &str = "dohflow-engine-2";
+pub const ENGINE_VERSION: &str = "dohflow-engine-5";
 pub use forecast::{
     AccountAvailability, AccountHistoryView, AccountSeriesView, CapabilityUnlock, CardCycleView,
     CardStatementForecastView, CardStatementHistoryView, CashAvailability, CashFlowHistory,
@@ -207,6 +226,9 @@ pub enum WorkerState {
     Healthy,
     /// A backup restore is in progress; writes are refused.
     RestoringBackup,
+    /// A rebase swap has begun (personal-cfo-bxsbz.7): every operation is refused until the swap
+    /// finishes, rolls back, or the vault is closed and recovered.
+    Swapping,
     /// A writer panic left the worker in an unknown state; writes are refused
     /// until recovery.
     CorruptNeedsRecovery,
@@ -796,6 +818,13 @@ pub enum WriteCommand {
         category_id: Option<CategoryId>,
         /// The person's "import anyway" override of a flagged row, recorded in the decision trail.
         forced: bool,
+        /// The cross-device identity the row claims (`personal-cfo-0g528.3`, ADR 0074 Addendum J
+        /// item 3), or `None` for a row without one (a LunchFlow row, or a row from before identity),
+        /// which keeps the path it always had. **Engine-version rule:** a command with an identity
+        /// applies under `dohflow-engine-5`: apply recomputes the id, binds it to the row, and
+        /// decides by what `import_identities` holds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<ImportIdentityClaim>,
     },
     /// Snooze a Money Inbox item until `until` (ADR 0014 §7, personal-cfo-ci71): a
     /// soft action recorded in `change_journal_entries` and re-applied to the read
@@ -1591,6 +1620,21 @@ pub enum DbError {
     /// (personal-cfo-g3m.20), so no connection was keyed.
     #[error("the encryption library did not finish starting up")]
     CipherUnavailable,
+    /// A `-wal` file beside the database was written with a page size this app never uses
+    /// (personal-cfo-5vto5, RUSTSEC-2026-0459). Nothing was opened and the file was not touched: a real
+    /// log can hold committed work that has not been checkpointed yet. The sizes are all that is
+    /// reported (no path crosses the boundary).
+    #[error(
+        "DohFlow did not open the vault. The write-ahead log reports a page size of \
+         {found_page_size} bytes, but the vault requires {expected_page_size} bytes per page. \
+         Neither file was changed or deleted."
+    )]
+    WalHeaderMismatch {
+        /// The page size the file's header names.
+        found_page_size: u32,
+        /// The page size every vault uses.
+        expected_page_size: u32,
+    },
     /// The write-ahead log could not be fully truncated because a reader still holds the
     /// database open (`wal_checkpoint(TRUNCATE)` reported busy).
     #[error("the write-ahead log could not be fully checkpointed: a reader is still open")]
@@ -1616,6 +1660,21 @@ pub enum DbError {
     /// An existing vault does not match a proven supported migration layout.
     #[error("existing vault schema is unsupported or incomplete")]
     UnsupportedSchema,
+    /// A migration refused to run because Sync is armed on this vault (a `sync_base` or a
+    /// `sync_genesis` row exists): it writes class-1 rows outside a command, which no other device
+    /// would receive (ADR 0074 Addendum J item 7). The migration rolled back and the vault is at its
+    /// previous schema.
+    #[error("migration {version} is refused: {case}, so this vault cannot take a migration that writes shared rows outside a command")]
+    MigrationRefusedSyncArmed {
+        /// The migration that refused.
+        version: i64,
+        /// What armed the vault.
+        case: &'static str,
+    },
+    /// A batch that has committed rows was asked to be discarded: its committed decision and its
+    /// provenance links name the batch, so discarding it would leave them dangling.
+    #[error("a batch with committed rows cannot be discarded")]
+    BatchHasCommittedRows,
     /// The worker is not in a state that accepts writes.
     #[error("worker unavailable for writes: {0:?}")]
     WorkerUnavailable(WorkerState),
@@ -1646,6 +1705,15 @@ pub enum DbError {
         /// the verdict.
         site: &'static std::panic::Location<'static>,
     },
+    /// A rebase queued this command for the person's decision (personal-cfo-bxsbz.4, ADR 0074
+    /// decision 2): it was not applied, and an ordinary retry of it neither applies it nor
+    /// succeeds as a no-op. It is resolved by the choice the person makes, emitted as a new
+    /// command; the queued one stays as audit evidence.
+    #[error("this change is waiting for your decision after a sync")]
+    QueuedForDisposition {
+        /// The queued command.
+        command_id: Uuid,
+    },
     /// At most one bill is linked to a loan (personal-cfo-6wk.22): linking a second is refused
     /// and names the first so the user can unlink it. The Display text is fixed (bill names are
     /// user data and stay out of logs); the fields carry the name for the interface.
@@ -1674,6 +1742,11 @@ pub enum DbError {
     /// The referenced attachment id does not exist.
     #[error("attachment not found")]
     AttachmentNotFound,
+    /// A key rotation was refused because Sync is being enabled on this vault: the genesis is
+    /// persisted and not yet published, and a rotation re-addresses every attachment. Finish the
+    /// enable (or let it end) first; nothing was changed.
+    #[error("a key rotation cannot start while Sync is being enabled")]
+    RekeyRefusedGenesisInFlight,
     /// A replicated table's primary key would exceed the 256-byte limit of the canonical row
     /// encoding (vault-format.md C.1.5). The key is rejected, never truncated. The message
     /// names the table only, not the key.
@@ -1758,6 +1831,9 @@ struct Inner {
     /// The write set of the last command this writer applied (vault-format.md C.4). The
     /// operation-log write that stores it is a later part of personal-cfo-t2s4b.
     last_write_set: Option<write_set::WriteSet>,
+    /// How the NEXT command is applied by a rebase (personal-cfo-bxsbz.4); set and taken inside one
+    /// hold of the writer lock by [`rebase`], and `None` for every ordinary command.
+    rebase: Option<rebase::StepContext>,
 }
 
 impl Inner {
@@ -1777,7 +1853,20 @@ impl Inner {
 /// is dropped (lock zeroizes the DEK, ADR 0002).
 enum KeyMaterial {
     Passphrase(Zeroizing<String>),
-    Raw(Dek),
+    /// Shared so a rebase's scratch vault (personal-cfo-bxsbz.4) is keyed with the same DEK
+    /// without copying the key bytes; the key is scrubbed when the last holder drops.
+    Raw(std::sync::Arc<Dek>),
+}
+
+/// How [`DbWorker::bootstrap_with`] treats the vault it opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    /// An ordinary open or creation: a new vault is seeded, and the base image is reconciled.
+    Normal,
+    /// A rebase's scratch vault: a copy of the base image, which has no base image of its own.
+    Scratch,
+    /// A replica being born from a snapshot: its rows are installed, so nothing is seeded.
+    Replica,
 }
 
 /// The database worker. Cheap to share across threads behind an `Arc`.
@@ -1846,7 +1935,12 @@ impl DbWorker {
         } else {
             open_keyed_raw(&path, &dek)?
         };
-        Self::bootstrap(path, conn, KeyMaterial::Raw(dek), runner_lock)
+        Self::bootstrap(
+            path,
+            conn,
+            KeyMaterial::Raw(std::sync::Arc::new(dek)),
+            runner_lock,
+        )
     }
 
     /// Open an existing envelope-backed vault. Unlike creation, a missing DB
@@ -1883,7 +1977,12 @@ impl DbWorker {
             )));
         }
         let conn = open_existing_keyed_raw(&path, &dek)?;
-        Self::bootstrap(path, conn, KeyMaterial::Raw(dek), lease.file)
+        Self::bootstrap(
+            path,
+            conn,
+            KeyMaterial::Raw(std::sync::Arc::new(dek)),
+            lease.file,
+        )
     }
 
     /// Close this worker (its connections, and its key is zeroized) and keep the vault's lock:
@@ -1967,13 +2066,59 @@ impl DbWorker {
     /// after a vault exists ships as a migration, never as a new check on open.
     fn bootstrap(
         path: PathBuf,
-        mut conn: Connection,
+        conn: Connection,
         key: KeyMaterial,
         runner_lock: File,
     ) -> Result<Self, DbError> {
+        Self::bootstrap_with(path, conn, key, runner_lock, OpenMode::Normal)
+    }
+
+    /// [`DbWorker::bootstrap`] for a rebase's scratch vault (personal-cfo-bxsbz.4): a copy of the
+    /// base image has no base image of its own, so the open does not reconcile one.
+    fn bootstrap_scratch(
+        path: PathBuf,
+        conn: Connection,
+        key: KeyMaterial,
+        runner_lock: File,
+    ) -> Result<Self, DbError> {
+        Self::bootstrap_with(path, conn, key, runner_lock, OpenMode::Scratch)
+    }
+
+    /// [`DbWorker::bootstrap`] for the vault of a replica being born from a snapshot
+    /// (`personal-cfo-1cltt.5`): the snapshot's rows, identity included, are already installed, so
+    /// no seed is written, and a database with no identity is refused rather than given one.
+    pub(crate) fn bootstrap_replica_vault(
+        path: PathBuf,
+        conn: Connection,
+        key: KeyMaterial,
+        runner_lock: File,
+    ) -> Result<Self, DbError> {
+        Self::bootstrap_with(path, conn, key, runner_lock, OpenMode::Replica)
+    }
+
+    fn bootstrap_with(
+        path: PathBuf,
+        mut conn: Connection,
+        key: KeyMaterial,
+        runner_lock: File,
+        mode: OpenMode,
+    ) -> Result<Self, DbError> {
+        let reconcile_base = mode != OpenMode::Scratch;
         migrations::run_migrations(&mut conn)?;
         let node_id = ensure_node_id(&conn)?;
-        create_vault_rows_if_new(&mut conn)?;
+        if mode == OpenMode::Replica {
+            let has_identity: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM vault_metadata WHERE singleton = 1)",
+                [],
+                |r| r.get(0),
+            )?;
+            if !has_identity {
+                return Err(DbError::UnsupportedSchema);
+            }
+            advance_schema_stamp(&conn, migrations::CURRENT_VERSION)?;
+        } else {
+            create_vault_rows_if_new(&mut conn)?;
+        }
         // The write-set capture (vault-format.md C.1.5): temp triggers on the writer
         // connection, installed after the migrations and the seed writes so neither is captured.
         write_set::install(&conn)?;
@@ -1984,6 +2129,7 @@ impl DbWorker {
                 state: WorkerState::Healthy,
                 last_hlc,
                 last_write_set: None,
+                rebase: None,
             }),
             runner_gate: Mutex::new(()),
             base_gate: Mutex::new(()),
@@ -1997,7 +2143,9 @@ impl DbWorker {
         // A base image the vault cannot vouch for is recorded as lost (bxsbz.3). A failure here
         // never blocks the unlock: `base_image_status` re-checks the file on every read, so the
         // recorded state only has to catch up on a later open.
-        let _ = worker.reconcile_base_image();
+        if reconcile_base {
+            let _ = worker.reconcile_base_image();
+        }
         Ok(worker)
     }
 
@@ -2077,6 +2225,37 @@ impl DbWorker {
         } else {
             Err(DbError::CheckpointBusy)
         }
+    }
+
+    /// Run `f` in one transaction on the writer connection, under the writer lock, and commit it if
+    /// `f` returns `Ok`. This is how the device-local Sync state (`sync_register`, `sync_genesis`)
+    /// is read and written: under the same lock as every other write, so a backup restore rolls it
+    /// back with the vault, which is what the independent witness detects. A closure that needs the
+    /// transaction of a command (the register advance beside the operation-log row) takes it from
+    /// that command's own transaction instead.
+    ///
+    /// `f` runs while the writer lock is held, so it must not call another method of this worker
+    /// that takes the lock (`vault_id`, a dispatch): read what it needs first.
+    ///
+    /// # Errors
+    /// `f`'s error (the transaction is rolled back), or [`DbError::WorkerUnavailable`] /
+    /// [`DbError::Sqlite`] as `E` when the worker is not healthy or the transaction cannot start or
+    /// commit.
+    pub fn write_sync_state<R, E: From<DbError>>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let guard = self.lock();
+        if guard.state != WorkerState::Healthy {
+            return Err(DbError::WorkerUnavailable(guard.state).into());
+        }
+        let tx = guard
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| E::from(DbError::from(e)))?;
+        let out = f(&tx)?;
+        tx.commit().map_err(|e| E::from(DbError::from(e)))?;
+        Ok(out)
     }
 
     /// Run `PRAGMA integrity_check` on the vault at `path` with `dek`, **before** the worker is
@@ -3193,6 +3372,56 @@ impl DbWorker {
         Ok(id)
     }
 
+    /// Remove the blob files that nothing names (D7): no `attachments` row and no staged mapping.
+    /// They are the ciphertext of a blob whose key was never committed, left by a crash between
+    /// writing the file and recording the row. Called once when a vault unlocks, after rotation
+    /// recovery. It takes the writer lock, so an import or materialization cannot be between its
+    /// file and its row. It does **nothing** while a swap or a rebase is in progress
+    /// ([`base_image::swap_or_rebase_in_progress`], the one shared predicate): the new-name blobs
+    /// of an interrupted rotation, and any blob that only a rebase's scratch vault, the base image
+    /// or the pre-rebase copy names, are not named by the database. It also keeps every blob that the
+    /// base image (`sync/base.db`, the rebase rollback target) names, read read-only, and removes
+    /// nothing if that image exists and cannot be read. Returns how many files it removed.
+    ///
+    /// # Errors
+    /// [`DbError`] if the worker is unavailable or a file cannot be read or removed.
+    pub fn sweep_orphan_blobs(&self) -> Result<usize, DbError> {
+        let dir = attachments::blobs_dir(&self.path);
+        let guard = self.lock();
+        if guard.state != WorkerState::Healthy {
+            return Err(DbError::WorkerUnavailable(guard.state));
+        }
+        let keep = self.blob_keep()?;
+        attachments::sweep_orphans(&dir, &guard.conn, &keep)
+    }
+
+    /// What keeps a blob besides the rows and stagings of this database (see
+    /// [`attachments::BlobKeep`]): a swap or a rebase in progress, and the blobs the base image
+    /// (the rollback target of a rebase, `bxsbz.7`) names. A blob that only the base image names (an
+    /// attachment deleted here after the base was taken) must survive. If the image exists and
+    /// cannot be read, the error stops the removal: it fails closed. The caller holds the writer lock.
+    pub(crate) fn blob_keep(&self) -> Result<attachments::BlobKeep, DbError> {
+        if base_image::swap_or_rebase_in_progress(&self.path) {
+            return Ok(attachments::BlobKeep {
+                hold_all: true,
+                ..attachments::BlobKeep::default()
+            });
+        }
+        let base = base_image::base_image_path(&self.path);
+        let image = if base.exists() {
+            let image = self
+                .key
+                .open_image(&base, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            attachments::names_in_image(&image)?
+        } else {
+            std::collections::HashSet::new()
+        };
+        Ok(attachments::BlobKeep {
+            hold_all: false,
+            image,
+        })
+    }
+
     /// Link an imported attachment to a domain entity (many-to-many), bumping its
     /// reference count.
     ///
@@ -3289,9 +3518,10 @@ impl DbWorker {
     }
 
     /// Remove one link from a domain entity to an attachment. When the **last**
-    /// link is removed the attachment is crypto-shredded: the metadata row (the
-    /// only wrapped content key) is deleted — making the blob permanently
-    /// undecryptable — and the file is then unlinked.
+    /// link is removed the attachment is crypto-shredded: the metadata row (its
+    /// wrapped content key) is deleted, and the file is unlinked once no other row or
+    /// staging, no base image and no swap or rebase still names it (two attachments
+    /// may share one blob, AC9: it is unreadable only when the last name is gone).
     ///
     /// # Errors
     /// [`DbError`] if the worker is unavailable or a write fails.
@@ -3317,17 +3547,29 @@ impl DbWorker {
         tx.commit()?;
         // After the row (and its wrapped key) is gone the blob is already
         // undecryptable; unlink the ciphertext best-effort.
+        // The blob goes with the last row or staging that names it (and only if no swap, rebase or
+        // base image keeps it): checked after the commit, under the writer lock.
         if let Some(storage_id) = shredded_storage_id {
-            attachments::remove_blob(&dir, &storage_id)?;
+            let keep = self.blob_keep()?;
+            attachments::remove_if_unnamed(&dir, &guard.conn, &keep, &storage_id)?;
         }
         Ok(())
+    }
+
+    /// The raw DEK as a shared handle, for building another vault keyed like this one (the genesis
+    /// reconciliation's throwaway replica), or fail if the vault was opened in passphrase mode.
+    pub(crate) fn raw_dek(&self) -> Result<std::sync::Arc<Dek>, DbError> {
+        match &self.key {
+            KeyMaterial::Raw(dek) => Ok(std::sync::Arc::clone(dek)),
+            KeyMaterial::Passphrase(_) => Err(DbError::KeyUnavailable),
+        }
     }
 
     /// Borrow the raw DEK, or fail if the vault was opened in passphrase mode —
     /// attachments require the raw key (ADR 0002 / ADR 0023).
     fn dek(&self) -> Result<&Dek, DbError> {
         match &self.key {
-            KeyMaterial::Raw(dek) => Ok(dek),
+            KeyMaterial::Raw(dek) => Ok(dek.as_ref()),
             KeyMaterial::Passphrase(_) => Err(DbError::KeyUnavailable),
         }
     }
@@ -3368,6 +3610,22 @@ impl DbWorker {
     pub fn rebuild_transaction_display(&self) -> Result<u64, DbError> {
         let mut conn = self.read_connection()?;
         projection::rebuild(&mut conn)
+    }
+
+    /// Rebuild every class-2 read model that has a full-rebuild entry point (the commitments, the
+    /// Money Inbox, the recurring instances and the transaction display) from class-1 state, in
+    /// that order. No rebuild reads the operation log to decide which rows exist, so this is the
+    /// one definition for an origin, a rebase, and a replica's bootstrap (ADR 0074 section 5,
+    /// personal-cfo-1cltt.8). Each model's cursor is set to this device's own `MAX(op_seq)`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if a rebuild fails.
+    pub(crate) fn rebuild_class_2(&self) -> Result<(), DbError> {
+        self.rebuild_commitments()?;
+        self.rebuild_money_inbox()?;
+        self.rebuild_recurring_instances()?;
+        self.rebuild_transaction_display()?;
+        Ok(())
     }
 
     /// Incrementally project new operations into the transaction-display read
@@ -3591,9 +3849,36 @@ impl DbWorker {
     /// restore, not an accidental duplicate (feedback 2026-07-03). Skipped rows
     /// keep nothing counted. ADR 0008 §5 addendum.
     pub fn batch_with_fingerprint(&self, fingerprint: &str) -> Result<Option<Uuid>, DbError> {
-        self.read_connection()?
-            .query_row(
-                "SELECT sb.id FROM source_batches sb
+        let conn = self.read_connection()?;
+        // The class-1 check, which every device holds: a file-row identity of this file whose
+        // transaction is still active (`personal-cfo-0g528.3`, ADR 0074 Addendum J item 6). A fallback
+        // fingerprint has no section-12 form and so no identity. A voided identity does not count
+        // here: a re-upload of an all-voided file keeps today's behavior until the restore question.
+        if let Ok(parsed) = core_ids::FileFingerprint::parse(fingerprint) {
+            let held: Option<Uuid> = conn
+                .query_row(
+                    "SELECT sr.source_batch_id
+                       FROM import_identities i
+                       JOIN ledger_transactions lt ON lt.id = i.transaction_id
+                       JOIN source_provenance_links pl
+                         ON pl.entity_type = 'ledger_transaction' AND pl.entity_id = lt.id
+                        AND pl.relationship = 'created_from'
+                       JOIN source_records sr ON sr.id = pl.source_record_id
+                      WHERE i.kind = 'file' AND i.file_fingerprint = ?1 AND lt.voided_at IS NULL
+                      ORDER BY i.row_ordinal, i.identity_id
+                      LIMIT 1",
+                    [parsed.as_bytes().as_slice()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if held.is_some() {
+                return Ok(held);
+            }
+        }
+        // The local check, over the staging this device holds, beside it: a file whose rows are all
+        // flagged counts as already imported here, which no identity records.
+        conn.query_row(
+            "SELECT sb.id FROM source_batches sb
                   WHERE sb.file_fingerprint = ?1
                     AND sb.status IN ('committed', 'partially_committed')
                     AND (
@@ -3623,11 +3908,11 @@ impl DbWorker {
                       )
                     )
                   LIMIT 1",
-                params![fingerprint],
-                |r| r.get::<_, Uuid>(0),
-            )
-            .optional()
-            .map_err(DbError::from)
+            params![fingerprint],
+            |r| r.get::<_, Uuid>(0),
+        )
+        .optional()
+        .map_err(DbError::from)
     }
 
     /// Persist a parser run for `batch_id` from a [`ParserRunReport`]
@@ -4825,6 +5110,14 @@ impl DbWorker {
         // dedupes until its 30-day expiry instead of being rejected.
         validate_idempotency_key(&meta.idempotency_key)?;
 
+        // A command a rebase queued for the person's decision is neither replayed nor applied: a
+        // retry of it is told so (ADR 0074 decision 2). No memo exists for it by design.
+        if rebase::is_queued(&guard.conn, &meta.command_id)? {
+            return Err(DbError::QueuedForDisposition {
+                command_id: meta.command_id,
+            });
+        }
+
         let result = catch_unwind(AssertUnwindSafe(|| {
             apply_command(
                 &mut guard,
@@ -5066,6 +5359,8 @@ fn open_vault_connection(path: &Path, flags: OpenFlags) -> Result<Connection, Db
     if !ensure_cipher_ready() {
         return Err(DbError::CipherUnavailable);
     }
+    // Before SQLite sees the file: a sibling `-wal` with a different page size is refused untouched.
+    wal_guard::check_wal_header(path)?;
     Ok(Connection::open_with_flags(path, flags)?)
 }
 
@@ -5562,6 +5857,18 @@ const DEFAULT_KDF_PARALLELISM: i64 = 1;
 /// every open even after migrating cleanly (personal-cfo-4d8.27.1.3).
 /// Idempotent across re-opens. Returns the new vault's id and creation time when THIS call
 /// created the row, and `None` for an existing vault: the caller seeds only on `Some`.
+/// Advance the write-once stamp to the version we just migrated to. Only move it FORWARD.
+/// Existing-vault open refuses a higher stamp before bootstrap; this predicate also prevents
+/// accidental down-stamping by any future internal caller.
+fn advance_schema_stamp(conn: &Connection, schema_version: i64) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE vault_metadata SET schema_version = ?1
+         WHERE singleton = 1 AND schema_version < ?1",
+        params![schema_version],
+    )?;
+    Ok(())
+}
+
 fn ensure_vault_metadata(
     conn: &Connection,
     schema_version: i64,
@@ -5572,15 +5879,7 @@ fn ensure_vault_metadata(
         |r| r.get(0),
     )?;
     if exists {
-        // Advance the write-once stamp to the version we just migrated to. Only
-        // move it FORWARD. Existing-vault open refuses a higher stamp before
-        // bootstrap; this predicate also prevents accidental down-stamping by
-        // any future internal caller.
-        conn.execute(
-            "UPDATE vault_metadata SET schema_version = ?1
-             WHERE singleton = 1 AND schema_version < ?1",
-            params![schema_version],
-        )?;
+        advance_schema_stamp(conn, schema_version)?;
         return Ok(None);
     }
     let (vault_id, created_at) = FIXED_VAULT_IDENTITY
@@ -5596,23 +5895,7 @@ fn ensure_vault_metadata(
         |r| r.get(0),
     )?;
     if has_households {
-        conn.execute(
-            "INSERT INTO vault_metadata (
-                singleton, vault_id, schema_version, envelope_version,
-                kdf_algorithm, kdf_memory_kib, kdf_time_cost, kdf_parallelism,
-                manifest_pointer, created_at
-            ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
-            params![
-                vault_id,
-                schema_version,
-                VAULT_ENVELOPE_VERSION,
-                DEFAULT_KDF_ALGORITHM,
-                DEFAULT_KDF_MEMORY_KIB,
-                DEFAULT_KDF_TIME_COST,
-                DEFAULT_KDF_PARALLELISM,
-                created_at,
-            ],
-        )?;
+        insert_vault_metadata(conn, &vault_id, schema_version, &created_at)?;
         // The genesis seed of the household and its first member, from the vault's own id and
         // creation time (personal-cfo-339).
         households::seed(conn, &vault_id, DEFAULT_HOUSEHOLD_TIMEZONE, &created_at)?;
@@ -5637,6 +5920,35 @@ fn ensure_vault_metadata(
         )?;
     }
     Ok(Some((vault_id, created_at)))
+}
+
+/// Insert the `vault_metadata` row of a vault whose schema has `households` (version 61 on). The
+/// envelope and KDF fields describe THIS device's own envelope, never the origin's. Shared by the
+/// creation path above and the snapshot installer, so the two write the same row.
+pub(crate) fn insert_vault_metadata(
+    conn: &Connection,
+    vault_id: &Uuid,
+    schema_version: i64,
+    created_at: &str,
+) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT INTO vault_metadata (
+            singleton, vault_id, schema_version, envelope_version,
+            kdf_algorithm, kdf_memory_kib, kdf_time_cost, kdf_parallelism,
+            manifest_pointer, created_at
+        ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
+        params![
+            vault_id,
+            schema_version,
+            VAULT_ENVELOPE_VERSION,
+            DEFAULT_KDF_ALGORITHM,
+            DEFAULT_KDF_MEMORY_KIB,
+            DEFAULT_KDF_TIME_COST,
+            DEFAULT_KDF_PARALLELISM,
+            created_at,
+        ],
+    )?;
+    Ok(())
 }
 
 thread_local! {
@@ -6650,7 +6962,6 @@ const TXN_ROW_FROM: &str = "FROM ledger_postings lp
          JOIN ledger_transactions lt ON lt.id = lp.transaction_id
          JOIN ledger_accounts la ON la.id = lp.ledger_account_id
          JOIN accounts a ON a.ledger_account_id = la.id
-         JOIN operation_log ol ON ol.command_id = lt.operation_id
          LEFT JOIN transaction_details td ON td.transaction_id = lt.id
          LEFT JOIN transaction_categorizations tc ON tc.transaction_id = lt.id
          LEFT JOIN transaction_reviews tr ON tr.transaction_id = lt.id
@@ -6826,7 +7137,7 @@ fn read_recent_transactions(conn: &Connection, limit: u32) -> Result<Vec<Transac
     let sql = format!(
         "SELECT {TXN_ROW_COLUMNS} {TXN_ROW_FROM}
          WHERE lt.voided_at IS NULL
-         ORDER BY lt.occurred_at DESC, ol.op_seq DESC
+         ORDER BY lt.occurred_at DESC, lt.operation_id DESC, lt.id DESC, a.id DESC
          LIMIT ?1"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -6849,7 +7160,7 @@ fn read_transactions_by_ids(
         let sql = format!(
             "SELECT {TXN_ROW_COLUMNS} {TXN_ROW_FROM}
              WHERE lt.voided_at IS NULL AND lt.id IN ({placeholders})
-             ORDER BY lt.occurred_at DESC, ol.op_seq DESC"
+             ORDER BY lt.occurred_at DESC, lt.operation_id DESC, lt.id DESC, a.id DESC"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), read_txn_row_tuple)?;
@@ -6860,8 +7171,12 @@ fn read_transactions_by_ids(
     Ok(out)
 }
 
-/// How a transaction page is ordered (personal-cfo-3fdd.1). Every order is total —
-/// ties break on the op-log sequence — so consecutive windows never overlap or skip.
+/// How a transaction page is ordered (personal-cfo-3fdd.1). Every order is total: ties break on
+/// the creating command's id (a UUIDv7, so command order), then the transaction id, then the
+/// account id. All are class-1 data, so every device, a replica included, orders the same rows the
+/// same way. The account id is last because a row is one user posting and a transfer has two, on
+/// different accounts: `(transaction id, account id)` is unique, so consecutive windows never
+/// overlap or skip (personal-cfo-1cltt.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TransactionSortOrder {
     /// Newest first (the default; the recent list's order).
@@ -6879,12 +7194,16 @@ impl TransactionSortOrder {
     /// The ORDER BY column list for this order (fixed strings, never user input).
     const fn order_by(self) -> &'static str {
         match self {
-            Self::NewestFirst => "lt.occurred_at DESC, ol.op_seq DESC",
-            Self::OldestFirst => "lt.occurred_at ASC, ol.op_seq ASC",
+            Self::NewestFirst => "lt.occurred_at DESC, lt.operation_id DESC, lt.id DESC, a.id DESC",
+            Self::OldestFirst => "lt.occurred_at ASC, lt.operation_id ASC, lt.id ASC, a.id ASC",
             // Amount orders keep newest-first between equal amounts, matching the
             // stable client-side sort they replace.
-            Self::AmountDesc => "lp.minor_units DESC, lt.occurred_at DESC, ol.op_seq DESC",
-            Self::AmountAsc => "lp.minor_units ASC, lt.occurred_at DESC, ol.op_seq DESC",
+            Self::AmountDesc => {
+                "lp.minor_units DESC, lt.occurred_at DESC, lt.operation_id DESC, lt.id DESC, a.id DESC"
+            }
+            Self::AmountAsc => {
+                "lp.minor_units ASC, lt.occurred_at DESC, lt.operation_id DESC, lt.id DESC, a.id DESC"
+            }
         }
     }
 }
@@ -7203,13 +7522,12 @@ fn read_duplicate_candidates(
                AND c.commit_status = 'committed'
                AND c.committed_transaction_id IS NOT NULL
              UNION
-             SELECT d.matched_entity_id
-             FROM dedupe_decisions d
-             WHERE d.staged_transaction_id = ?1 AND d.decision = 'flagged'
-               AND d.matched_entity_type = 'ledger_transaction'
-               AND d.matched_entity_id IS NOT NULL
+             SELECT s2.flag_matched_transaction_id
+             FROM staged_transactions s2
+             WHERE s2.id = ?1 AND s2.commit_status = 'flagged'
+               AND s2.flag_matched_transaction_id IS NOT NULL
          )
-         ORDER BY lt.occurred_at DESC, ol.op_seq DESC"
+         ORDER BY lt.occurred_at DESC, lt.operation_id DESC, lt.id DESC, a.id DESC"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([staged_transaction_id.as_uuid()], read_txn_row_tuple)?;
@@ -7648,6 +7966,8 @@ fn apply_command(
     // Before anything else: `apply` converts `issued_at` to a calendar instant, and a command
     // from another device may carry any i64 (apply::require_issued_at).
     apply::require_issued_at(meta)?;
+    // A rebase's step context applies to this one command (personal-cfo-bxsbz.4).
+    let step = inner.rebase.take();
     // Advance the HLC before borrowing the connection for the transaction.
     let hlc = inner.next_hlc();
     let tx = inner.conn.transaction()?;
@@ -8038,6 +8358,7 @@ fn apply_command(
             transaction_date,
             category_id,
             forced,
+            identity,
         } => apply::ingestion_cmds::apply_commit_imported_transaction(
             &tx,
             meta,
@@ -8052,6 +8373,7 @@ fn apply_command(
             transaction_date,
             category_id,
             forced,
+            identity,
         )?,
         WriteCommand::SnoozeInboxItem { item_id, until } => {
             apply::inbox::apply_snooze_inbox_item(&tx, meta, &mut ids, item_id, until)?
@@ -8376,16 +8698,26 @@ fn apply_command(
         | WriteCommand::SetBillAutopay { .. } => "accounts",
     };
     let affected_entities = affected_entities_json(entity_table, entity_id);
-    let sync_applied_base_seq = sync_state::applied_base_seq(&tx)?;
-    let sync_enabled = sync_applied_base_seq.is_some();
+    // Ordinarily the base is whatever `sync_base` says and Sync being enabled turns the outbox on.
+    // A rebase step states both itself: the base the row is applied on, and whether the command is
+    // an unpushed local one (re-applied) rather than a server envelope.
+    let (sync_applied_base_seq, sync_enabled, rebased_from) = match &step {
+        Some(step) => (step.applied_base_seq, step.record_outbox, step.rebased_from),
+        None => {
+            let base = sync_state::applied_base_seq(&tx)?;
+            (base, base.is_some(), None)
+        }
+    };
     let created_at = Utc::now().to_rfc3339();
     tx.execute(
         "INSERT INTO operation_log (
             command_id, correlation_id, causation_id, actor_type, actor_id,
             idempotency_key, operation_type, affected_entities, metadata, node_id,
             vault_schema_version, hlc_timestamp, created_at,
-            payload, payload_schema_version, write_set_hash, engine_version, applied_base_seq
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            payload, payload_schema_version, write_set_hash, engine_version, applied_base_seq,
+            rebased_from, issued_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+                  ?19, ?20)",
         params![
             meta.command_id,
             meta.correlation_id,
@@ -8405,6 +8737,8 @@ fn apply_command(
             write_set.hash.as_slice(),
             ENGINE_VERSION,
             sync_applied_base_seq,
+            rebased_from,
+            meta.issued_at.as_unix_micros(),
         ],
     )?;
     let op_seq = tx.last_insert_rowid();
@@ -8418,6 +8752,7 @@ fn apply_command(
             op_seq,
             &write_set.rows,
             &created_at,
+            meta.issued_at,
         )?;
     }
 

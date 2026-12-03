@@ -459,7 +459,7 @@ How to use it:
 | Focus returns to the trigger **before** focused content is hidden; a hidden body leaves keyboard and accessibility navigation while ordinary drafts survive | In `Disclosure` (focus returns before the hide; the body is `hidden` and `inert` and stays mounted); not provided elsewhere |
 | Errors, complete remedies and the one relevant action stay **outside** the hidden body; exactly one active retry; collapse never submits, discards drafts or cancels work | In `Disclosure` (`persistent` slot), which `SettingsSection` forwards once as its own `persistent` prop; no Settings section supplies one yet, so a card's error inside a collapsed section is still hidden (which is why every Settings section starts open) |
 | Destructive confirmations that are open, armed or irreversibly busy pin every ancestor open (focusable `aria-disabled` triggers); explicit Cancel resets and returns focus without collapsing; a blocking key rotation makes the rest of the app inert and cannot be dismissed | The rotation card (`settings/RotateKeyCard.tsx`) and the other destructive cards now sit inside Settings sections (`personal-cfo-4d8.39.1`), but no card calls `usePinDisclosures` yet (slice `personal-cfo-4d8.39.3`), so collapsing a section can still hide an armed confirmation; that is a known intermediate limit, and it is why every Settings section starts open |
-| Summaries reflect real data and never claim healthy or verified while loading or failed | `Disclosure` has a `summary` slot; the Settings sections supply one only where the page already holds the data (Backups, Comfort band, Auto-categorize, Connections, About; Vaults has none until its list read has a failure state, `personal-cfo-4d8.39.2`), built in `settings/settingsSummaries.ts` and omitted otherwise. A summary is omitted while its read has no data yet and after a refresh failed, even when an earlier read left data in the cache (`isSuccess`, or the hook's error string, gates each one) |
+| Summaries reflect real data and never claim healthy or verified while loading or failed | `Disclosure` has a `summary` slot; the Settings sections supply one only where the page already holds the data (Backups, Comfort band, Auto-categorize, Connections, Vaults, About; the Vaults line also needs its list read to be current, so `useVault().vaultsError` omits it, `personal-cfo-4d8.39.2`), built in `settings/settingsSummaries.ts` and omitted otherwise. A summary is omitted while its read has no data yet and after a refresh failed, even when an earlier read left data in the cache (`isSuccess`, or the hook's error string, gates each one) |
 | Respect reduced motion; announce a state change once; errors persist | `Disclosure`: the chevron respects reduced motion and the body does not animate; the state change is the native `aria-expanded` (no extra live region); the `persistent` slot keeps errors. Per screen elsewhere |
 
 ### 7.6 Compact layout (a narrow touch screen) (personal-cfo-i93n3.25)
@@ -502,6 +502,13 @@ on a desktop window, and a test proves each.
   grow about one eighth as fast as the text (4px at the default system size, about 8.5px at the
   largest), because Tailwind's rem spacing would otherwise triple with the type and leave a sliver of a
   column. Do not size anything that must stay a fixed physical size from spacing utilities.
+  The gutters nest (the screen, the card, a callout) and each grows a little with the type, so together
+  they can still leave a sliver of a column at the largest size. On the narrow card they shrink: `main`
+  is the `@container`, the screen's padding sits on an element inside it and drops to
+  `compact:@max-[15rem]:p-1`, and the card's header and content and any callout trim their horizontal
+  padding with `compact:@max-[15rem]:px-2`. A container query styles only the container's descendants,
+  never the container itself, so responsive padding never goes on the `@container` element. A
+  normal-size card and the desktop keep their gutters, and type and copy are never reduced to make room.
 - **Reflow, not clipping.** At the largest text size a row wraps and a control grows; meaning is never
   clipped, truncated to an ellipsis, or hidden. Prefer `min-h-*` and wrapping to a fixed `h-*` on
   anything that holds text (a form field that holds text takes `h-auto min-h-10` at its call site; the shared
@@ -512,6 +519,12 @@ on a desktop window, and a test proves each.
   container query (`compact:@max-[15rem]:flex-col` inside an `@container`), and prose takes
   `compact:@max-[15rem]:hyphens-auto` (only on the narrow card, so a normal-size card keeps whole words)
   so words break at syllables instead of mid-syllable.
+  A word breaks at a hyphen only with at least eight letters on each side
+  (`compact:@max-[15rem]:[-webkit-hyphenate-limit-before:8]` and
+  `compact:@max-[15rem]:[-webkit-hyphenate-limit-after:8]`; the iOS WebView honors this prefixed pair and
+  ignored the standard `hyphenate-limit-chars`), so words the copy depends on, such as "password", are not
+  hyphenated. `[overflow-wrap:anywhere]` stays the last resort, and it breaks only a word wider than the
+  whole line.
   The shared `Button` is `h-10 whitespace-nowrap`, so a button whose label can outgrow the column at that
   size takes `h-auto min-h-10 whitespace-normal [overflow-wrap:anywhere]` at its call site (`cn()` drops the
   primitive's `h-10` and `whitespace-nowrap`), with `compact:@max-[15rem]:px-1` inside an `@container` so a
