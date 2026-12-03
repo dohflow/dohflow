@@ -53,4 +53,16 @@ regexes = [
   '''c7c2f442f9197f13cd691a7ced1edf498d263a16fd0d0604091294e616fb9eb0''',
   '''f75ae1776bd89877011ef064c39cc9671060ab77e08dcc1afaab5c5e0a710f4c''',
   '''fc9bee5ab472d6afc355b6f6e943f0877b7bc3799b9e9e8836a106bc89e21f8c''',
+  # The frozen synthetic corpus written by the pre-7ie.22 RustCrypto generation
+  # (crates/vault-crypto/tests/fixtures/rustcrypto-old/corpus.json, personal-cfo-7ie.22).
+  # Every key and ciphertext in it is derived from patterned test seeds and is known-answer
+  # material, never a credential. Exact values only; the file is frozen (its hash is pinned
+  # in old_stack_corpus.rs), so this list changes only if the corpus is deliberately recaptured:
+  #   gitleaks detect --config .gitleaks.toml --no-banner
+  '''7ef3d704262f934ae8278b04af0a40784ec9c868c077cc14276867c7b1db63219a3fc9db8d8cd571a7f28dcce4c8e957''',
+  '''80dd5dec710ca0604a955766ac6b7aeac0dc11fc36b3b9205d52bb948fd82a8b''',
+  '''5b2a9a835cc15ee4a72905463d00c38ce0d816a9d7a245afddae2ef8e6521cc9''',
+  '''6d6a928b302404cb701dced41b39177bfc2e74d4a9766f651130d26cc2bfc4088e0615686ab12cd26cb8d5c8f0a075e066156d8d8106161504b9ae608fcf4fe9bdb475423edcb176fb92972198f1475326565fe476f2aad4366b49a2f43da1516366da3ba93b27d249dc0ea411''',
+  '''eaddd6f87ad0a515190423a978bf9d22a118b78b7a2c2d558b05e1d3e28f2c5a''',
+  '''851df39642cb82a5ae65a33d56fd6bd7f7f379f6778f836266ac0daffb4fe4dd''',
 ]
