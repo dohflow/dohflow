@@ -38,6 +38,15 @@ You are the primary implementation session. Read `AGENTS.md`,
 
 ## Gates
 
+**First, confirm the tree is whole.** macOS empties `/private/tmp` every night at 00:00 and
+can leave a worktree with its `.git` link or tracked files gone, and a gate over such a tree
+can pass with test files missing. Before the gates, in any scratch worktree older than today (all of
+`/private/tmp`, and the named root once a day has passed), run `scripts/dev-hygiene.sh --verify-tree <worktree path>`. Run the gates
+only on exit 0. On exit 1, recreate the worktree from the PR head (outside `/private/tmp` if
+it must outlive the day: `docs/agent/WORKFLOW_ROLES.md`, "Build-machine hygiene") and run
+them there. A gate run that crossed midnight in a `/private/tmp` tree is not evidence: rerun
+it. Never repair, prune or remove the gutted tree yourself.
+
 Run the subset that applies, and record the actual output.
 
 Rust:
