@@ -774,11 +774,13 @@ pub(crate) fn voided_identity_count(
     conn: &Connection,
     fingerprint: &FileFingerprint,
 ) -> rusqlite::Result<u32> {
-    let count = file_identities(conn, fingerprint)?
+    // Summed, not `.count()`: the apply clock ratchet reads a call named `count` as the clock-reading
+    // `forecast_actualize::count`.
+    let voided: usize = file_identities(conn, fingerprint)?
         .iter()
-        .filter(|identity| identity.voided)
-        .count();
-    Ok(u32::try_from(count).unwrap_or(u32::MAX))
+        .map(|identity| usize::from(identity.voided))
+        .sum();
+    Ok(u32::try_from(voided).unwrap_or(u32::MAX))
 }
 
 /// A file's fingerprint in the form a batch stores (`sha256:` and 64 lowercase hex digits).
