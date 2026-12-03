@@ -203,7 +203,8 @@ fn happy_path_polls_at_the_service_interval_and_returns_the_session_once() {
         pending(2000),
         complete("sess-secret-1"),
     ]);
-    assert_eq!(flow.code().expose(), "482913");
+    assert_eq!(flow.code().unwrap().expose(), "482913");
+    assert!(flow.holds_secrets());
     assert_eq!(flow.expires_at_ms(), EXPIRES_MS);
     assert_eq!(flow.give_up_at_ms(), EXPIRES_MS + GRACE_MS);
 
@@ -330,7 +331,7 @@ fn stop_is_local_only_and_a_restart_mints_a_new_link() {
         complete("sess-2"),
     ]);
     let mut second = SignInFlow::begin(&client, "person@example.test").unwrap();
-    assert_eq!(second.code().expose(), "222222");
+    assert_eq!(second.code().unwrap().expose(), "222222");
     let (_, last) = drive(&client, &mut second, &clock);
     assert!(matches!(last, Progress::Complete(_)));
     let seen = fake.seen();
@@ -477,6 +478,73 @@ fn the_service_interval_is_clamped_and_can_change_between_polls() {
     assert_eq!(ms(wait_of(&flow.poll(&client, &clock))), 3000);
     assert_eq!(ms(wait_of(&flow.poll(&client, &clock))), 5000);
     assert_eq!(ms(wait_of(&flow.poll(&client, &clock))), 5000);
+}
+
+#[test]
+fn a_finished_stopped_or_dead_flow_holds_no_secret_and_shows_no_code() {
+    // Stopped, completed, and every dead link: the token and the code are gone.
+    let (client, _fake, mut stopped) =
+        start(vec![begin_answer("pt", "111111", 2000), pending(2000)]);
+    let clock = FakeClock::at(T0);
+    assert!(matches!(
+        stopped.poll(&client, &clock),
+        Progress::Pending { .. }
+    ));
+    assert!(stopped.holds_secrets() && stopped.code().is_some());
+    stopped.stop();
+    assert!(!stopped.holds_secrets());
+    assert!(stopped.code().is_none(), "a stopped flow shows no code");
+
+    let (client, _fake, mut done) =
+        start(vec![begin_answer("pt", "111111", 2000), complete("sess")]);
+    assert!(matches!(done.poll(&client, &clock), Progress::Complete(_)));
+    assert!(!done.holds_secrets() && done.code().is_none());
+
+    for code in [
+        "LinkExpired",
+        "LinkBurned",
+        "LinkUsed",
+        "LinkInvalid",
+        "Other",
+    ] {
+        let (client, _fake, mut dead) =
+            start(vec![begin_answer("pt", "111111", 2000), refused(code)]);
+        assert!(matches!(dead.poll(&client, &clock), Progress::Ended(_)));
+        assert!(!dead.holds_secrets() && dead.code().is_none(), "{code}");
+    }
+
+    let (client, _fake, mut late) = start(vec![begin_answer("pt", "111111", 2000)]);
+    let after = FakeClock::at(EXPIRES_MS + GRACE_MS);
+    assert!(matches!(
+        late.poll(&client, &after),
+        Progress::Ended(Ending::TimedOut)
+    ));
+    assert!(!late.holds_secrets() && late.code().is_none());
+}
+
+#[test]
+fn a_lost_result_is_a_network_error_then_link_used_and_ends_as_used() {
+    // The poll that carried `complete` never got its answer back; the retry finds the link used.
+    let (client, fake, mut flow) = start(vec![
+        begin_answer("pt", "111111", 2000),
+        pending(2000),
+        network(), // the answer that carried the session is lost
+        refused("LinkUsed"),
+    ]);
+    let clock = FakeClock::at(T0);
+    let (waits, last) = drive(&client, &mut flow, &clock);
+    assert_eq!(
+        waits,
+        vec![2000, 2000],
+        "pending, then one offline wait of the plain interval"
+    );
+    assert!(matches!(last, Progress::Ended(Ending::Used)), "{last:?}");
+    assert!(!flow.holds_secrets());
+    assert_eq!(
+        fake.seen().len(),
+        4,
+        "begin and three polls; nothing after the end"
+    );
 }
 
 #[test]

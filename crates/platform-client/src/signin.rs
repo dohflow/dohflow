@@ -104,7 +104,7 @@ enum State {
 /// A magic link that was begun and is being polled.
 pub struct SignInFlow {
     poll_token: Option<Secret>,
-    code: Secret,
+    code: Option<Secret>,
     expires_at_ms: u64,
     interval_ms: u64,
     failures: u32,
@@ -140,7 +140,7 @@ impl SignInFlow {
         let expires_at_ms = parse_iso_utc_ms(&expires_at).ok_or(CallError::BadResponse)?;
         Ok(Self {
             poll_token: Some(poll_token),
-            code,
+            code: Some(code),
             expires_at_ms,
             interval_ms: clamp_interval(poll_interval_ms),
             failures: 0,
@@ -149,10 +149,17 @@ impl SignInFlow {
     }
 
     /// The code the person reads in the app and compares with the one in the email. It is never
-    /// sent anywhere.
+    /// sent anywhere. `None` once the flow is over, so a stopped or finished flow shows nothing.
     #[must_use]
-    pub fn code(&self) -> &Secret {
-        &self.code
+    pub fn code(&self) -> Option<&Secret> {
+        self.code.as_ref()
+    }
+
+    /// Whether the flow still holds the poll token or the on-screen code. `false` from the moment
+    /// it is over, however it ended.
+    #[must_use]
+    pub fn holds_secrets(&self) -> bool {
+        self.poll_token.is_some() || self.code.is_some()
     }
 
     /// When the link expires, in Unix milliseconds.
@@ -177,6 +184,7 @@ impl SignInFlow {
 
     fn over(&mut self, ending: Ending) {
         self.poll_token = None;
+        self.code = None;
         self.state = State::Over(ending);
     }
 
