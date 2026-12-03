@@ -121,7 +121,7 @@ pub use attachments::AttachmentMeta;
 pub use backup_history::{BackupHistoryEntry, BackupHistoryKind};
 pub use categories::CategoryView;
 pub use commitments::CommitmentView;
-pub use import_identity::{ImportIdentityClaim, ImportIdentityComponents};
+pub use import_identity::{ImportIdentityClaim, ImportIdentityComponents, RestoreAuthorization};
 pub use money_inbox::MoneyInboxItem;
 pub use staged_import::StagedDecision;
 
@@ -136,7 +136,7 @@ pub const CURRENT_SCHEMA_VERSION: i64 = migrations::CURRENT_VERSION;
 /// same write-set hash from the same command, which is what lets a replica verify a write set.
 /// It is bumped by hand, in the same change, whenever a change makes `apply` write something
 /// different for an unchanged payload; a mismatch tells a client to update before it continues.
-pub const ENGINE_VERSION: &str = "dohflow-engine-5";
+pub const ENGINE_VERSION: &str = "dohflow-engine-6";
 pub use forecast::{
     AccountAvailability, AccountHistoryView, AccountSeriesView, CapabilityUnlock, CardCycleView,
     CardStatementForecastView, CardStatementHistoryView, CashAvailability, CashFlowHistory,
@@ -825,6 +825,15 @@ pub enum WriteCommand {
         /// decides by what `import_identities` holds.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         identity: Option<ImportIdentityClaim>,
+        /// The restore question's answer this row commits under (`personal-cfo-0g528.3`, S3c part 1,
+        /// ADR 0074 Addendum J item 9(b)): set only on a row of a batch that claimed the question
+        /// (`ClaimImportAnyway`). When the row's identity exists and points at a voided transaction,
+        /// apply commits the row and replaces the identity's transaction **only if** the question is
+        /// resolved `import_anyway` at this generation for this row's own batch; otherwise it is a
+        /// no-op. `None` (the member is then absent from the payload) is exactly the engine-5 path.
+        /// **Engine-version rule:** a command with an authorization applies under `dohflow-engine-6`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorization: Option<RestoreAuthorization>,
     },
     /// Snooze a Money Inbox item until `until` (ADR 0014 §7, personal-cfo-ci71): a
     /// soft action recorded in `change_journal_entries` and re-applied to the read
@@ -1021,6 +1030,58 @@ pub enum WriteCommand {
         /// The value, in the form the writers already produce (the empty string clears the comfort
         /// band's upper edge).
         value: String,
+    },
+    /// Open the restore question of a file whose committed rows are all voided (`personal-cfo-0g528.3`,
+    /// ADR 0074 Addendum J item 5). Carries the file's fingerprint **only**: apply derives the question
+    /// id, acts only when the file has identities and none is active (and no interim active copy
+    /// stands), and computes the generation itself: 1 when there is no question, nothing while it is
+    /// pending, `stored + 1` when it is resolved (clearing `outcome`, `claimed_source_batch_id` and
+    /// `decided_at`). **Engine-version rule:** applies under `dohflow-engine-6`.
+    RaiseRestoreQuestion {
+        /// The file's content fingerprint, `sha256:` plus 64 lowercase hex characters.
+        file_fingerprint: String,
+    },
+    /// Restore a file's voided rows as fresh copies (`personal-cfo-0g528.3`, Addendum J item 5): a
+    /// no-op unless the question is pending at exactly `generation`. The originals stay voided.
+    /// `file_fingerprint` is carried because the question row names no file; apply derives the question
+    /// id from it and refuses a mismatch. **Engine-version rule:** `dohflow-engine-6`.
+    ConfirmRestore {
+        /// The question's id (a content id of the fingerprint), recomputed and checked by apply.
+        question_id: Uuid,
+        /// The file's content fingerprint.
+        file_fingerprint: String,
+        /// The generation answered.
+        generation: u32,
+    },
+    /// Dismiss a restore question (`personal-cfo-0g528.3`): a no-op unless it is pending at exactly
+    /// `generation`; the voided rows stay voided. **Engine-version rule:** `dohflow-engine-6`.
+    DismissRestore {
+        /// The question's id.
+        question_id: Uuid,
+        /// The generation answered.
+        generation: u32,
+    },
+    /// The third answer, "import this upload instead" (`personal-cfo-0g528.3`, Addendum J item 9): a
+    /// no-op unless the question is pending at exactly `generation`; then it resolves `import_anyway`
+    /// and records the claimant's batch. The batch is derived from `source_record_id` (a record of it,
+    /// so the artifact closure carries the batch ahead of the claim) and must carry the question's
+    /// fingerprint. **Engine-version rule:** `dohflow-engine-6`.
+    ClaimImportAnyway {
+        /// The question's id.
+        question_id: Uuid,
+        /// The generation answered.
+        generation: u32,
+        /// A source record (class 1b, by its logical id) of the claimant's batch.
+        source_record_id: SourceRecordId,
+    },
+    /// Point a file's identities at the active rows of a silent re-import (`personal-cfo-0g528.3`,
+    /// Addendum J item 7's "the identity points at the active one"): an identity on a voided row whose
+    /// ordinal has an active copy in a batch of the same fingerprint moves to the copy (the lowest
+    /// ledger id across batches), with the copy's own snapshot. Checks every condition itself;
+    /// idempotent. **Engine-version rule:** applies under `dohflow-engine-6`.
+    RepointImportIdentities {
+        /// The file's content fingerprint.
+        file_fingerprint: String,
     },
     /// Set the household's IANA timezone (`personal-cfo-g3m.8`, ADR 0021 section 1).
     /// It sets the calendar boundary of the forecast horizon, so it is a class-1 logical
@@ -1271,6 +1332,11 @@ impl WriteCommand {
             WriteCommand::MintMerchantAnchors { .. } => "mint_merchant_anchors",
             WriteCommand::ApplyMerchantMemory { .. } => "apply_merchant_memory",
             WriteCommand::SetUserSetting { .. } => "set_user_setting",
+            WriteCommand::RaiseRestoreQuestion { .. } => "raise_restore_question",
+            WriteCommand::ConfirmRestore { .. } => "confirm_restore",
+            WriteCommand::DismissRestore { .. } => "dismiss_restore",
+            WriteCommand::ClaimImportAnyway { .. } => "claim_import_anyway",
+            WriteCommand::RepointImportIdentities { .. } => "repoint_import_identities",
         }
     }
 }
@@ -8407,6 +8473,7 @@ fn apply_command(
             category_id,
             forced,
             identity,
+            authorization,
         } => apply::ingestion_cmds::apply_commit_imported_transaction(
             &tx,
             meta,
@@ -8422,6 +8489,7 @@ fn apply_command(
             category_id,
             forced,
             identity,
+            authorization,
         )?,
         WriteCommand::SnoozeInboxItem { item_id, until } => {
             apply::inbox::apply_snooze_inbox_item(&tx, meta, &mut ids, item_id, until)?
@@ -8631,6 +8699,40 @@ fn apply_command(
         WriteCommand::SetUserSetting { key, value } => {
             apply::settings_cmds::apply_set_user_setting(&tx, meta, key, value)?
         }
+        WriteCommand::RaiseRestoreQuestion { file_fingerprint } => {
+            apply::restore_question::apply_raise(&tx, meta, &ids, file_fingerprint)?
+        }
+        WriteCommand::ConfirmRestore {
+            question_id,
+            file_fingerprint,
+            generation,
+        } => apply::restore_question::apply_confirm(
+            &tx,
+            meta,
+            &ids,
+            *question_id,
+            file_fingerprint,
+            *generation,
+        )?,
+        WriteCommand::DismissRestore {
+            question_id,
+            generation,
+        } => apply::restore_question::apply_dismiss(&tx, meta, &ids, *question_id, *generation)?,
+        WriteCommand::ClaimImportAnyway {
+            question_id,
+            generation,
+            source_record_id,
+        } => apply::restore_question::apply_claim(
+            &tx,
+            meta,
+            &ids,
+            *question_id,
+            *generation,
+            source_record_id,
+        )?,
+        WriteCommand::RepointImportIdentities { file_fingerprint } => {
+            apply::restore_question::apply_repoint(&tx, meta, &ids, file_fingerprint)?
+        }
     };
 
     fault.maybe_panic(FaultPoint::AfterMutation);
@@ -8695,6 +8797,11 @@ fn apply_command(
         WriteCommand::MintMerchantAnchors { .. } => "merchant_identities",
         WriteCommand::ApplyMerchantMemory { .. } => "transaction_categorizations",
         WriteCommand::SetUserSetting { .. } => "settings",
+        WriteCommand::RaiseRestoreQuestion { .. }
+        | WriteCommand::ConfirmRestore { .. }
+        | WriteCommand::DismissRestore { .. }
+        | WriteCommand::ClaimImportAnyway { .. } => "import_dispositions",
+        WriteCommand::RepointImportIdentities { .. } => "import_identities",
         WriteCommand::CreateRecurringTransfer { .. }
         | WriteCommand::DeleteRecurringTransfer(_)
         | WriteCommand::ReinstateRecurringTransfer(_) => "recurring_transfers",
