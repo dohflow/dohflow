@@ -26,7 +26,14 @@ branch name, or a working tree is not a review.
 
 ## Review
 
-Check out the candidate SHA in your own worktree, then:
+Check out the candidate SHA in your own worktree. A worktree under `/private/tmp` is
+recreated for each review, and again for a re-review that crosses midnight (macOS empties
+`/private/tmp` at 00:00). A standing worktree outside `/tmp` is reused only after
+`git status --short` is empty and `HEAD` is confirmed to be the exact PR head. Before you
+run any gate in a worktree older than today, run
+`scripts/dev-hygiene.sh --verify-tree <worktree path>`; on a non-zero exit, recreate the
+worktree from the PR head and run the gates there (`docs/agent/WORKFLOW_ROLES.md`,
+"Build-machine hygiene"). Then:
 
 1. **Scope.** Does the diff match the bead, including its *out of scope*
    section? Flag unrelated changes.
