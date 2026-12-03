@@ -587,6 +587,7 @@ fn fixed_sequence(pair: &mut Pair) {
         category_id: None,
         forced,
         identity: None,
+        authorization: None,
     };
     pair.apply("import commit", import(false));
     pair.apply("import commit again (a no-op)", import(false));

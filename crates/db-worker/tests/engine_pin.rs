@@ -120,6 +120,7 @@ fn variant_pins() -> BTreeMap<String, (String, String)> {
         primary: Some(db_worker::households::primary_member_id(&Uuid::from_u128(
             VAULT_ID,
         ))),
+        vault: Some(Uuid::from_u128(VAULT_ID)),
         ..Runtime::default()
     };
     let mut by_name: BTreeMap<&str, WriteCommand> = samples().into_iter().collect();

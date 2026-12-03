@@ -127,6 +127,7 @@ The workspace: `core-money`, `core-ids`, `core-ledger`, `vault-crypto`,
 `db-worker`, `job-runtime`, `finance-kernel`, `forecast-engine`, `pay-schedule`,
 `categorization`, `observability`, `synthetic-data`,
 `platform-traits` / `platform-macos` / `platform-mock` (secret store and biometric traits),
+`platform-client` (the account-service client),
 `importers/{importer-core,csv-importer,ofx-importer}`,
 `connector-core`, `connectors/simplefin-adapter` (Rust), and `apps/desktop`
 (Tauri + React). 55 Architecture Decision Records under `docs/adr/` document

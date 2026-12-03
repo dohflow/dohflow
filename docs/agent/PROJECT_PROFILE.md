@@ -239,6 +239,7 @@ crates/
   platform-traits/        # SecretStore + BiometricAuth traits, typed errors, capability matrix, conformance suite; no platform code, no unsafe
   platform-macos/         # macOS impls: data-protection keychain only (typed failure when unentitled), LocalAuthentication; the only unsafe
   platform-mock/          # in-memory impls for tests; never linked into the app
+  platform-client/        # the one place the app builds requests to the account service (ADR 0066-A): pinned host, no override, Transport seam, secrets that print as nothing; no vault, kernel or Tauri dependency, and no unlock path may import it
   agent-runtime/
   connector-core/
 services/

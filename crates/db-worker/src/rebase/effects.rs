@@ -64,7 +64,12 @@ pub(crate) const fn effect_of(cmd: &WriteCommand) -> Class3Effect {
         W::DeleteConnectorConnection { .. } => Class3Effect::ScrubDeletedConnection,
         W::SetHouseholdTimezone { .. }
         | W::SetUserSetting { .. }
-        | W::CommitImportedTransaction { .. } => Class3Effect::SurvivesOverlay,
+        | W::CommitImportedTransaction { .. }
+        | W::RaiseRestoreQuestion { .. }
+        | W::ConfirmRestore { .. }
+        | W::DismissRestore { .. }
+        | W::ClaimImportAnyway { .. }
+        | W::RepointImportIdentities { .. } => Class3Effect::SurvivesOverlay,
         W::CommitStaged { .. } | W::SkipStaged { .. } => Class3Effect::DeferredStaging,
         W::CreateAccount { .. }
         | W::UpdateAccount { .. }
@@ -168,6 +173,11 @@ pub(crate) const CLASS3_APPLY_SITES: &[(&str, &str, Class3Effect)] = &[
     ),
     (
         "import_identity.rs",
+        "audit_events",
+        Class3Effect::SurvivesOverlay,
+    ),
+    (
+        "restore_question.rs",
         "audit_events",
         Class3Effect::SurvivesOverlay,
     ),
