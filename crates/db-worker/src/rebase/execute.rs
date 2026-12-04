@@ -62,6 +62,22 @@ impl OutboxEntryState {
     }
 }
 
+/// Whether the rebase plan skips the touched predicate for this command (ADR 0073 Addendum N): the
+/// five commands of the restore question, whose effect apply decides from the question or identity
+/// row of the base they land on, and a row commit that carries a restore authorization. Everything
+/// else, and anything not recognized, keeps the strict predicate.
+fn is_touch_exempt(cmd: &WriteCommand) -> bool {
+    match cmd {
+        WriteCommand::RaiseRestoreQuestion { .. }
+        | WriteCommand::ConfirmRestore { .. }
+        | WriteCommand::DismissRestore { .. }
+        | WriteCommand::ClaimImportAnyway { .. }
+        | WriteCommand::RepointImportIdentities { .. } => true,
+        WriteCommand::CommitImportedTransaction { authorization, .. } => authorization.is_some(),
+        _ => false,
+    }
+}
+
 /// An unpushed local command with everything needed to re-apply or queue it: the ids and write
 /// set the plan reads, its complete original metadata, and the payload exactly as it was recorded.
 #[derive(Debug, Clone)]
@@ -478,6 +494,7 @@ pub(super) fn read_local_commands_on(
                 correlation_id,
                 causation_id,
                 write_set_keys: decode_row_keys(&keys).ok_or_else(unreadable)?,
+                touch_exempt: is_touch_exempt(&cmd),
             },
             meta: CommandMeta {
                 command_id,
