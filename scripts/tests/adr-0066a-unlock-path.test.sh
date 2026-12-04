@@ -577,7 +577,7 @@ for body in 'app.emit(EVENT_NAME, 1)?;' 'app.emit(&name, 1)?;' 'app.emit(format!
   expect "a non-literal event name fails closed: $body" 1 "account/mod.rs:1: a named account module emits an event whose name is not a plain string literal" "$d"
 done
 fresh
-event_fixture "$d" '#[derive(Event)] pub struct Own;' 'fn emit(&self, handle: &H) {}' 'fn x() { let emit = 1; }' 'fn go(a: &A, app: &H, ev: &E) { ev.emit(app).ok(); ev.emit_to(app, "main").ok(); ev.emit_filter(app, f).ok(); E::emit(&ev, &app).ok(); Event::emit_to(&ev, &app, t).ok(); }'
+event_fixture "$d" '#[derive(Event)] pub struct Own { x: u8 }' 'fn emit(&self, handle: &H) {}' 'fn x() { let emit = 1; }' 'fn go(app: &H) { Own { x: 1 }.emit(app).ok(); Own { x: 2 }.emit_to(app, "main").ok(); Own { x: 3 }.emit_filter(app, f).ok(); Own::emit(&e, &app).ok(); Event::emit_to(&Own { x: 4 }, &app, t).ok(); }'
 expect "emit definitions and the typed forms (raw arity minus one) are not raw emits" 0 "ok" "$d"
 echo "an emit the scan cannot read fails closed (planning's X13 item 1)"
 for body in 'a.emit();' 'a.emit(app, 1, 2);' 'a.emit_to("main", "n", 1, 2);' 'a.emit_filter("n", 1, f, g);' 'a.emit_str(s);' 'a.emit_str(a, b, c);' 'a.emit_str_to("main", "n");' \
@@ -773,7 +773,7 @@ event_fixture "$d" 'use crate::events::ByHand;' 'fn go(app: &H) { ByHand.emit(ap
 expect "a hand-written Event outside is an event type too" 1 "account/mod.rs:1: names the event type 'ByHand'" "$d"
 fresh
 event_fixture "$d" 'fn go(app: &H, ev: crate::dep::Thing) { ev.emit(app).ok(); }'
-expect "a typed emit with no event type of the modules' own fails closed" 1 "account/mod.rs:1: a named account module sends a typed event but defines no event type of its own" "$d"
+expect "a typed emit of a type from elsewhere (a variable of unknown type) fails closed" 1 "account/mod.rs:1: a named account module sends a typed event whose receiver is not visibly" "$d"
 fresh
 outside_event "$d" '#[derive(Event)]' 'pub struct VaultLocked;'
 event_fixture "$d" '#[derive(Event)] pub struct AccountChanged { x: u8 }' 'fn go(app: &H) { AccountChanged { x: 1 }.emit(app).ok(); let lockedish = 1; }'
@@ -785,7 +785,7 @@ event_fixture "$d" '#[derive(Event)] pub struct AccountChanged;' 'fn go(app: &H)
 expect "control: an outside type name inside a longer identifier is another identifier" 0 "ok" "$d"
 fresh
 event_fixture "$d" 'fn go(app: &H, ev: crate::dep::Thing) { app.emit("account-other", 1).ok(); ev.emit(app).ok(); }'
-expect "a typed emit still needs an event type of the modules' own when a raw emit is also present" 1 "account/mod.rs:1: a named account module sends a typed event but defines no event type of its own" "$d"
+expect "a raw emit alongside does not excuse a typed emit of a type from elsewhere" 1 "account/mod.rs:1: a named account module sends a typed event whose receiver is not visibly" "$d"
 fresh
 printf '%s\n' 'pub fn notify(app: &H, name: &str, p: u8) { app.emit(name, p).ok(); }' > "$d/$DESK/ui_events.rs"
 event_fixture "$d" 'fn go(app: &H) { crate::ui_events::notify(app, "account-changed", 1); }'
@@ -867,6 +867,54 @@ expect "an account module that mentions the probe fails closed" 1 "account/mod.r
 fresh
 event_fixture "$d" 'fn go() { let isolation_probes = 1; let my_isolation_probe_2 = 2; }'
 expect "control: a longer identifier is not the probe" 0 "ok" "$d"
+echo "a typed emit must visibly start from an event type the named modules define (04c's Y3)"
+OWN='#[derive(Event)] pub struct Own { x: u8 }'
+for body in 'crate::events::make(7).emit(app).ok();' 'ev.emit(app).ok();' 'Own { x: 1 }.into_shared().emit(app).ok();' 'Own . new ( 1 ) . emit ( app ) . ok ( ) ;' 'Own::new(1).into_shared().emit(app).ok();' \
+            'make().emit(app).ok();' '(Own { x: 1 }).emit(app).ok();' 'Event::emit(&e, app).ok();' 'tauri_specta::Event::emit(&crate::events::make(), app).ok();' \
+            'Shared::emit(&e, app).ok();' 'crate::events::make(7).emit_to(app, "main").ok();' 'crate::events::make(7).emit_filter(app, f).ok();' 'let e = Own { x: 1 }; e.emit(app).ok();'; do
+  fresh
+  event_fixture "$d" "$OWN" "fn go(app: &H) { $body }"
+  expect "an event type of the modules' own is defined, and still: $body" 1 "account/mod.rs:2: a named account module sends a typed event whose receiver is not visibly" "$d"
+done
+fresh
+outside_event "$d" '#[derive(Event)]' 'pub enum Shared { Account(u8) }'
+event_fixture "$d" "$OWN" 'fn go(app: &H) { crate::events::make(7).emit(app).ok(); }'
+printf '%s\n' 'events.shared.listen(cb);' > "$d/$EV/backup/probe.ts"
+expect "Y3: an outside Shared returned by a factory and never named fails closed" 1 "account/mod.rs:2: a named account module sends a typed event whose receiver is not visibly" "$d"
+for body in 'Own { x: 1 }.emit(app).ok();' 'Own { x: f(1) }.emit(app).ok();' 'Own { x: g(h(2)) }.emit_to(app, "main").ok();' 'crate::own::Own { x: 1 }.emit(app).ok();' 'Own::new(1).emit(app).ok();' \
+            'Own::new(f(1), 2).emit(app).ok();' 'Own::<u8>::new(1).emit(app).ok();' 'Own::emit(&e, app).ok();' 'Event::emit(&Own { x: 1 }, app).ok();' 'tauri_specta::Event::emit(&Own::new(1), app).ok();' \
+            'Own::emit_to(&e, app, t).ok();' 'return Own { x: 1 }.emit(app).ok();' 'Own { x: 1 }
+        .emit(app).ok();' 'Own :: new ( 1 ) . emit ( app ) . ok ( ) ;'; do
+  fresh
+  event_fixture "$d" "$OWN" "fn go(app: &H) { $body }"
+  expect "control: a receiver that visibly starts with an own event type passes: $body" 0 "ok" "$d"
+done
+fresh
+event_fixture "$d" '#[derive(Event)] pub enum Own { Opened, Closed(u8) }' 'fn go(app: &H) { Own::Opened.emit(app).ok(); Own::Closed(2).emit(app).ok(); }'
+expect "control: an own enum's variants, unit or tuple, are visibly own" 0 "ok" "$d"
+fresh
+event_fixture "$d" '#[derive(Event)] pub enum Own { Opened }' 'fn go(app: &H) { Own::make_shared().emit(app).ok(); }'
+expect "a lowercase associated call that is not a constructor is still read as Own::fn(..) and passes" 0 "ok" "$d"
+fresh
+event_fixture "$d" "$OWN" 'fn go(app: &H) { Own::shared.emit(app).ok(); }'
+expect "a lowercase bare path after the own type is not a variant, and fails closed" 1 "account/mod.rs:2: a named account module sends a typed event whose receiver is not visibly" "$d"
+for body in 'Own { name: "}" }.emit(app).ok();' 'Own::new(")").emit(app).ok();' 'Own { name: "a\"}b" }.emit(app).ok();' 'Own::new("(", "[{").emit(app).ok();'; do
+  fresh
+  event_fixture "$d" "$OWN" "fn go(app: &H) { $body }"
+  expect "control: a bracket inside a string in an own receiver is read as a string: $body" 0 "ok" "$d"
+done
+echo "an injected initialization script is an eval too (04c's Y11)"
+for body in 'b.initialization_script(&format!("window.dispatchEvent(new CustomEvent(\"{}\"))", n));' 'WebviewWindowBuilder::initialization_script(b, js);' 'b.initialization_script_for_all_frames(js);' 'b.with_initialization_script(js);' 'b.set_initialization_script_later(js);'; do
+  fresh
+  event_fixture "$d" "fn go(b: B) { $body }"
+  expect "an initialization script from a named module fails closed: $body" 1 "account/mod.rs:1: a named account module evaluates script in a webview" "$d"
+  fresh
+  printf '%s\n' "fn go(b: B, js: &str) { $body }" > "$d/$DESK/backup_job.rs"
+  expect "...and outside the named modules when the script is not a plain literal: $body" 1 "backup_job.rs:1: evaluates a script that is not a plain string literal" "$d"
+done
+fresh
+printf '%s\n' 'fn go(b: B) { b.initialization_script("window.x = 1;"); WebviewWindowBuilder::initialization_script(b, "1"); b.initialization_script_for_all_frames("1"); }' > "$d/$DESK/backup_job.rs"
+expect "control: an initialization script that is a plain literal outside the named modules is fine" 0 "ok" "$d"
 echo "Rust outside the named modules"
 fresh
 event_fixture "$d" 'fn go(app: &H) { app.emit("account-changed", 1).ok(); }'

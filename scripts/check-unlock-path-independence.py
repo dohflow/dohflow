@@ -45,6 +45,11 @@ a rename cannot silently shrink the coverage. The platform-client crate itself i
 fenced off and is not scanned. This scan covers Rust; the frontend's account reads are fenced by
 the command-level independence test of AC5 and by the account UI's own tests.
 
+This is a REFERENCE fence, not a data-flow analysis: it fails any code that names account state
+where it must not, but it cannot see account data handed to an outside helper that then emits a fixed
+event or calls a fixed command. AC5's runtime test (an unlock with no account command ever called)
+is the behavioral guard for that, and no emitter allowlist is kept (planning's ruling on #380).
+
 Usage:
   python3 -I scripts/check-unlock-path-independence.py            # checks the repository
   python3 -I scripts/check-unlock-path-independence.py --root DIR # test mode: check this tree
@@ -511,7 +516,7 @@ USE_RENAME = re.compile(r"\b(\w+)\s+as\s+(\w+)")
 EVAL_EXEMPT = f"{DESKTOP}/isolation_probe.rs"
 PROBE_MODULE = re.compile(r"\bisolation_probe\b")
 PROBE_DEBUG_ONLY = re.compile(r"#\s*\[\s*cfg\s*\(\s*debug_assertions\s*\)\s*\]\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+isolation_probe\s*;")
-EVAL_CALL = re.compile(r"(?:\.|::)\s*eval\w*\s*(?:::\s*<[^>]*>\s*)?\(")
+EVAL_CALL = re.compile(r"(?:\.|::)\s*(?:eval\w*|\w*initialization_script\w*)\s*(?:::\s*<[^>]*>\s*)?\(")
 EVENT_NAME_ATTR = re.compile(r'\bevent_name\s*=\s*"((?:[^"\\]|\\.)*)"')
 STRING_LITERAL = re.compile(r'^"((?:[^"\\]|\\.)*)"$')
 
@@ -623,10 +628,137 @@ def attributed_items(code):
     return found
 
 
+def skip_group(text, i):
+    """The index just past the bracket group opened at `text[i]` (`(`, `[` or `{`); strings are skipped."""
+    depth, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def path_start(code, i):
+    """Where the `::`-separated identifier path ending at `i` begins (`i` itself when none ends there)."""
+    while True:
+        if i > 0 and code[i - 1] == ">":  # a turbofish `::<..>` just before belongs to the path
+            j, depth = i - 1, 0
+            while j >= 0:
+                if code[j] == ">":
+                    depth += 1
+                elif code[j] == "<":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j -= 1
+            if j < 0:
+                return i
+            i = j
+            while i > 0 and code[i - 1].isspace():
+                i -= 1
+            if i >= 2 and code[i - 2 : i] == "::":
+                i -= 2
+                while i > 0 and code[i - 1].isspace():
+                    i -= 1
+        j = i
+        while j > 0 and (code[j - 1].isalnum() or code[j - 1] == "_"):
+            j -= 1
+        if j == i:
+            return i
+        i = j
+        k = i
+        while k > 0 and code[k - 1].isspace():
+            k -= 1
+        if k >= 2 and code[k - 2 : k] == "::":
+            i = k - 2
+            while i > 0 and code[i - 1].isspace():
+                i -= 1
+            continue
+        return i
+
+
+def receiver_start(code, end):
+    """Where the receiver expression of the method call whose `.` is at `end` begins: a chain of
+    paths, calls and struct literals joined by `.`."""
+    i = end
+    while True:
+        while i > 0 and code[i - 1].isspace():
+            i -= 1
+        if i == 0:
+            return 0
+        c = code[i - 1]
+        if c in ")]}":
+            depth, j = 0, i - 1
+            while j >= 0:
+                if code[j] == '"':  # a string: back to its opening quote, brackets inside do not count
+                    j -= 1
+                    while j >= 0 and not (code[j] == '"' and (j == 0 or code[j - 1] != "\\")):
+                        j -= 1
+                elif code[j] in ")]}":
+                    depth += 1
+                elif code[j] in "([{":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j -= 1
+            if j < 0:
+                return i
+            k = j
+            while k > 0 and code[k - 1].isspace():
+                k -= 1
+            ps = path_start(code, k)  # the callee, or the struct literal's type
+            i = ps if ps < k else j
+        elif c.isalnum() or c == "_":
+            i = path_start(code, i)
+        else:
+            return i
+        k = i
+        while k > 0 and code[k - 1].isspace():
+            k -= 1
+        if k > 0 and code[k - 1] == ".":
+            i = k - 1
+            continue
+        return i
+
+
+def own_receiver(text, idents):
+    """Whether `text` is, to the eye, one of the named modules' own event types: `Own`, `Own { .. }`,
+    `Own::new(..)` or `Own::Variant` (optionally module-qualified), and nothing chained after."""
+    names = sorted(idents)
+    if not names:
+        return False
+    head = re.match(r"(?:\w+\s*::\s*)*?(?:" + "|".join(re.escape(n) for n in names) + r")\b", text.strip())
+    if not head:
+        return False
+    rest = text.strip()[head.end() :].strip()
+    if not rest:
+        return True
+    if rest[0] == "{":
+        return skip_group(rest, 0) == len(rest)
+    call = re.match(r"::\s*(?:<[^>]*>\s*::\s*)?\w+\s*(?:::\s*<[^>]*>\s*)?", rest)
+    if not call:
+        return False
+    after = rest[call.end() :]
+    if not after:
+        return rest[2:].strip()[:1].isupper()  # `Own::Variant`, not a call
+    return after[0] == "(" and skip_group(after, 0) == len(after)
+
+
 def emit_calls(code):
     """(offset, method, kind, detail) for every emit call in `code`: kind is `raw` (detail is the
     literal event name, or None when it is not a plain non-empty string literal), `typed` (a typed
-    event's own `emit(&handle)`), or `unreadable` (detail is the argument count)."""
+    event's own `emit(&handle)`; detail is how its receiver reads: ("method", receiver text) or
+    ("path", the path before `::emit`, the first argument)), or `unreadable` (detail is the argument
+    count)."""
     calls = []
     for m in EMIT_CALL.finditer(code):
         method = m.group(2)
@@ -637,10 +769,26 @@ def emit_calls(code):
             literal = STRING_LITERAL.match(args[index + shift])
             calls.append((m.start(), method, "raw", literal.group(1) if literal and literal.group(1) else None))
         elif typed_ok and len(args) == raw - 1 + shift:
-            calls.append((m.start(), method, "typed", None))
+            if shift:
+                prefix = code[path_start(code, m.start()) : m.start()].strip()
+                detail = ("path", prefix, args[0])
+            else:
+                detail = ("method", code[receiver_start(code, m.start()) : m.start()].strip())
+            calls.append((m.start(), method, "typed", detail))
         else:
             calls.append((m.start(), method, "unreadable", len(args)))
     return calls
+
+
+def typed_receiver_is_own(detail, idents):
+    """Whether a typed emit's receiver visibly starts with one of the named modules' event types."""
+    if detail[0] == "method":
+        return own_receiver(detail[1], idents)
+    _kind, prefix, first = detail
+    last = re.findall(r"\w+", prefix)[-1:]  # `Own::emit(&e, ..)` names the type in the path
+    if last and last[0] in idents:
+        return True
+    return own_receiver(re.sub(r"^&\s*(?:mut\s+)?", "", first.strip()), idents)  # `Event::emit(&Own { .. }, ..)`
 
 
 def account_event_names(named_rust, report):
@@ -664,7 +812,7 @@ def account_event_names(named_rust, report):
                 else:
                     fail(offset, "a named account module emits an event whose name is not a plain string literal (it cannot be fenced)")
             elif kind == "typed":
-                typed_sites.append((path, line_of(code, offset)))  # its type is checked once all are read
+                typed_sites.append((path, line_of(code, offset), detail))  # its type is checked once all are read
             else:
                 fail(offset, f"a named account module calls {method} with {detail} arguments, which is neither the raw nor the typed form (it cannot be fenced)")
         for m in EMIT_REFERENCE.finditer(code):
@@ -689,9 +837,9 @@ def account_event_names(named_rust, report):
             names.add(name)
             idents.add(ident)
             accessors.add(lower_camel(name))
-    if not idents:
-        for path, line in typed_sites:
-            report(path, line, "a named account module sends a typed event but defines no event type of its own (a type from elsewhere cannot be fenced)")
+    for path, line, detail in typed_sites:
+        if not typed_receiver_is_own(detail, idents):
+            report(path, line, "a named account module sends a typed event whose receiver is not visibly one of the modules' own event types (write `Own { .. }`, `Own` or `Own::new(..)` at the call; a variable or a call result cannot be fenced)")
     return sorted(names), sorted(idents), sorted(accessors)
 
 
