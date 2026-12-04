@@ -620,7 +620,8 @@ def matching_bracket(code, start):
 
 
 def attributed_items(code):
-    """(attribute text, kind, name, offset) for each struct, enum or union that has attributes."""
+    """(attribute text, kind, raw prefix, name, offset, name offset) for each struct, enum or union
+    that has attributes."""
     found, pos = [], 0
     for m in re.finditer(r"#\s*\[", code):
         if m.start() < pos:
@@ -636,7 +637,7 @@ def attributed_items(code):
         item = ITEM.match(code, re.compile(r"\s*").match(code, end).end())
         pos = end
         if item:
-            found.append(("".join(attrs), item.group(1), item.group(2), item.group(3), m.start()))
+            found.append(("".join(attrs), item.group(1), item.group(2), item.group(3), m.start(), item.start(3)))
     return found
 
 
@@ -743,25 +744,77 @@ def receiver_start(code, end):
         return i
 
 
-def qualifier_ok(qualifier):
-    """A path qualifier before an own event type: none, or one rooted in this crate, so that a
-    dependency's type of the same name is not taken for the module's own."""
+# The module tree the named Rust modules live in: `crate::account` (and, as a file in the ipc tree,
+# `crate::ipc::account_commands`, which only ever names its own types bare or through `crate::account`).
+ACCOUNT_TREE = ("account",)
+
+
+def module_path(path):
+    """The crate module path of a desktop source file, read from its file path: `account/mod.rs` is
+    ("account",), `account/x.rs` and `account/x/mod.rs` are ("account", "x"), `ipc/account_commands.rs`
+    is ("ipc", "account_commands"). None for a file that is not desktop source. Inline `mod` blocks
+    are ignored, which only resolves a path higher than the real module, so what the scan accepts is
+    a prefix of the real target."""
+    prefix = DESKTOP + "/"
+    if not path.startswith(prefix) or not path.endswith(".rs"):
+        return None
+    parts = path[len(prefix) : -3].split("/")
+    if parts[-1] == "mod":
+        parts.pop()
+    return tuple(parts)
+
+
+def leads_into_account(segments, mp):
+    """Whether the path `segments` (identifiers; a leading `::` is the segment "::"), written in a file
+    whose module path is `mp`, resolves lexically to somewhere inside `crate::account`. A path that is
+    not rooted at `crate`, `self` or `super` (a dependency, or a relative name) does not; a `self`,
+    `super` or `crate` after the head never does."""
+    if not segments or mp is None:
+        return False
+    head, rest = segments[0], list(segments[1:])
+    if head == "crate":
+        absolute = rest
+    elif head in ("self", "super"):
+        absolute = list(mp)
+        if head == "super":
+            if not absolute:
+                return False
+            absolute.pop()
+            while rest and rest[0] == "super":
+                if not absolute:
+                    return False
+                absolute.pop()
+                rest.pop(0)
+        absolute += rest
+    else:
+        return False
+    if any(seg in ("self", "super", "crate", "::") for seg in absolute):
+        return False
+    return tuple(absolute[: len(ACCOUNT_TREE)]) == ACCOUNT_TREE
+
+
+def qualifier_ok(qualifier, mp):
+    """A path qualifier before an own event type: none, or one that leads into the named account
+    modules (so a re-export outside them, or a dependency's same-named type, is not taken for the
+    module's own)."""
     qualifier = qualifier.strip()
-    return qualifier == "" or re.match(r"(?:crate|self|super)\s*::", qualifier) is not None
+    return qualifier == "" or leads_into_account(tuple(re.findall(r"\w+", qualifier)), mp)
 
 
-def own_receiver(text, idents):
+def own_receiver(text, idents, mp, units):
     """Whether `text` is, to the eye, one of the named modules' own event types: `Own`, `Own { .. }`,
-    `Own::new(..)` or `Own::Variant` (optionally module-qualified), and nothing chained after."""
+    `Own::new(..)` or `Own::Variant` (optionally qualified by a path into the named modules), and
+    nothing chained after. A bare `Own` must be a unit struct: Rust resolves an identifier pattern that
+    names a unit struct as that struct, so no `let`, parameter or `if let` binding can shadow it."""
     names = sorted(idents)
     if not names:
         return False
-    head = re.match(r"((?:\w+\s*::\s*)*?)(?:" + "|".join(re.escape(n) for n in names) + r")\b", text.strip())
-    if not head or not qualifier_ok(head.group(1)):
+    head = re.match(r"((?:\w+\s*::\s*)*?)(" + "|".join(re.escape(n) for n in names) + r")\b", text.strip())
+    if not head or not qualifier_ok(head.group(1), mp):
         return False
     rest = text.strip()[head.end() :].strip()
     if not rest:
-        return True
+        return head.group(2) in units
     if rest[0] == "{":
         return skip_group(rest, 0) == len(rest)
     call = re.match(r"::\s*(?:<[^>]*>\s*::\s*)?\w+\s*(?:::\s*<[^>]*>\s*)?", rest)
@@ -803,16 +856,16 @@ def emit_calls(code):
     return calls
 
 
-def typed_receiver_is_own(detail, idents):
+def typed_receiver_is_own(detail, idents, mp, units):
     """Whether a typed emit's receiver visibly starts with one of the named modules' event types."""
     if detail[0] == "method":
-        return own_receiver(detail[1], idents)
+        return own_receiver(detail[1], idents, mp, units)
     _kind, prefix, first = detail
     if idents:  # `Own::emit(&e, ..)` names the type in the path
         named = re.fullmatch(r"((?:\w+\s*::\s*)*?)(?:" + "|".join(re.escape(n) for n in sorted(idents)) + r")\s*(?:::\s*<[^>]*>\s*)?", prefix)
-        if named and qualifier_ok(named.group(1)):
+        if named and qualifier_ok(named.group(1), mp):
             return True
-    return own_receiver(re.sub(r"^&\s*(?:mut\s+)?", "", first.strip()), idents)  # `Event::emit(&Own { .. }, ..)`
+    return own_receiver(re.sub(r"^&\s*(?:mut\s+)?", "", first.strip()), idents, mp, units)  # `Event::emit(&Own { .. }, ..)`
 
 
 def use_leaves(text, prefix=()):
@@ -871,9 +924,74 @@ def check_event_rebinding(shapes, idents, report):
                 line = line_of(code, m.start())
                 if name is None:
                     report(path, line, "a named account module has a use declaration the scan cannot read (it could rebind an event type of its own)")
-                elif segs[0] not in ("crate", "self", "super") and (name == "*" or name in idents):
+                elif (name == "*" or name in idents) and not leads_into_account(segs[:-1], module_path(path)):
                     what = "a glob import" if name == "*" else f"an import of {name!r}, an event type of its own,"
-                    report(path, line, f"a named account module has {what} from outside this crate (the name must stay bound to its derive; import from crate::, self:: or super::)")
+                    report(path, line, f"a named account module has {what} from outside the named account modules (the name must stay bound to its derive; import it by a crate::account path, or self:: or super:: staying inside it)")
+
+
+def angle_close(text, lt):
+    """The index of the `>` closing the generic list opened by the `<` at `text[lt]`, or -1; `->`
+    inside a bound is not a close."""
+    depth = 0
+    for k in range(lt, len(text)):
+        c = text[k]
+        if c in "<([{":
+            depth += 1
+        elif c == ">" and text[k - 1 : k] == "-":
+            continue
+        elif c in ">)]}":
+            depth -= 1
+            if depth == 0:
+                return k if c == ">" else -1
+    return -1
+
+
+GENERIC_LIST = re.compile(r"\b(?:fn|struct|enum|union|trait|type)\s+(?:r#)?\w+\s*<|\bimpl\s*<")
+SHADOW_ITEM = r"\b(mod|fn|const|static|trait|struct|enum|union|type)\s+(?:r#)?("
+INCLUDE_PATH = re.compile(r"#\s*\[[^\]]*\bpath\s*=|\binclude\s*!")
+
+
+def check_event_shadowing(shapes, idents, report):
+    """In a named module an own event identifier is declared only by its derive. It may not be a generic
+    parameter name (`fn go<Own: Event + Default>`, in the `<..>` list after `fn NAME`, `impl` or
+    `struct|enum|union|trait|type NAME`), and no other item may carry it (a `mod`, `fn`, `const`,
+    `static`, `trait`, another `struct|enum|union`, or a `type`): either would make `Own::new(..)` or
+    `Own::default()` mean something the scan cannot see."""
+    if not idents:
+        return
+    alt = "|".join(re.escape(n) for n in sorted(idents))
+    for path, code in shapes:
+        derive_at = {at for attrs, _k, _r, _i, _o, at in attributed_items(code) if DERIVES_EVENT.search(attrs)}
+        for m in re.finditer(SHADOW_ITEM + alt + r")\b", code):
+            if m.start(2) not in derive_at:
+                report(path, line_of(code, m.start()), f"a named account module declares {m.group(1)} {m.group(2)!r}, an event type of its own (the name is declared only by its derive)")
+        for m in GENERIC_LIST.finditer(code):
+            lt = m.end() - 1
+            gt = angle_close(code, lt)
+            if gt < 0:
+                continue
+            parts, depth, begin = [], 0, lt + 1
+            for k in range(lt + 1, gt):
+                c = code[k]
+                depth += c in "<([{"
+                if c == ">" and code[k - 1 : k] == "-":
+                    continue
+                depth -= c in ">)]}"
+                if c == "," and depth == 0:
+                    parts.append(code[begin:k])
+                    begin = k + 1
+            parts.append(code[begin:gt])
+            for part in parts:
+                name = re.match(r"\s*(?:const\s+)?(?:r#)?(\w+)", part)
+                if name and name.group(1) in idents:
+                    report(path, line_of(code, lt), f"a named account module has a generic parameter named {name.group(1)!r}, an event type of its own (the name is declared only by its derive)")
+
+
+def check_named_source_includes(shapes, report):
+    """`#[path = ..]` and `include!(..)` can make a module of the named tree an outside file."""
+    for path, code in shapes:
+        for m in INCLUDE_PATH.finditer(code):
+            report(path, line_of(code, m.start()), "a named account module uses #[path = ..] or include!(..) (it could make a named module an outside file)")
 
 
 def account_event_names(named_rust, report):
@@ -883,7 +1001,7 @@ def account_event_names(named_rust, report):
     type of the modules' own to derive it from, a script evaluated in a webview, and an `emit` that is
     passed around instead of called all fail closed, since each could carry account state past the
     fence."""
-    names, idents, accessors, typed_sites, shapes = set(), set(), set(), [], []
+    names, idents, accessors, typed_sites, shapes, units = set(), set(), set(), [], [], set()
     for path, text in named_rust:
         code = blank(text, keep_strings=True)
         shapes.append((path, blank(code, keep_strings=False)))
@@ -909,7 +1027,7 @@ def account_event_names(named_rust, report):
             fail(m.start(), "a named account module implements Event by hand (derive it so the event name can be fenced)")
         for m in RENAMED_EVENT_IMPORT.finditer(code):
             fail(m.start(), "a named account module renames Event on import (use its own name so a derive of it can be fenced)")
-        for attrs, _kind, raw_prefix, ident, offset in attributed_items(code):
+        for attrs, item_kind, raw_prefix, ident, offset, _at in attributed_items(code):
             if not DERIVES_EVENT.search(attrs):
                 continue
             renamed = EVENT_NAME_ATTR.search(attrs)
@@ -923,10 +1041,14 @@ def account_event_names(named_rust, report):
             names.add(name)
             idents.add(ident)
             accessors.add(lower_camel(name))
+            if item_kind == "struct" and re.search(r"\bstruct\s+" + re.escape(ident) + r"\s*;", code):
+                units.add(ident)
     for path, line, detail in typed_sites:
-        if not typed_receiver_is_own(detail, idents):
-            report(path, line, "a named account module sends a typed event whose receiver is not visibly one of the modules' own event types (write `Own { .. }`, `Own` or `Own::new(..)` at the call; a variable or a call result cannot be fenced)")
+        if not typed_receiver_is_own(detail, idents, module_path(path), units):
+            report(path, line, "a named account module sends a typed event whose receiver is not visibly one of the modules' own event types (write `Own { .. }`, a unit `Own` or `Own::new(..)` at the call, qualified only by a path into the named modules; a variable or a call result cannot be fenced)")
     check_event_rebinding(shapes, idents, report)
+    check_event_shadowing(shapes, idents, report)
+    check_named_source_includes(shapes, report)
     return sorted(names), sorted(idents), sorted(accessors)
 
 
@@ -940,7 +1062,7 @@ def event_types_outside(outside):
     alias, or a `use .. as ..` rename), to a fixed point."""
     members = set()
     for _path, code in outside:
-        for attrs, _kind, _raw, ident, _offset in attributed_items(code):
+        for attrs, _kind, _raw, ident, _offset, _at in attributed_items(code):
             if DERIVES_EVENT.search(attrs):
                 members.add(ident)
         members.update(m.group(1) for m in MANUAL_EVENT_TARGET.finditer(code))
@@ -1023,6 +1145,21 @@ def check_rust_event_strings(path, code, literals, report):
             report(path, line_of(code, m.start()), f"names the account event {name!r} outside the named account modules")
 
 
+def check_outside_event_idents(path, shape, idents, exempt, report):
+    """Desktop Rust outside the named modules may not name an own event identifier (read from the
+    string-blanked copy `shape`). An own name is bound only by its derive inside the named modules, and
+    a `pub use other_dep::X as Own`, a `type Own = ..` or a plain `pub use` outside them would let
+    `crate::reexp::Own { .. }.emit(..)` mean a dependency's type through a `crate::` qualifier the
+    receiver rule accepts. The one exception is a bare entry in `collect_events![ ]` / `collect_commands![ ]`."""
+    if not idents:
+        return
+    for m in mention_pattern(idents).finditer(shape):
+        line = line_text(shape, m.start())
+        if any(a <= m.start() < b for a, b in exempt) and REGISTRATION_TOKEN.match(line) and not TYPE_NAMES.search(line):
+            continue
+        report(path, line_of(shape, m.start()), f"names the event type {m.group(0)!r}, which is bound inside the named account modules (a re-export, alias or rename of it outside them could rebind it; register it as a bare path in collect_events![ ])")
+
+
 def check_broad(root, report):
     """Default-deny: account code only in the named account modules."""
     named_rust = []
@@ -1054,6 +1191,7 @@ def check_broad(root, report):
             check_ts_commands(path, code, command_names, report)
             check_ts_events(path, code, event_names, event_types, event_accessors, report)
         elif kind == "rust" and where == "desktop":
+            check_outside_event_idents(path, blank(code, keep_strings=False), event_types, registration_spans(code) if path == REGISTRATION_FILE else [], report)
             check_appstate_methods(path, code, report)
             check_rust_event_strings(path, code, event_names, report)
             check_desktop_emits(path, code, report)

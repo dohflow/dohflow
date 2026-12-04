@@ -546,6 +546,12 @@ event_fixture() {  # event_fixture DIR BODY...: a named module with this body, a
   local d="$1"; shift
   printf '%s\n' "$@" > "$d/$DESK/account/mod.rs"
 }
+named_file() {  # named_file DIR REL LINES...: another file in the desktop source tree (REL is under src-tauri/src)
+  local f="$1/$DESK/$2"
+  mkdir -p "$(dirname "$f")"
+  shift 2
+  printf '%s\n' "$@" > "$f"
+}
 for emit in 'app.emit("account-changed", 1).ok();' 'window.emit("account-changed", payload)?;' 'app.emit_to("main", "account-changed", 1)?;' \
             'Emitter::emit(&app, "account-changed", 1)?;' 'tauri::Emitter::emit(&app, "account-changed", 1)?;' 'app.emit_filter("account-changed", 1, |_| true)?;' \
             'app.emit_str("account-changed", "{}".into())?;' 'app.emit_str_to("main", "account-changed", "{}".into())?;' 'app.emit::<u8>("account-changed", 1)?;' \
@@ -881,7 +887,7 @@ outside_event "$d" '#[derive(Event)]' 'pub enum Shared { Account(u8) }'
 event_fixture "$d" "$OWN" 'fn go(app: &H) { crate::events::make(7).emit(app).ok(); }'
 printf '%s\n' 'events.shared.listen(cb);' > "$d/$EV/backup/probe.ts"
 expect "Y3: an outside Shared returned by a factory and never named fails closed" 1 "account/mod.rs:2: a named account module sends a typed event whose receiver is not visibly" "$d"
-for body in 'Own { x: 1 }.emit(app).ok();' 'Own { x: f(1) }.emit(app).ok();' 'Own { x: g(h(2)) }.emit_to(app, "main").ok();' 'crate::own::Own { x: 1 }.emit(app).ok();' 'Own::new(1).emit(app).ok();' \
+for body in 'Own { x: 1 }.emit(app).ok();' 'Own { x: f(1) }.emit(app).ok();' 'Own { x: g(h(2)) }.emit_to(app, "main").ok();' 'crate::account::own::Own { x: 1 }.emit(app).ok();' 'Own::new(1).emit(app).ok();' \
             'Own::new(f(1), 2).emit(app).ok();' 'Own::<u8>::new(1).emit(app).ok();' 'Own::emit(&e, app).ok();' 'Event::emit(&Own { x: 1 }, app).ok();' 'tauri_specta::Event::emit(&Own::new(1), app).ok();' \
             'Own::emit_to(&e, app, t).ok();' 'return Own { x: 1 }.emit(app).ok();' 'Own { x: 1 }
         .emit(app).ok();' 'Own :: new ( 1 ) . emit ( app ) . ok ( ) ;'; do
@@ -932,11 +938,44 @@ for body in 'other_dep::Own { x: 1 }.emit(app).ok();' 'other_dep::Own::new(1).em
   event_fixture "$d" "$OWN" "fn go(app: &H) { $body }"
   expect "a qualifier that is not crate::, self:: or super:: fails closed: $body" 1 "account/mod.rs:2: a named account module sends a typed event whose receiver is not visibly" "$d"
 done
-for body in 'crate::account::events::Own { x: 1 }.emit(app).ok();' 'self::Own::new(1).emit(app).ok();' 'super::Own { x: 1 }.emit(app).ok();' 'super::super::Own { x: 1 }.emit(app).ok();' \
-            'crate::Own::emit(&e, app).ok();' 'Event::emit(&crate::Own { x: 1 }, app).ok();' 'self::Own::<u8>::emit(&e, app).ok();'; do
+for body in 'crate::account::events::Own { x: 1 }.emit(app).ok();' 'self::Own::new(1).emit(app).ok();' 'crate::account::Own::emit(&e, app).ok();' \
+            'Event::emit(&crate::account::Own { x: 1 }, app).ok();' 'self::Own::<u8>::emit(&e, app).ok();' 'self::inner::Own { x: 1 }.emit(app).ok();'; do
   fresh
   event_fixture "$d" "$OWN" "fn go(app: &H) { $body }"
-  expect "control: a crate-rooted qualifier is this crate's own: $body" 0 "ok" "$d"
+  expect "control: a qualifier that leads into the named account modules is this tree's own: $body" 0 "ok" "$d"
+done
+for body in 'crate::Own::emit(&e, app).ok();' 'Event::emit(&crate::Own { x: 1 }, app).ok();' 'super::Own { x: 1 }.emit(app).ok();' 'super::super::Own { x: 1 }.emit(app).ok();' \
+            'crate::reexp::Own { x: 1 }.emit(app).ok();' 'crate::ipc::Own { x: 1 }.emit(app).ok();' 'crate::account::super::Own { x: 1 }.emit(app).ok();' 'self::super::Own { x: 1 }.emit(app).ok();' \
+            'Event::emit(&super::reexp::Own { x: 1 }, app).ok();' 'events::Own { x: 1 }.emit(app).ok();' 'crate::account::crate::Own { x: 1 }.emit(app).ok();'; do
+  fresh
+  event_fixture "$d" "$OWN" "fn go(app: &H) { $body }"
+  expect "a qualifier that leads out of the named account modules fails closed (planning's R6): $body" 1 "account/mod.rs:2: a named account module sends a typed event whose receiver is not visibly" "$d"
+done
+for body in 'super::Own { x: 1 }.emit(app).ok();' 'self::Own { x: 1 }.emit(app).ok();' 'crate::account::Own::emit(&e, app).ok();' 'Event::emit(&super::Own { x: 1 }, app).ok();'; do
+  fresh
+  event_fixture "$d" "$OWN"
+  named_file "$d" account/send.rs "fn go(app: &H) { $body }"
+  expect "control: super:: and self:: resolve from the file's own module path (account/send.rs): $body" 0 "ok" "$d"
+done
+for body in 'super::super::Own { x: 1 }.emit(app).ok();' 'super::super::reexp::Own { x: 1 }.emit(app).ok();'; do
+  fresh
+  event_fixture "$d" "$OWN"
+  named_file "$d" account/send.rs "fn go(app: &H) { $body }"
+  expect "...and super:: out of the account tree fails from account/send.rs: $body" 1 "account/send.rs:1: a named account module sends a typed event whose receiver is not visibly" "$d"
+done
+fresh
+event_fixture "$d" "$OWN"
+named_file "$d" account/x/mod.rs 'fn go(app: &H) { super::Own { x: 1 }.emit(app).ok(); }'
+expect "control: account/x/mod.rs is crate::account::x, so super:: is crate::account" 0 "ok" "$d"
+fresh
+event_fixture "$d" "$OWN"
+named_file "$d" ipc/account_commands.rs 'fn go(app: &H) { crate::account::Own { x: 1 }.emit(app).ok(); }'
+expect "control: ipc/account_commands.rs may reach an own type through crate::account" 0 "ok" "$d"
+for body in 'super::Own { x: 1 }.emit(app).ok();' 'self::Own { x: 1 }.emit(app).ok();' 'crate::ipc::account_commands::Own { x: 1 }.emit(app).ok();'; do
+  fresh
+  event_fixture "$d" "$OWN"
+  named_file "$d" ipc/account_commands.rs "fn go(app: &H) { $body }"
+  expect "...but nothing else from ipc/account_commands.rs does: $body" 1 "account_commands.rs:1: a named account module sends a typed event whose receiver is not visibly" "$d"
 done
 echo "an own event identifier has no binding but its derive (planning's R3)"
 for use in 'use other_dep::Notice as Own;' 'use other_dep::Own;' 'use other_dep::{Notice as Own};' 'use other_dep::{Foo, Notice as Own};' 'pub use other_dep::Own;' 'use other_dep::{nested::{Own}};' 'use ::other_dep::Own;' 'use {other_dep::Own};' 'use other_dep::{nested::{Foo, Own}};' 'use other_dep::Own::{self};' 'use other_dep::{Own::{self}, Foo};'; do
@@ -964,11 +1003,32 @@ expect "a use the scan cannot read fails closed, since it could rebind an own na
 fresh
 event_fixture "$d" "$OWN" 'let a = "use other_dep::*;"; let b = "type Own = x;"; let c = "use other_dep::Own;"; // use other_dep::*;' 'fn go(app: &H) { Own { x: 1 }.emit(app).ok(); }'
 expect "control: a use or type alias inside a string or a comment is not one" 0 "ok" "$d"
-for use in 'use crate::{a::{B, C}, d::E};' 'use std::{self};' 'use super::{events::{Own, Other}, helpers::*};' 'use other_dep::Foo::{self};' 'use other_dep::{Foo, };' 'use super::events::Own;' 'use super::*;' 'use crate::events::*;' 'use crate::events::{Own, Other};' 'use self::inner::Own;' 'use other_dep::Foo;' 'use other_dep::{Foo, Bar as Baz};' 'use other_dep::Notice as Alias;' 'use other_dep::Own as Renamed;' 'type Other = other_dep::Notice;'; do
+for use in 'use crate::{a::{B, C}, d::E};' 'use std::{self};' 'use other_dep::Foo::{self};' 'use other_dep::{Foo, };' 'use crate::account::events::Own;' 'use crate::account::*;' 'use crate::account::events::*;' \
+            'use crate::account::{events::Own, Other};' 'use self::inner::Own;' 'use self::*;' 'use other_dep::Foo;' 'use other_dep::{Foo, Bar as Baz};' 'use other_dep::Notice as Alias;' 'use other_dep::Own as Renamed;' 'type Other = other_dep::Notice;'; do
   fresh
   event_fixture "$d" "$OWN" "$use" 'fn go(app: &H) { Own { x: 1 }.emit(app).ok(); }'
   expect "control: $use is not a rebinding of an own name" 0 "ok" "$d"
 done
+for use in 'use super::events::Own;' 'use crate::events::{Own, Other};' 'use crate::reexp::Own;' 'use crate::account::super::Own;' 'use crate::ipc::Own;'; do
+  fresh
+  event_fixture "$d" "$OWN" "$use" 'fn go(app: &H) { Own { x: 1 }.emit(app).ok(); }'
+  expect "an own name imported by a path that does not lead into the named modules fails closed (planning's R6): $use" 1 "account/mod.rs:2: a named account module has an import of 'Own'" "$d"
+done
+for use in 'use super::*;' 'use crate::events::*;' 'use crate::ipc::*;' 'use crate::reexp::*;' 'use super::{events::{Foo}, helpers::*};'; do
+  fresh
+  event_fixture "$d" "$OWN" "$use" 'fn go(app: &H) { Own { x: 1 }.emit(app).ok(); }'
+  expect "a glob that does not lead into the named modules fails closed (planning's R6): $use" 1 "account/mod.rs:2: a named account module has a glob import" "$d"
+done
+for use in 'use super::events::Own;' 'use super::*;' 'use super::{events::{Own, Other}, helpers::*};' 'use crate::account::events::Own;'; do
+  fresh
+  event_fixture "$d" "$OWN"
+  named_file "$d" account/send.rs "$use" 'fn go(app: &H) { Own { x: 1 }.emit(app).ok(); }'
+  expect "control: from account/send.rs, super:: is crate::account: $use" 0 "ok" "$d"
+done
+fresh
+event_fixture "$d" "$OWN"
+named_file "$d" account/send.rs 'use super::super::Own;' 'fn go(app: &H) { Own { x: 1 }.emit(app).ok(); }'
+expect "...and super::super:: from account/send.rs is the crate root, which is not the named tree" 1 "account/send.rs:1: a named account module has an import of 'Own'" "$d"
 echo "a b or c raw-string prefix is a raw string (planning's R4)"
 for lit in 'br"\"' 'cr"\"' 'br#"\"#' 'cr##"\"##'; do
   fresh
@@ -979,6 +1039,139 @@ for body in 'let s = br"x"; Own { x: 1 }.emit(app).ok();' 'let s = br#"a"b"#; Ow
   fresh
   event_fixture "$d" "$OWN" "fn go(app: &H) { $body }"
   expect "control: a prefixed raw string is read whole: $body" 0 "ok" "$d"
+done
+echo "desktop Rust outside the named modules may not name an own event identifier (planning's R5)"
+EMITS='fn go(app: &H) { Own { x: 1 }.emit(app).ok(); }'
+for outside in 'pub use other_dep::Own;' 'pub use other_dep::Notice as Own;' 'pub use other_dep::{Foo, Notice as Own};' 'type Own = other_dep::Notice;' 'pub type Own = other_dep::Notice;' \
+               'pub struct Own { x: u8 }' 'use crate::account::Own;' 'fn f(o: Own) {}'; do
+  fresh
+  event_fixture "$d" "$OWN" "$EMITS"
+  printf '%s\n' 'mod x {}' "$outside" > "$d/$DESK/reexp.rs"
+  expect "an outside file naming an own event identifier fails closed at its line: $outside" 1 "reexp.rs:2: names the event type 'Own', which is bound inside the named account modules" "$d"
+done
+fresh
+event_fixture "$d" "$OWN" "$EMITS"
+printf '%s\n' 'let a = "Own"; let b = "type Own = x;"; // pub use other_dep::Own;' 'let c = Owner; let d = MyOwn; let e = Own2;' > "$d/$DESK/reexp.rs"
+expect "control: a string, a comment and a longer identifier are not the own name" 0 "ok" "$d"
+fresh
+event_fixture "$d" "$OWN"
+printf '%s\n' 'pub use other_dep::Own;' > "$d/crates/finance-kernel/src/other.rs"
+expect "...and only desktop Rust is held to it (a crate file that names it is not this rule's business)" 0 "ok" "$d"
+for entry in 'Own,' 'account::events::Own,' 'ipc::account_commands::Own,'; do
+  fresh
+  event_fixture "$d" "$OWN"
+  printf '%s\n' 'collect_events![' "    $entry" ']' >> "$d/$DESK/lib.rs"
+  expect "control: a bare registration entry may name an own event in lib.rs: $entry" 0 "ok" "$d"
+done
+fresh
+event_fixture "$d" "$OWN"
+printf '%s\n' 'collect_events![' '    Own, other_dep::Own::new(),' ']' >> "$d/$DESK/lib.rs"
+expect "...but a call or a second entry on the line is not a bare token" 1 "lib.rs:" "$d"
+fresh
+event_fixture "$d" "$OWN"
+printf '%s\n' 'pub use other_dep::Own;' >> "$d/$DESK/lib.rs"
+expect "...and a use in lib.rs outside the list fails too" 1 "lib.rs:" "$d"
+fresh
+event_fixture "$d" "$OWN"
+printf '%s\n' 'collect_events![' '    Own,' ']' > "$d/$DESK/backup_job.rs"
+expect "...and the same list outside lib.rs is not exempt" 1 "backup_job.rs:2: names the event type 'Own'" "$d"
+echo "#[path] and include! can make a named module an outside file (planning's R7)"
+for body in '#[path = "../reexp.rs"] mod x;' 'include!("../reexp.rs");' '#[cfg_attr(test, path = "../reexp.rs")] mod x;' 'include ! ("../reexp.rs");' '#[path="x.rs"]
+mod y;'; do
+  fresh
+  event_fixture "$d" "$OWN" "$body"
+  expect "a #[path] or include! in a named module fails closed: $body" 1 "a named account module uses #[path = ..] or include!(..)" "$d"
+done
+for body in 'const A: &str = include_str!("x.txt");' '#[cfg(test)] mod x;' 'fn f() { let path = 1; let include = 2; }' 'const B: &[u8] = include_bytes!("x.bin");'; do
+  fresh
+  event_fixture "$d" "$OWN" "$body"
+  expect "control: include_str!, include_bytes!, a cfg attribute and the words are not it: $body" 0 "ok" "$d"
+done
+echo "a bare own receiver must be a unit struct, and an own name is declared only by its derive (planning's R8)"
+UNIT='#[derive(Event)] pub struct Ping;'
+for body in 'Ping.emit(app).ok();' 'Event::emit(&Ping, app).ok();' 'Event::emit(&mut Ping, app).ok();' 'crate::account::Ping.emit(app).ok();' 'self::Ping.emit(app).ok();' 'Ping::emit(&p, app).ok();' 'Ping.emit_to(app, "main").ok();'; do
+  fresh
+  event_fixture "$d" "$UNIT" "fn go(app: &H) { $body }"
+  expect "control: a bare unit struct is visibly its own: $body" 0 "ok" "$d"
+done
+for body in 'let Own = crate::events::make(7); Own.emit(app).ok();' 'let Own = crate::events::make(7); Event::emit(&Own, app).ok();' 'let Own = crate::events::make(7); Event::emit(&mut Own, app).ok();' \
+            'if let Some(Own) = t { Own.emit(app).ok(); }' 'Own.emit(app).ok();'; do
+  fresh
+  event_fixture "$d" "$OWN" "fn go(app: &H, t: Option<u8>) { $body }"
+  expect "a bare braced own name is a binding the scan cannot see: $body" 1 "account/mod.rs:2: a named account module sends a typed event whose receiver is not visibly" "$d"
+done
+fresh
+event_fixture "$d" "$OWN" 'fn go(Own: crate::dep::Thing, app: &H) { Own.emit(app).ok(); }'
+expect "a fn parameter named after an own type, used bare" 1 "account/mod.rs:2: a named account module sends a typed event whose receiver is not visibly" "$d"
+for decl in '#[derive(Event)] pub enum E2 { A }' '#[derive(Event)] pub struct T2(u8);' '#[derive(Event)] pub struct B2 {}'; do
+  fresh
+  name="$(sed -E 's/.*(struct|enum) ([A-Za-z0-9]+).*/\2/' <<<"$decl")"
+  event_fixture "$d" "$decl" "fn go(app: &H) { $name.emit(app).ok(); }"
+  expect "a bare enum, tuple struct or braced struct is not a unit struct: $decl" 1 "account/mod.rs:2: a named account module sends a typed event whose receiver is not visibly" "$d"
+done
+for item in 'fn go<Own: Event + Default>(app: &H) { Own::default().emit(app).ok(); }' 'impl<Own: Event> Own {}' 'struct S<Own>(Own);' "fn f<'a, const N: usize, Own>() {}" 'fn f<T, Own>() {}' 'trait Tr<Own> {}' 'enum E<Own> { A(Own) }' \
+            'fn f<T: Fn(u8) -> u8, Own>() {}' 'type Al<Own> = Vec<Own>;' 'fn f<T: Into<u8>,
+    Own: Event>() {}'; do
+  fresh
+  event_fixture "$d" "$OWN" "$item"
+  expect "a generic parameter named after an own type fails closed: $item" 1 "account/mod.rs:2: a named account module has a generic parameter named 'Own'" "$d"
+done
+fresh
+event_fixture "$d" "$OWN" "fn f<const Own: usize>() {}"
+expect "a const generic parameter named after an own type fails closed too" 1 "account/mod.rs:2:" "$d"
+for item in 'fn f(v: Vec<Own>) {}' 'fn f<T: Into<Own>>() {}' "fn f<'a, T>() {}" 'struct S<T>(Vec<Own>, T);' 'fn f<T: Fn(Own) -> Own>() {}' 'impl Own { fn f(v: Vec<Own>) {} }' 'impl<T: Into<Own>> Own { fn g(&self) {} }' 'fn f<T = Own>() {}' 'fn f<const N: usize>(a: [Own; N]) {}'; do
+  fresh
+  event_fixture "$d" "$OWN" "$item"
+  expect "control: Own as a type argument or a bound is not a generic parameter: $item" 0 "ok" "$d"
+done
+for item in 'mod Own { pub fn new() -> impl Event { other_dep::make() } }' 'fn Own() {}' 'const Own: u8 = 1;' 'static Own: u8 = 1;' 'trait Own {}' 'enum Own { A }' 'struct Own;' 'union Own { a: u8 }' 'type Own = u8;' 'pub(crate) fn Own() {}'; do
+  fresh
+  event_fixture "$d" "$OWN" "$item" 'fn go(app: &H) { Own::new().emit(app).ok(); }'
+  expect "an item named after an own type, other than its derive, fails closed: $item" 1 "account/mod.rs:2:" "$d"
+done
+for item in 'mod Owned {}' 'fn own() {}' 'const OWN: u8 = 1;' 'struct Owner;' 'fn go<T>(own: T) { let Owner = 1; }'; do
+  fresh
+  event_fixture "$d" "$OWN" "$item"
+  expect "control: a longer or different-case name is not an own name: $item" 0 "ok" "$d"
+done
+fresh
+event_fixture "$d" '#[derive(Event)] pub struct Own { x: u8 }' '#[derive(Event)] pub struct Other { y: u8 }' 'fn go(app: &H) { Own { x: 1 }.emit(app).ok(); Other { y: 2 }.emit(app).ok(); }'
+expect "control: each derive declares its own name once" 0 "ok" "$d"
+echo "path and generic edge cases (mutation survivors closed)"
+for use in 'use Own;' 'use Foo as Own;' 'use Own::{self};' ; do
+  fresh
+  event_fixture "$d" "$OWN" "$use" 'fn go(app: &H) { Own { x: 1 }.emit(app).ok(); }'
+  expect "an import with no path before the own name fails closed: $use" 1 "account/mod.rs:2: a named account module has an import of 'Own'" "$d"
+done
+for body in 'super::super::Own { x: 1 }.emit(app).ok();' 'super::Own { x: 1 }.emit(app).ok();' 'self::Own { x: 1 }.emit(app).ok();'; do
+  fresh
+  event_fixture "$d" "$OWN"
+  named_file "$d" account/x/y.rs "fn go(app: &H) { $body }"
+  expect "control: from account/x/y.rs, a chain of super:: stays in the account tree: $body" 0 "ok" "$d"
+done
+fresh
+event_fixture "$d" "$OWN"
+named_file "$d" account/x/y.rs 'fn go(app: &H) { super::super::super::Own { x: 1 }.emit(app).ok(); }'
+expect "...and one super:: too many leaves it" 1 "account/x/y.rs:1: a named account module sends a typed event whose receiver is not visibly" "$d"
+for body in 'account::Own { x: 1 }.emit(app).ok();' 'crate::account::self::Own { x: 1 }.emit(app).ok();' 'Own::Variant::Own { x: 1 }.emit(app).ok();'; do
+  fresh
+  event_fixture "$d" "$OWN" "fn go(app: &H) { $body }"
+  expect "a relative path, or a self:: after the head, is not a path into the named modules: $body" 1 "account/mod.rs:2: a named account module sends a typed event whose receiver is not visibly" "$d"
+done
+for body in 'my_include!("x");' 'reinclude!("x");' 'let include = 1; let included = 2;'; do
+  fresh
+  event_fixture "$d" "$OWN" "fn go() { $body }"
+  expect "control: a macro or word that only ends in include is not include!: $body" 0 "ok" "$d"
+done
+for item in 'fn f<T: Fn(u8, Own)>() {}' 'fn f<T: Into<HashMap<u8, Own>>>() {}' 'fn f<T: Fn(Own, Own) -> Own, U>() {}'; do
+  fresh
+  event_fixture "$d" "$OWN" "$item"
+  expect "control: a comma inside a bound is not a parameter boundary: $item" 0 "ok" "$d"
+done
+for attr in '#[derive(Clone)]' '#[derive(Debug, Default)]' '#[allow(dead_code)]'; do
+  fresh
+  event_fixture "$d" "$OWN" "$attr pub struct Own;" 'fn go(app: &H) { Own::new().emit(app).ok(); }'
+  expect "a second declaration of an own name with another attribute is not the derive: $attr" 1 "account/mod.rs:2: a named account module declares struct 'Own'" "$d"
 done
 echo "an injected initialization script is an eval too (04c's Y11)"
 for body in 'b.initialization_script(&format!("window.dispatchEvent(new CustomEvent(\"{}\"))", n));' 'WebviewWindowBuilder::initialization_script(b, js);' 'b.initialization_script_for_all_frames(js);' 'b.with_initialization_script(js);' 'b.set_initialization_script_later(js);'; do
