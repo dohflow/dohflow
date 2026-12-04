@@ -12,7 +12,7 @@
 //! is derived on read by [`DbWorker::restore_questions`] from the class-1 question row, the class-3
 //! staging this device holds and its own logged answers, and never stored.
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use uuid::Uuid;
 
 use crate::apply::restore_question::{self, FileStanding, QuestionRow};
@@ -411,25 +411,128 @@ impl DbWorker {
         let claim = logged_answers(&conn)?
             .into_iter()
             .find(|a| a.question_id == question_id && a.generation == generation && a.is_claim);
-        Ok(claim.and_then(|a| {
-            let actor_type = match a.actor_type.as_str() {
-                "user" => crate::ActorType::User,
-                "system" => crate::ActorType::System,
-                "importer" => crate::ActorType::Importer,
-                "agent" => crate::ActorType::Agent,
-                _ => return None,
-            };
-            Some(crate::CommandMeta {
-                command_id: a.command_id,
-                correlation_id: a.correlation_id,
-                causation_id: None,
-                actor_type,
-                actor_id: a.actor_id,
-                idempotency_key: String::new(),
-                issued_at: crate::IssuedAt::now(),
-            })
-        }))
+        Ok(claim
+            .and_then(|a| claim_seed(a.command_id, a.correlation_id, &a.actor_type, a.actor_id)))
     }
+
+    /// The answer a retried call's idempotency key was already applied as, or `None` when the key
+    /// names no applied answer command. A retry after an answer applied and its call stopped (a crash
+    /// between the command and the rows it releases or skips) must report what the **original**
+    /// command did and finish what it left, not act as a new answer with a fresh command id.
+    ///
+    /// # Errors
+    /// [`DbError`] on a storage failure.
+    pub fn replayed_answer(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<ReplayedAnswer>, DbError> {
+        let conn = self.read_connection()?;
+        let row = conn
+            .query_row(
+                "SELECT ol.payload, ol.command_id, ol.correlation_id, ol.actor_type, ol.actor_id
+                   FROM command_idempotency_keys k
+                   JOIN operation_log ol ON ol.op_seq = k.op_seq
+                  WHERE k.idempotency_key = ?1
+                    AND ol.operation_type IN ('confirm_restore', 'dismiss_restore',
+                                              'claim_import_anyway')",
+                [idempotency_key],
+                |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Uuid>(1)?,
+                        r.get::<_, Uuid>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((bytes, command_id, correlation_id, actor_type, actor_id)) = row else {
+            return Ok(None);
+        };
+        let Ok(command) =
+            crate::payload::decode_payload(crate::payload::PAYLOAD_SCHEMA_VERSION, &bytes)
+        else {
+            return Ok(None);
+        };
+        Ok(match command {
+            WriteCommand::ConfirmRestore {
+                question_id,
+                generation,
+                ..
+            }
+            | WriteCommand::DismissRestore {
+                question_id,
+                generation,
+            } => Some(ReplayedAnswer {
+                question_id,
+                generation,
+                command_id,
+                claim: None,
+            }),
+            WriteCommand::ClaimImportAnyway {
+                question_id,
+                generation,
+                source_record_id,
+            } => {
+                let batch = conn
+                    .query_row(
+                        "SELECT source_batch_id FROM source_records WHERE id = ?1",
+                        [source_record_id.as_uuid()],
+                        |r| r.get::<_, Uuid>(0),
+                    )
+                    .optional()?;
+                claim_seed(command_id, correlation_id, &actor_type, actor_id)
+                    .zip(batch)
+                    .map(|(seed, batch)| ReplayedAnswer {
+                        question_id,
+                        generation,
+                        command_id,
+                        claim: Some((batch, seed)),
+                    })
+            }
+            _ => None,
+        })
+    }
+}
+
+/// An answer command a retried call's idempotency key was already applied as.
+#[derive(Debug, Clone)]
+pub struct ReplayedAnswer {
+    /// The question it answered.
+    pub question_id: Uuid,
+    /// The generation it answered at.
+    pub generation: u32,
+    /// The original command's id: its audit line says whether it took effect.
+    pub command_id: Uuid,
+    /// For an import-anyway claim: the claimed batch and the seed its rows' metadata derives from.
+    pub claim: Option<(Uuid, crate::CommandMeta)>,
+}
+
+/// The metadata an import-anyway claim's rows derive from: the claim's correlation id, its command id
+/// as their cause (condition C). `None` for an actor type this build does not know.
+fn claim_seed(
+    command_id: Uuid,
+    correlation_id: Uuid,
+    actor_type: &str,
+    actor_id: String,
+) -> Option<crate::CommandMeta> {
+    let actor_type = match actor_type {
+        "user" => crate::ActorType::User,
+        "system" => crate::ActorType::System,
+        "importer" => crate::ActorType::Importer,
+        "agent" => crate::ActorType::Agent,
+        _ => return None,
+    };
+    Some(crate::CommandMeta {
+        command_id,
+        correlation_id,
+        causation_id: None,
+        actor_type,
+        actor_id,
+        idempotency_key: String::new(),
+        issued_at: crate::IssuedAt::now(),
+    })
 }
 
 impl DbWorker {

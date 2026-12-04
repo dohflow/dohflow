@@ -801,3 +801,267 @@ fn settling_a_question_answered_without_this_devices_upload_skips_what_it_held()
     assert!(kernel.restore_questions().unwrap().is_empty());
     assert_eq!(balance(&kernel, account), 0, "nothing was imported");
 }
+
+/// A retry of an answer call: a fresh command id under the key the first call used.
+fn retry_of(first: &CommandMeta) -> CommandMeta {
+    let mut again = meta();
+    again.idempotency_key = first.idempotency_key.clone();
+    again
+}
+
+/// How many commands of one kind the operation log holds.
+fn logged(kernel: &Kernel, operation_type: &str) -> i64 {
+    kernel
+        .worker
+        .read_connection()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM operation_log WHERE operation_type = ?1",
+            [operation_type],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_retried_restore_reports_the_original_win_and_skips_what_the_first_call_left_held() {
+    let (_dir, kernel, account, _again, question) = voided_and_uploaded_again(&TWO_ROWS);
+    // The restore applied and the call stopped before the held upload was skipped.
+    let first = meta();
+    kernel
+        .worker
+        .dispatch(
+            first.clone(),
+            WriteCommand::ConfirmRestore {
+                question_id: question.question_id,
+                file_fingerprint: question.file_fingerprint.clone(),
+                generation: 1,
+            },
+        )
+        .unwrap();
+    assert_eq!(kernel.restore_questions().unwrap()[0].held_batches.len(), 1);
+
+    let result = kernel
+        .answer_restore_question(
+            retry_of(&first),
+            question.question_id,
+            1,
+            RestoreAnswer::Restore,
+        )
+        .unwrap();
+    assert!(result.won, "the original command took effect");
+    assert_eq!((result.committed, result.skipped), (0, 2));
+    assert_eq!(balance(&kernel, account), -5499);
+    assert!(kernel.restore_questions().unwrap().is_empty());
+    assert_eq!(logged(&kernel, "confirm_restore"), 1, "no second command");
+}
+
+#[test]
+fn a_retried_dismiss_on_a_device_with_no_staging_is_a_win_not_an_error() {
+    let (_dir, kernel, _account) = voided_with_a_pulled_raise();
+    let question = kernel.restore_questions().unwrap().remove(0);
+    let first = meta();
+    kernel
+        .worker
+        .dispatch(
+            first.clone(),
+            WriteCommand::DismissRestore {
+                question_id: question.question_id,
+                generation: 1,
+            },
+        )
+        .unwrap();
+    assert!(
+        kernel.restore_questions().unwrap().is_empty(),
+        "answered with nothing held and nothing lost: no longer listed"
+    );
+    let result = kernel
+        .answer_restore_question(
+            retry_of(&first),
+            question.question_id,
+            1,
+            RestoreAnswer::Dismiss,
+        )
+        .unwrap();
+    assert!(result.won);
+    assert_eq!((result.committed, result.skipped), (0, 0));
+    assert_eq!(logged(&kernel, "dismiss_restore"), 1);
+}
+
+#[test]
+fn a_retried_import_anyway_commits_the_held_rows_once_under_the_stored_claim() {
+    let (_dir, kernel, account, again, question) = voided_and_uploaded_again(&TWO_ROWS);
+    let batch = again.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    // The claim applied and the call stopped before any row was sent.
+    let first = meta();
+    let candidate = kernel
+        .worker
+        .restore_claim_candidates(batch)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    kernel
+        .worker
+        .dispatch(
+            first.clone(),
+            WriteCommand::ClaimImportAnyway {
+                question_id: question.question_id,
+                generation: 1,
+                source_record_id: candidate.source_record_id,
+            },
+        )
+        .unwrap();
+    assert_eq!(balance(&kernel, account), 0);
+
+    let answer = || {
+        kernel
+            .answer_restore_question(
+                retry_of(&first),
+                question.question_id,
+                1,
+                RestoreAnswer::ImportAnyway {
+                    batch: SourceBatchId::from_uuid(batch),
+                },
+            )
+            .unwrap()
+    };
+    let result = answer();
+    assert!(result.won);
+    assert_eq!(result.committed, 2, "the rows the first call never sent");
+    assert_eq!(balance(&kernel, account), -5499);
+    assert_eq!(logged(&kernel, "claim_import_anyway"), 1, "no second claim");
+    assert_eq!(logged(&kernel, "commit_imported_transaction"), 4);
+
+    // Each row names the stored claim (condition C).
+    let conn = kernel.worker.read_connection().unwrap();
+    let rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM operation_log
+              WHERE operation_type = 'commit_imported_transaction'
+                AND correlation_id = ?1 AND causation_id = ?2",
+            [first.correlation_id, first.command_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 2);
+    drop(conn);
+
+    // A second retry has nothing left to commit.
+    let again = answer();
+    assert!(again.won);
+    assert_eq!((again.committed, again.skipped), (0, 0));
+    assert_eq!(logged(&kernel, "commit_imported_transaction"), 4);
+}
+
+#[test]
+fn an_answer_that_lost_to_another_devices_reports_no_win_and_changes_nothing() {
+    for answer in ["restore", "dismiss", "import_anyway"] {
+        let (_dir, kernel, account, again, question) = voided_and_uploaded_again(&TWO_ROWS);
+        let batch = again.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+        // Another device's dismissal is first in the log at generation 1.
+        kernel
+            .worker
+            .dispatch(
+                meta(),
+                WriteCommand::DismissRestore {
+                    question_id: question.question_id,
+                    generation: 1,
+                },
+            )
+            .unwrap();
+        let transactions_before = kernel.transactions(100).unwrap().len();
+
+        let answered = match answer {
+            "restore" => RestoreAnswer::Restore,
+            "dismiss" => RestoreAnswer::Dismiss,
+            _ => RestoreAnswer::ImportAnyway {
+                batch: SourceBatchId::from_uuid(batch),
+            },
+        };
+        let result = kernel
+            .answer_restore_question(meta(), question.question_id, 1, answered)
+            .unwrap();
+        assert!(!result.won, "{answer}: the question was already settled");
+        assert_eq!(
+            (result.committed, result.skipped),
+            (0, 0),
+            "{answer}: nothing committed, nothing skipped"
+        );
+        assert_eq!(balance(&kernel, account), 0, "{answer}: nothing restored");
+        assert_eq!(
+            kernel.transactions(100).unwrap().len(),
+            transactions_before,
+            "{answer}: no transaction created"
+        );
+        let listed = kernel.restore_questions().unwrap();
+        assert_eq!(listed.len(), 1, "{answer}: still listed");
+        assert!(
+            matches!(
+                listed[0].state,
+                RestoreQuestionState::Answered {
+                    outcome: RestoreOutcome::Dismissed,
+                    ..
+                }
+            ),
+            "{answer}: answered, as the other device answered it"
+        );
+        assert_eq!(
+            listed[0].held_batches,
+            vec![batch],
+            "{answer}: the upload is still held"
+        );
+    }
+}
+
+#[test]
+fn a_refused_import_anyway_names_the_held_batch_guard_and_not_a_later_check() {
+    // The refusal comes from the kernel's own held-batch check: the question is listed and the
+    // batch is not among its held uploads, and nothing was dispatched (no claim in the log).
+    let (_dir, kernel, _account, _again, question) = voided_and_uploaded_again(&TWO_ROWS);
+    let other = SourceBatchId::new();
+    let refused = kernel
+        .answer_restore_question(
+            meta(),
+            question.question_id,
+            1,
+            RestoreAnswer::ImportAnyway { batch: other },
+        )
+        .unwrap_err();
+    match refused {
+        KernelError::Validation(message) => assert_eq!(
+            message, "that upload is not one this question is holding",
+            "the held-batch guard's message, not the claim's own refusal"
+        ),
+        other => panic!("expected the held-batch refusal, got {other:?}"),
+    }
+    assert_eq!(logged(&kernel, "claim_import_anyway"), 0);
+}
+
+#[test]
+fn the_listed_file_name_is_the_basename_of_a_posix_or_a_windows_path() {
+    for (path, name) in [
+        ("/home/me/Downloads/statement.csv", "statement.csv"),
+        ("C:\\Users\\me\\Downloads\\statement.csv", "statement.csv"),
+        ("statement.csv", "statement.csv"),
+    ] {
+        let (_dir, kernel, account) = kernel();
+        let named = || ParserInput::new(input("a").bytes.clone()).with_filename(path);
+        let ingest_named = || {
+            kernel.ingest_batch(
+                &TWO_ROWS,
+                named(),
+                &ParserHints::default(),
+                account,
+                &ParserLimits::default(),
+                &meta(),
+            )
+        };
+        ingest_named().unwrap();
+        void_all(&kernel);
+        ingest_named().unwrap();
+        let questions = kernel.restore_questions().unwrap();
+        assert_eq!(questions.len(), 1, "{path}");
+        assert_eq!(questions[0].file_name.as_deref(), Some(name), "{path}");
+    }
+}

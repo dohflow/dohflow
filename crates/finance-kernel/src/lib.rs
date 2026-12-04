@@ -47,10 +47,10 @@ pub use db_worker::{
     LoanOverlapDraft, LoanPaymentMatch, ManualEntry, MatchStrength, MatchedBy, MoneyInboxItem,
     MultiSeriesForecast, NewScenario, Outcome, PayoffDebtSeries, PayoffPlanView, ReadinessFactor,
     RecurringBillView, RecurringCandidateView, RecurringInstanceRow, RecurringTransferView,
-    RepaymentPhilosophy, RestoreOutcome, RestoreQuestionInfo, RestoreQuestionState, RevertBlocker,
-    RevertChange, RevertLine, RevertPreview, ReviewStatus, ScenarioStatus, ScenarioView,
-    SpendBreakdown, SpendFilters, SplitLineInput, SplitLineView, StagedDecision, TagView,
-    TransactionDisplayRow, TransactionPage, TransactionPageQuery, TransactionRow,
+    RepaymentPhilosophy, ReplayedAnswer, RestoreOutcome, RestoreQuestionInfo, RestoreQuestionState,
+    RevertBlocker, RevertChange, RevertLine, RevertPreview, ReviewStatus, ScenarioStatus,
+    ScenarioView, SpendBreakdown, SpendFilters, SplitLineInput, SplitLineView, StagedDecision,
+    TagView, TransactionDisplayRow, TransactionPage, TransactionPageQuery, TransactionRow,
     TransactionSortOrder, UnconfirmedOccurrence, VaultMetadata, WorkerState,
     AUTO_CATEGORIZE_ON_IMPORT_KEY, COMFORT_BAND_UPPER_KEY, CURRENT_SCHEMA_VERSION,
     FUTURE_CASH_SERIES_KEY, MINIMUM_CASH_FLOOR_KEY, REPORTING_CURRENCY_KEY,
@@ -4503,6 +4503,11 @@ impl Kernel {
         generation: u32,
         answer: RestoreAnswer,
     ) -> Result<RestoreAnswerResult, KernelError> {
+        // A retry whose idempotency key already applied as an answer reports what that original
+        // command did and finishes what it left, whether or not the question is still listed.
+        if let Some(replayed) = self.worker.replayed_answer(&meta.idempotency_key)? {
+            return self.finish_replayed_answer(question_id, generation, &replayed);
+        }
         let info = self.listed_restore_question(question_id)?;
         let command_id = meta.command_id;
         let claimed = match answer {
@@ -4564,6 +4569,49 @@ impl Kernel {
             0
         };
         self.worker.rebuild_money_inbox()?;
+        Ok(RestoreAnswerResult {
+            won,
+            committed,
+            skipped,
+        })
+    }
+
+    /// The result of a retried answer call (same idempotency key as an applied answer). Whether it
+    /// won is read from the **original** command's audit line. A win finishes what the first call may
+    /// not have: an import-anyway commits its still-held rows with the stored claim's correlation and
+    /// cause (no second claim), and the uploads the question settled without are skipped. A question
+    /// no longer listed has nothing left to finish.
+    fn finish_replayed_answer(
+        &self,
+        question_id: uuid::Uuid,
+        generation: u32,
+        replayed: &ReplayedAnswer,
+    ) -> Result<RestoreAnswerResult, KernelError> {
+        if replayed.question_id != question_id || replayed.generation != generation {
+            return Err(KernelError::Validation(
+                "that idempotency key was used for a different answer".to_owned(),
+            ));
+        }
+        let won = self.worker.answer_took_effect(replayed.command_id)?;
+        let (mut committed, mut skipped) = (0, 0);
+        if won {
+            if let Some(info) = self
+                .worker
+                .restore_questions()?
+                .into_iter()
+                .find(|question| question.question_id == question_id)
+            {
+                let keep = match &replayed.claim {
+                    Some((batch, seed)) => {
+                        committed = self.commit_held_rows(*batch, seed)?;
+                        Some(*batch)
+                    }
+                    None => None,
+                };
+                skipped = self.skip_held_rows(&info.held_batches, keep)?;
+            }
+            self.worker.rebuild_money_inbox()?;
+        }
         Ok(RestoreAnswerResult {
             won,
             committed,

@@ -122,7 +122,9 @@ pub use attachments::AttachmentMeta;
 pub use backup_history::{BackupHistoryEntry, BackupHistoryKind};
 pub use categories::CategoryView;
 pub use commitments::CommitmentView;
-pub use file_import::{FileImportCheck, RestoreOutcome, RestoreQuestionInfo, RestoreQuestionState};
+pub use file_import::{
+    FileImportCheck, ReplayedAnswer, RestoreOutcome, RestoreQuestionInfo, RestoreQuestionState,
+};
 pub use import_identity::{ImportIdentityClaim, ImportIdentityComponents, RestoreAuthorization};
 pub use money_inbox::MoneyInboxItem;
 pub use staged_import::{ClaimCandidate, StagedDecision};
