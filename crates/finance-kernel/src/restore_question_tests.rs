@@ -1065,3 +1065,135 @@ fn the_listed_file_name_is_the_basename_of_a_posix_or_a_windows_path() {
         assert_eq!(questions[0].file_name.as_deref(), Some(name), "{path}");
     }
 }
+
+#[test]
+fn a_late_retry_of_an_older_generations_answer_reports_it_and_leaves_the_reopened_question_alone() {
+    let (_dir, kernel, account, _again, question) = voided_and_uploaded_again(&TWO_ROWS);
+    let first = meta();
+    let dismissed = kernel
+        .answer_restore_question(
+            first.clone(),
+            question.question_id,
+            1,
+            RestoreAnswer::Dismiss,
+        )
+        .unwrap();
+    assert!(dismissed.won);
+    assert_eq!(dismissed.skipped, 2);
+
+    // The file is uploaded again: the same question reopens at generation 2 with its upload held.
+    let second = ingest(&kernel, &TWO_ROWS, "a", account).unwrap();
+    assert_eq!(second.status, "restore_question");
+    let reopened = kernel.restore_questions().unwrap().remove(0);
+    assert_eq!(reopened.question_id, question.question_id);
+    assert_eq!(reopened.generation, 2);
+    assert_eq!(reopened.state, RestoreQuestionState::Pending);
+    assert_eq!(reopened.held_batches.len(), 1);
+
+    // The generation-1 call is retried late: it reports its own win and touches nothing.
+    let late = kernel
+        .answer_restore_question(
+            retry_of(&first),
+            question.question_id,
+            1,
+            RestoreAnswer::Dismiss,
+        )
+        .unwrap();
+    assert!(late.won, "the original dismissal took effect");
+    assert_eq!((late.committed, late.skipped), (0, 0));
+    let still = kernel.restore_questions().unwrap().remove(0);
+    assert_eq!(still.generation, 2);
+    assert_eq!(still.state, RestoreQuestionState::Pending);
+    assert_eq!(
+        still.held_batches, reopened.held_batches,
+        "the newer upload is still held"
+    );
+    assert_eq!(logged(&kernel, "dismiss_restore"), 1, "no second command");
+}
+
+#[test]
+fn a_retried_answer_that_lost_reports_no_win_and_changes_nothing() {
+    for answer in ["restore", "import_anyway"] {
+        let (_dir, kernel, account, again, question) = voided_and_uploaded_again(&TWO_ROWS);
+        let batch = again.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+        // Another device's dismissal is first in the log at generation 1.
+        kernel
+            .worker
+            .dispatch(
+                meta(),
+                WriteCommand::DismissRestore {
+                    question_id: question.question_id,
+                    generation: 1,
+                },
+            )
+            .unwrap();
+        let answered = || match answer {
+            "restore" => RestoreAnswer::Restore,
+            _ => RestoreAnswer::ImportAnyway {
+                batch: SourceBatchId::from_uuid(batch),
+            },
+        };
+        let first = meta();
+        let lost = kernel
+            .answer_restore_question(first.clone(), question.question_id, 1, answered())
+            .unwrap();
+        assert!(!lost.won, "{answer}: the first call lost");
+        let transactions = kernel.transactions(100).unwrap().len();
+
+        let retried = kernel
+            .answer_restore_question(retry_of(&first), question.question_id, 1, answered())
+            .unwrap();
+        assert!(
+            !retried.won,
+            "{answer}: the retry reports the original loss"
+        );
+        assert_eq!((retried.committed, retried.skipped), (0, 0), "{answer}");
+        assert_eq!(balance(&kernel, account), 0, "{answer}");
+        assert_eq!(kernel.transactions(100).unwrap().len(), transactions);
+        let listed = kernel.restore_questions().unwrap();
+        assert_eq!(listed.len(), 1, "{answer}: still listed");
+        assert_eq!(listed[0].held_batches, vec![batch], "{answer}: upload held");
+    }
+}
+
+#[test]
+fn a_key_reused_for_another_question_or_generation_is_refused_and_changes_nothing() {
+    let (_dir, kernel, account, _again, question) = voided_and_uploaded_again(&TWO_ROWS);
+    let first = meta();
+    // A restore applied with a key; its call stopped before the held upload was skipped.
+    kernel
+        .worker
+        .dispatch(
+            first.clone(),
+            WriteCommand::ConfirmRestore {
+                question_id: question.question_id,
+                file_fingerprint: question.file_fingerprint.clone(),
+                generation: 1,
+            },
+        )
+        .unwrap();
+    let before = kernel.restore_questions().unwrap();
+
+    for (id, generation, what) in [
+        (Uuid::now_v7(), 1, "another question"),
+        (question.question_id, 2, "another generation"),
+    ] {
+        let refused = kernel
+            .answer_restore_question(retry_of(&first), id, generation, RestoreAnswer::Restore)
+            .unwrap_err();
+        assert!(
+            matches!(&refused, KernelError::Validation(message)
+                if message == "that idempotency key was used for a different answer"),
+            "{what}: {refused:?}"
+        );
+        assert_eq!(kernel.restore_questions().unwrap(), before, "{what}");
+        assert_eq!(logged(&kernel, "confirm_restore"), 1, "{what}");
+        assert_eq!(
+            balance(&kernel, account),
+            -5499,
+            "{what}: the restore stands"
+        );
+    }
+    // Nothing was skipped by the refused calls: the upload is still held.
+    assert_eq!(before[0].held_batches.len(), 1);
+}

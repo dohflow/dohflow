@@ -4579,8 +4579,10 @@ impl Kernel {
     /// The result of a retried answer call (same idempotency key as an applied answer). Whether it
     /// won is read from the **original** command's audit line. A win finishes what the first call may
     /// not have: an import-anyway commits its still-held rows with the stored claim's correlation and
-    /// cause (no second claim), and the uploads the question settled without are skipped. A question
-    /// no longer listed has nothing left to finish.
+    /// cause (no second claim), and the uploads the question settled without are skipped. Only a
+    /// question still at the replayed generation is finished: a question keeps its id when a later
+    /// upload reopens it, and a late retry of an older answer must not touch the newer generation's
+    /// held upload. A question no longer listed has nothing left to finish.
     fn finish_replayed_answer(
         &self,
         question_id: uuid::Uuid,
@@ -4599,7 +4601,9 @@ impl Kernel {
                 .worker
                 .restore_questions()?
                 .into_iter()
-                .find(|question| question.question_id == question_id)
+                .find(|question| {
+                    question.question_id == question_id && question.generation == generation
+                })
             {
                 let keep = match &replayed.claim {
                     Some((batch, seed)) => {
