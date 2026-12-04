@@ -186,10 +186,11 @@ def blank(text, keep_strings):
                     j += 1
             wipe(i, j)
             i = j
-        elif c == "r" and re.match(r'r#*"', text[i : i + 80]) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-            hashes = len(re.match(r"r(#*)", text[i:]).group(1))
+        elif c in "rbc" and re.match(r'[bc]?r#*"', text[i : i + 80]) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            opener = re.match(r'[bc]?r(#*)"', text[i : i + 80])  # `r"`, `br"` and `cr"`, any number of `#`
+            hashes = len(opener.group(1))
             close = '"' + "#" * hashes
-            start = i + 1 + hashes + 1
+            start = i + opener.end()
             j = text.find(close, start)
             j = n if j < 0 else j + len(close)
             if not keep_strings:
@@ -508,6 +509,7 @@ MANUAL_EVENT_TARGET = re.compile(r"\bimpl\b[^{;]*?\bEvent\s+for\s+&?\s*(?:\w+::)
 TYPE_ALIAS = re.compile(r"\btype\s+(\w+)\s*(?:<[^=;]*>)?\s*=\s*([^;]*);")
 USE_STATEMENT = re.compile(r"\buse\b[^;]*;")
 USE_RENAME = re.compile(r"\b(\w+)\s+as\s+(\w+)")
+EXTERN_CRATE_RENAME = re.compile(r"\bextern\s+crate\b[^;]*\bas\s+(\w+)")
 # The one file outside the named modules allowed to evaluate a script it is handed: 0hp6's WebView
 # isolation probe, whose `eval_with_callback(js, ..)` takes the script from its own literal call sites.
 # It exempts the eval rule only (every other rule still applies to the file), and only while lib.rs puts
@@ -521,17 +523,26 @@ EVENT_NAME_ATTR = re.compile(r'\bevent_name\s*=\s*"((?:[^"\\]|\\.)*)"')
 STRING_LITERAL = re.compile(r'^"((?:[^"\\]|\\.)*)"$')
 
 
-def split_args(code, start):
-    """The top-level arguments of the call whose `(` is just before `start`, stripped; strings are
-    skipped so a comma inside one does not split."""
-    args, depth, current, i, n = [], 1, [], start, len(code)
+def split_arg_spans(code, start):
+    """(begin, end) offsets of the top-level arguments of the call whose `(` is just before `start`,
+    stripped and non-empty; strings are skipped so a comma inside one does not split."""
+    spans, depth, begin, i, n = [], 1, start, start, len(code)
+
+    def close(end):
+        a, b = begin, end
+        while a < b and code[a].isspace():
+            a += 1
+        while b > a and code[b - 1].isspace():
+            b -= 1
+        if a < b:
+            spans.append((a, b))
+
     while i < n:
         c = code[i]
         if c == '"':
             j = i + 1
             while j < n and code[j] != '"':
                 j += 2 if code[j] == "\\" else 1
-            current.append(code[i : j + 1])
             i = j + 1
             continue
         if c in "([{":
@@ -541,15 +552,16 @@ def split_args(code, start):
             if depth == 0:
                 break
         if c == "," and depth == 1:
-            args.append("".join(current).strip())
-            current = []
-        else:
-            current.append(c)
+            close(i)
+            begin = i + 1
         i += 1
-    tail = "".join(current).strip()
-    if tail or args:
-        args.append(tail)
-    return [a for a in args if a != ""]
+    close(min(i, n))
+    return spans
+
+
+def split_args(code, start):
+    """The top-level arguments of the call whose `(` is just before `start`, stripped."""
+    return [code[a:b] for a, b in split_arg_spans(code, start)]
 
 
 def heck_words(name):
@@ -629,7 +641,8 @@ def attributed_items(code):
 
 
 def skip_group(text, i):
-    """The index just past the bracket group opened at `text[i]` (`(`, `[` or `{`); strings are skipped."""
+    """The index just past the bracket group opened at `text[i]` (`(`, `[` or `{`), or -1 when it is
+    never closed; `text` is read from the string- and char-blanked copy, so no literal has a bracket."""
     depth, n = 0, len(text)
     while i < n:
         c = text[i]
@@ -644,7 +657,7 @@ def skip_group(text, i):
             if depth == 0:
                 return i + 1
         i += 1
-    return n
+    return -1
 
 
 def path_start(code, i):
@@ -730,14 +743,21 @@ def receiver_start(code, end):
         return i
 
 
+def qualifier_ok(qualifier):
+    """A path qualifier before an own event type: none, or one rooted in this crate, so that a
+    dependency's type of the same name is not taken for the module's own."""
+    qualifier = qualifier.strip()
+    return qualifier == "" or re.match(r"(?:crate|self|super)\s*::", qualifier) is not None
+
+
 def own_receiver(text, idents):
     """Whether `text` is, to the eye, one of the named modules' own event types: `Own`, `Own { .. }`,
     `Own::new(..)` or `Own::Variant` (optionally module-qualified), and nothing chained after."""
     names = sorted(idents)
     if not names:
         return False
-    head = re.match(r"(?:\w+\s*::\s*)*?(?:" + "|".join(re.escape(n) for n in names) + r")\b", text.strip())
-    if not head:
+    head = re.match(r"((?:\w+\s*::\s*)*?)(?:" + "|".join(re.escape(n) for n in names) + r")\b", text.strip())
+    if not head or not qualifier_ok(head.group(1)):
         return False
     rest = text.strip()[head.end() :].strip()
     if not rest:
@@ -758,22 +778,25 @@ def emit_calls(code):
     literal event name, or None when it is not a plain non-empty string literal), `typed` (a typed
     event's own `emit(&handle)`; detail is how its receiver reads: ("method", receiver text) or
     ("path", the path before `::emit`, the first argument)), or `unreadable` (detail is the argument
-    count)."""
+    count). The literal event name is read from `code`; how a receiver reads comes from `shape` (the
+    same text with string and char literal contents blanked, so a `(` inside one is not a bracket)."""
     calls = []
+    shape = blank(code, keep_strings=False)
     for m in EMIT_CALL.finditer(code):
         method = m.group(2)
         raw, index, typed_ok = RAW_EMIT[method]
         shift = 1 if m.group(1) else 0  # a path-form call carries the receiver as an argument
-        args = split_args(code, m.end())
+        spans = split_arg_spans(shape, m.end())  # counted on `shape`, so a `(` in a char literal is not a bracket
+        args = [code[x:y] for x, y in spans]
         if len(args) == raw + shift:
             literal = STRING_LITERAL.match(args[index + shift])
             calls.append((m.start(), method, "raw", literal.group(1) if literal and literal.group(1) else None))
         elif typed_ok and len(args) == raw - 1 + shift:
             if shift:
-                prefix = code[path_start(code, m.start()) : m.start()].strip()
-                detail = ("path", prefix, args[0])
+                prefix = shape[path_start(shape, m.start()) : m.start()].strip()
+                detail = ("path", prefix, shape[spans[0][0] : spans[0][1]])
             else:
-                detail = ("method", code[receiver_start(code, m.start()) : m.start()].strip())
+                detail = ("method", shape[receiver_start(shape, m.start()) : m.start()].strip())
             calls.append((m.start(), method, "typed", detail))
         else:
             calls.append((m.start(), method, "unreadable", len(args)))
@@ -785,10 +808,72 @@ def typed_receiver_is_own(detail, idents):
     if detail[0] == "method":
         return own_receiver(detail[1], idents)
     _kind, prefix, first = detail
-    last = re.findall(r"\w+", prefix)[-1:]  # `Own::emit(&e, ..)` names the type in the path
-    if last and last[0] in idents:
-        return True
+    if idents:  # `Own::emit(&e, ..)` names the type in the path
+        named = re.fullmatch(r"((?:\w+\s*::\s*)*?)(?:" + "|".join(re.escape(n) for n in sorted(idents)) + r")\s*(?:::\s*<[^>]*>\s*)?", prefix)
+        if named and qualifier_ok(named.group(1)):
+            return True
     return own_receiver(re.sub(r"^&\s*(?:mut\s+)?", "", first.strip()), idents)  # `Event::emit(&Own { .. }, ..)`
+
+
+def use_leaves(text, prefix=()):
+    """(path segments, bound name) for every name a `use` tree brings in: groups are expanded, `as`
+    renames give the bound name, a glob binds `*`, and a leading `::` is the segment `::`. A tree it
+    cannot read is yielded as (prefix, None)."""
+    text = text.strip()
+    if text.startswith("::"):
+        prefix, text = prefix + ("::",), text[2:].strip()
+    group = re.match(r"((?:\w+\s*::\s*)*)\{", text)
+    if group:
+        segs = prefix + tuple(re.findall(r"\w+", group.group(1)))
+        end = skip_group(text, group.end() - 1)
+        inner = text[group.end() : end - 1] if end > 0 else ""
+        parts, depth, begin = [], 0, 0
+        for k, c in enumerate(inner):
+            depth += c in "{(["
+            depth -= c in "})]"
+            if c == "," and depth == 0:
+                parts.append(inner[begin:k])
+                begin = k + 1
+        parts.append(inner[begin:])
+        for part in parts:
+            if part.strip():
+                yield from use_leaves(part, segs)
+        return
+    leaf = re.fullmatch(r"((?:\w+\s*::\s*)*)(\w+|\*)(?:\s+as\s+(\w+))?", text)
+    if not leaf:
+        yield prefix, None
+        return
+    segs = prefix + tuple(re.findall(r"\w+", leaf.group(1)))
+    last = leaf.group(2)
+    if last == "self" and segs:  # `a::{self}` brings in `a`
+        yield segs, segs[-1]
+        return
+    yield segs + (last,), leaf.group(3) or last
+
+
+def check_event_rebinding(shapes, idents, report):
+    """In a named module the only binding of an own event identifier is its derive. A `use` that
+    brings the name in from outside this crate (plain, renamed or inside a group), a `type` alias of
+    that name, an `extern crate .. as` of it, or any glob from outside this crate (it could bring a
+    dependency's same-named type into a file that does not define it) all fail closed, because each
+    makes `Own { .. }.emit(..)` mean something the scan cannot see. `crate`, `self` and `super` roots
+    are fine."""
+    for path, code in shapes:
+        for m in TYPE_ALIAS.finditer(code):
+            if m.group(1) in idents:
+                report(path, line_of(code, m.start()), f"a named account module declares a type alias named {m.group(1)!r}, which is an event type of its own (the name must stay bound to its derive)")
+        for m in EXTERN_CRATE_RENAME.finditer(code):
+            if m.group(1) in idents:
+                report(path, line_of(code, m.start()), f"a named account module renames an extern crate to {m.group(1)!r}, which is an event type of its own (the name must stay bound to its derive)")
+        for m in USE_STATEMENT.finditer(code):
+            body = re.sub(r"^use\b", "", m.group(0)).rstrip(";")
+            for segs, name in use_leaves(body):
+                line = line_of(code, m.start())
+                if name is None:
+                    report(path, line, "a named account module has a use declaration the scan cannot read (it could rebind an event type of its own)")
+                elif segs[0] not in ("crate", "self", "super") and (name == "*" or name in idents):
+                    what = "a glob import" if name == "*" else f"an import of {name!r}, an event type of its own,"
+                    report(path, line, f"a named account module has {what} from outside this crate (the name must stay bound to its derive; import from crate::, self:: or super::)")
 
 
 def account_event_names(named_rust, report):
@@ -798,9 +883,10 @@ def account_event_names(named_rust, report):
     type of the modules' own to derive it from, a script evaluated in a webview, and an `emit` that is
     passed around instead of called all fail closed, since each could carry account state past the
     fence."""
-    names, idents, accessors, typed_sites = set(), set(), set(), []
+    names, idents, accessors, typed_sites, shapes = set(), set(), set(), [], []
     for path, text in named_rust:
         code = blank(text, keep_strings=True)
+        shapes.append((path, blank(code, keep_strings=False)))
 
         def fail(offset, why):
             report(path, line_of(code, offset), why)
@@ -840,6 +926,7 @@ def account_event_names(named_rust, report):
     for path, line, detail in typed_sites:
         if not typed_receiver_is_own(detail, idents):
             report(path, line, "a named account module sends a typed event whose receiver is not visibly one of the modules' own event types (write `Own { .. }`, `Own` or `Own::new(..)` at the call; a variable or a call result cannot be fenced)")
+    check_event_rebinding(shapes, idents, report)
     return sorted(names), sorted(idents), sorted(accessors)
 
 

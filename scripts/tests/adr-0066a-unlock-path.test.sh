@@ -903,6 +903,83 @@ for body in 'Own { name: "}" }.emit(app).ok();' 'Own::new(")").emit(app).ok();' 
   event_fixture "$d" "$OWN" "fn go(app: &H) { $body }"
   expect "control: a bracket inside a string in an own receiver is read as a string: $body" 0 "ok" "$d"
 done
+echo "a char literal's bracket is not a bracket (planning's Y3 follow-up on be25f664)"
+for body in "events::wrap(Own { x: '(' }).emit(app).ok();" "Event::emit(&events::wrap(Own { x: '(' }), app).ok();" "events::wrap(Own { x: '[' }).emit(app).ok();" "events::wrap(Own { x: '\\'' }).emit(app).ok();"; do
+  fresh
+  event_fixture "$d" "$OWN" "fn go(app: &H) { $body }"
+  expect "a char bracket does not hide a factory around an own event: $body" 1 "account/mod.rs:2: a named account module sends a typed event whose receiver is not visibly" "$d"
+done
+for body in "Own { x: '(' }.emit(app).ok();" "Event::emit(&Own { x: '(' }, app).ok();" "Own::new(')').emit(app).ok();"; do
+  fresh
+  event_fixture "$d" "$OWN" "fn go(app: &H) { $body }"
+  expect "control: a char bracket inside an own receiver is read as a char: $body" 0 "ok" "$d"
+done
+for body in "events::wrap(Own { x: b'(' }).emit(app).ok();" "events::wrap(Own { x: b')' }, 1).emit(app).ok();"; do
+  fresh
+  event_fixture "$d" "$OWN" "fn go(app: &H) { $body }"
+  expect "a byte char bracket does not hide a factory either: $body" 1 "account/mod.rs:2: a named account module sends a typed event whose receiver is not visibly" "$d"
+done
+for body in "Own { x: b'(' }.emit(app).ok();" "Own { x: ')' }.emit(app).ok();" "Own { x: '\"' }.emit(app).ok();" "Event::emit(&Own { x: ')' }, app).ok();" "Event::emit(&Own { x: b'(' }, app).ok();" "Own::<{ b'>' }>::emit(&e, app).ok();"; do
+  fresh
+  event_fixture "$d" "$OWN" "fn go(app: &H) { $body }"
+  expect "control: a bracket in a char or byte literal inside an own receiver is read as a literal: $body" 0 "ok" "$d"
+done
+echo "an own receiver's qualifier must be this crate's (planning's R2)"
+for body in 'other_dep::Own { x: 1 }.emit(app).ok();' 'other_dep::Own::new(1).emit(app).ok();' 'other_dep::Own::emit(&e, app).ok();' 'Event::emit(&other_dep::Own { x: 1 }, app).ok();' \
+            '::Own { x: 1 }.emit(app).ok();' '::other_dep::Own { x: 1 }.emit(app).ok();' 'a::b::Own::Opened.emit(app).ok();' 'other_dep::Own::emit_to(&e, app, t).ok();' \
+            'other_dep::crate::Own { x: 1 }.emit(app).ok();' 'other_dep::self::Own::new(1).emit(app).ok();' 'other_dep::super::Own::emit(&e, app).ok();' 'Own::helper::emit(&e, app).ok();'; do
+  fresh
+  event_fixture "$d" "$OWN" "fn go(app: &H) { $body }"
+  expect "a qualifier that is not crate::, self:: or super:: fails closed: $body" 1 "account/mod.rs:2: a named account module sends a typed event whose receiver is not visibly" "$d"
+done
+for body in 'crate::account::events::Own { x: 1 }.emit(app).ok();' 'self::Own::new(1).emit(app).ok();' 'super::Own { x: 1 }.emit(app).ok();' 'super::super::Own { x: 1 }.emit(app).ok();' \
+            'crate::Own::emit(&e, app).ok();' 'Event::emit(&crate::Own { x: 1 }, app).ok();' 'self::Own::<u8>::emit(&e, app).ok();'; do
+  fresh
+  event_fixture "$d" "$OWN" "fn go(app: &H) { $body }"
+  expect "control: a crate-rooted qualifier is this crate's own: $body" 0 "ok" "$d"
+done
+echo "an own event identifier has no binding but its derive (planning's R3)"
+for use in 'use other_dep::Notice as Own;' 'use other_dep::Own;' 'use other_dep::{Notice as Own};' 'use other_dep::{Foo, Notice as Own};' 'pub use other_dep::Own;' 'use other_dep::{nested::{Own}};' 'use ::other_dep::Own;' 'use {other_dep::Own};' 'use other_dep::{nested::{Foo, Own}};' 'use other_dep::Own::{self};' 'use other_dep::{Own::{self}, Foo};'; do
+  fresh
+  event_fixture "$d" "$OWN" "$use" 'fn go(app: &H) { Own { x: 1 }.emit(app).ok(); }'
+  expect "an import that binds an own name from outside this crate fails closed: $use" 1 "account/mod.rs:2: a named account module has an import of 'Own'" "$d"
+done
+for use in 'use other_dep::*;' 'pub use other_dep::*;' 'use other_dep::{Foo, *};' 'use ::other_dep::*;'; do
+  fresh
+  event_fixture "$d" "$OWN" "$use" 'fn go(app: &H) { Own { x: 1 }.emit(app).ok(); }'
+  expect "a glob import from outside this crate fails closed: $use" 1 "account/mod.rs:2: a named account module has a glob import" "$d"
+done
+fresh
+event_fixture "$d" "$OWN" 'type Own = other_dep::Notice;' 'fn go(app: &H) { Own { x: 1 }.emit(app).ok(); }'
+expect "a type alias of an own name fails closed" 1 "account/mod.rs:2: a named account module declares a type alias named 'Own'" "$d"
+fresh
+event_fixture "$d" "$OWN" 'extern crate other_dep as Own;' 'fn go(app: &H) { Own { x: 1 }.emit(app).ok(); }'
+expect "an extern crate renamed to an own name fails closed" 1 "account/mod.rs:2: a named account module renames an extern crate to 'Own'" "$d"
+fresh
+event_fixture "$d" "$OWN" 'mod b { use other_dep::Notice as Own; fn go(app: &H) { Own { x: 1 }.emit(app).ok(); } }'
+expect "...also inside a nested module" 1 "account/mod.rs:2: a named account module has an import of 'Own'" "$d"
+fresh
+event_fixture "$d" "$OWN" 'use r#other_dep::Notice as Own;' 'fn go(app: &H) { Own { x: 1 }.emit(app).ok(); }'
+expect "a use the scan cannot read fails closed, since it could rebind an own name" 1 "account/mod.rs:2: a named account module has a use declaration the scan cannot read" "$d"
+fresh
+event_fixture "$d" "$OWN" 'let a = "use other_dep::*;"; let b = "type Own = x;"; let c = "use other_dep::Own;"; // use other_dep::*;' 'fn go(app: &H) { Own { x: 1 }.emit(app).ok(); }'
+expect "control: a use or type alias inside a string or a comment is not one" 0 "ok" "$d"
+for use in 'use crate::{a::{B, C}, d::E};' 'use std::{self};' 'use super::{events::{Own, Other}, helpers::*};' 'use other_dep::Foo::{self};' 'use other_dep::{Foo, };' 'use super::events::Own;' 'use super::*;' 'use crate::events::*;' 'use crate::events::{Own, Other};' 'use self::inner::Own;' 'use other_dep::Foo;' 'use other_dep::{Foo, Bar as Baz};' 'use other_dep::Notice as Alias;' 'use other_dep::Own as Renamed;' 'type Other = other_dep::Notice;'; do
+  fresh
+  event_fixture "$d" "$OWN" "$use" 'fn go(app: &H) { Own { x: 1 }.emit(app).ok(); }'
+  expect "control: $use is not a rebinding of an own name" 0 "ok" "$d"
+done
+echo "a b or c raw-string prefix is a raw string (planning's R4)"
+for lit in 'br"\"' 'cr"\"' 'br#"\"#' 'cr##"\"##'; do
+  fresh
+  event_fixture "$d" "$OWN" "fn go(app: &H) { let s = $lit; let u = \"a\"; let v = \"//\"; events::make().emit(app).ok(); }"
+  expect "a raw string with a prefix does not shift the lexer, so no later string reads as a comment over the emit: $lit" 1 "account/mod.rs:2: a named account module sends a typed event whose receiver is not visibly" "$d"
+done
+for body in 'let s = br"x"; Own { x: 1 }.emit(app).ok();' 'let s = br#"a"b"#; Own { x: 1 }.emit(app).ok();' 'let s = cr"(("; Own { x: 1 }.emit(app).ok();' 'let barr = r"x"; let fabr = 1; Own { x: 1 }.emit(app).ok();'; do
+  fresh
+  event_fixture "$d" "$OWN" "fn go(app: &H) { $body }"
+  expect "control: a prefixed raw string is read whole: $body" 0 "ok" "$d"
+done
 echo "an injected initialization script is an eval too (04c's Y11)"
 for body in 'b.initialization_script(&format!("window.dispatchEvent(new CustomEvent(\"{}\"))", n));' 'WebviewWindowBuilder::initialization_script(b, js);' 'b.initialization_script_for_all_frames(js);' 'b.with_initialization_script(js);' 'b.set_initialization_script_later(js);'; do
   fresh
