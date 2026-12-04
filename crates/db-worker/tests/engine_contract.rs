@@ -66,7 +66,10 @@ fn decode(artifact: &Value) -> Vec<u8> {
         .decode(artifact["base64"].as_str().unwrap())
         .unwrap();
     assert_eq!(
-        format!("{:x}", Sha256::digest(&bytes)),
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
         artifact["sha256"].as_str().unwrap()
     );
     bytes

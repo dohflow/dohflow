@@ -569,9 +569,9 @@ fn adr_vector_key(literal: &str) -> DerivedIdKey {
 }
 
 fn hmac_hex(key: &DerivedIdKey, message: &[u8]) -> String {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key.as_bytes()).unwrap();
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key.as_bytes()).unwrap();
     mac.update(message);
     mac.finalize()
         .into_bytes()

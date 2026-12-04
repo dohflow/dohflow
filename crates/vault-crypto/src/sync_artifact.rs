@@ -31,7 +31,7 @@
 //! Nothing here puts a key, a plaintext or a blob in an error, a `Debug` output or a log.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
+use aes_gcm::{Aes256Gcm, Key};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
@@ -62,8 +62,8 @@ fn expand(key: &EpochKey, info: &[u8]) -> SecretBytes<32> {
 }
 
 fn hmac_sha256(key: &SecretBytes<32>, message: &[u8]) -> [u8; 32] {
-    let mut mac =
-        <Hmac<Sha256> as Mac>::new_from_slice(key.expose()).expect("HMAC takes a key of any size");
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key.expose())
+        .expect("HMAC takes a key of any size");
     mac.update(message);
     mac.finalize().into_bytes().into()
 }
@@ -134,9 +134,9 @@ fn object_key(key: &EpochKey, id: &ArtifactId) -> SecretBytes<32> {
 const ZERO_NONCE: [u8; 12] = [0; 12];
 
 fn encrypt(aead: &SecretBytes<32>, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, ()> {
-    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(aead.expose()))
+    Aes256Gcm::new(<&Key<Aes256Gcm>>::from(aead.expose()))
         .encrypt(
-            Nonce::from_slice(&ZERO_NONCE),
+            (&ZERO_NONCE).into(),
             Payload {
                 msg: plaintext,
                 aad,
@@ -146,9 +146,9 @@ fn encrypt(aead: &SecretBytes<32>, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u
 }
 
 fn decrypt(aead: &SecretBytes<32>, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, ()> {
-    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(aead.expose()))
+    Aes256Gcm::new(<&Key<Aes256Gcm>>::from(aead.expose()))
         .decrypt(
-            Nonce::from_slice(&ZERO_NONCE),
+            (&ZERO_NONCE).into(),
             Payload {
                 msg: ciphertext,
                 aad,
