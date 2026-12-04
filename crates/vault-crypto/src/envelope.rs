@@ -15,7 +15,7 @@
 //! AEAD is **AES-256-GCM** with a fresh random 96-bit nonce per wrap (ADR 0002).
 
 use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
+use aes_gcm::{Aes256Gcm, Key};
 use zeroize::Zeroize;
 
 use crate::{Argon2Params, Kek, Salt, VaultCryptoError, ALGORITHM, SALT_LEN};
@@ -99,11 +99,11 @@ pub struct WrappedDek {
 /// [`VaultCryptoError::Rng`] if the nonce cannot be sampled, or
 /// [`VaultCryptoError::KeyWrap`] if the AEAD encryption fails.
 pub fn wrap_dek(kek: &Kek, dek: &Dek) -> Result<WrappedDek, VaultCryptoError> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(kek.expose_bytes()));
+    let cipher = Aes256Gcm::new(<&Key<Aes256Gcm>>::from(kek.expose_bytes()));
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::getrandom(&mut nonce).map_err(|_| VaultCryptoError::Rng)?;
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce), dek.expose_bytes().as_ref())
+        .encrypt((&nonce).into(), dek.expose_bytes().as_ref())
         .map_err(|_| VaultCryptoError::KeyWrap)?;
     Ok(WrappedDek { nonce, ciphertext })
 }
@@ -118,12 +118,9 @@ pub fn wrap_dek(kek: &Kek, dek: &Dek) -> Result<WrappedDek, VaultCryptoError> {
 /// [`VaultCryptoError::KeyUnwrap`] if the AEAD tag does not verify (wrong KEK)
 /// or the recovered plaintext is not [`DEK_LEN`] bytes.
 pub fn unwrap_dek(kek: &Kek, wrapped: &WrappedDek) -> Result<Dek, VaultCryptoError> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(kek.expose_bytes()));
+    let cipher = Aes256Gcm::new(<&Key<Aes256Gcm>>::from(kek.expose_bytes()));
     let mut plaintext = cipher
-        .decrypt(
-            Nonce::from_slice(&wrapped.nonce),
-            wrapped.ciphertext.as_ref(),
-        )
+        .decrypt((&wrapped.nonce).into(), wrapped.ciphertext.as_ref())
         .map_err(|_| VaultCryptoError::KeyUnwrap)?;
     if plaintext.len() != DEK_LEN {
         plaintext.zeroize();

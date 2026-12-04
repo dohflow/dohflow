@@ -215,8 +215,21 @@ impl std::fmt::Display for HexDigest<'_> {
 fn sha256_file(path: &Path) -> Result<String, KernelError> {
     let mut file = File::open(path).map_err(io("hashing rekey file"))?;
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).map_err(io("hashing rekey file"))?;
-    Ok(format!("{:x}", hasher.finalize()))
+    let mut buf = [0_u8; 65536];
+    loop {
+        // Retry an interrupted read, as `io::copy` did before the sha2 0.11 move.
+        let n = match std::io::Read::read(&mut file, &mut buf) {
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(io("hashing rekey file")(error)),
+        };
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok(HexDigest(&digest).to_string())
 }
 
 /// Write the journal by temp file, `fsync`, rename, directory `fsync` — the
@@ -753,6 +766,34 @@ pub(crate) fn finish_rotation(db_path: &Path, stop: Option<CrashPoint>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha256_file_matches_the_published_known_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let abc = dir.path().join("abc");
+        std::fs::write(&abc, b"abc").unwrap();
+        // FIPS 180-4 example: SHA-256("abc").
+        assert_eq!(
+            sha256_file(&abc).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            sha256_file(&empty).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        // Longer than the 64 KiB read buffer, so the read loop runs more than once. 100,000 bytes of
+        // 'a' is not a published vector, so compare with the one-shot digest of the same bytes.
+        let long = dir.path().join("long");
+        let bytes = vec![b'a'; 100_000];
+        std::fs::write(&long, &bytes).unwrap();
+        let one_shot: [u8; 32] = Sha256::digest(&bytes).into();
+        assert_eq!(
+            sha256_file(&long).unwrap(),
+            HexDigest(&one_shot).to_string()
+        );
+    }
 
     #[test]
     fn required_space_adds_margin_and_blob_bytes_only_without_links() {

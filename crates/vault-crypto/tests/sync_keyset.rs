@@ -351,13 +351,13 @@ fn errors_and_debug_output_carry_no_key_bytes() {
 #[test]
 #[should_panic(expected = "SeedRng asked for more than its seed")]
 fn the_one_shot_generator_stops_rather_than_invent_bytes() {
-    use hpke::rand_core::RngCore;
+    use hpke::rand_core::TryRng;
     let mut rng = vault_crypto::sync_keyset::SeedRng::new(&secret32(&[7; 32]));
     let mut first = [0_u8; 32];
-    rng.fill_bytes(&mut first);
+    rng.try_fill_bytes(&mut first).unwrap();
     assert_eq!(first, [7; 32]);
     let mut more = [0_u8; 1];
-    rng.fill_bytes(&mut more);
+    rng.try_fill_bytes(&mut more).unwrap();
 }
 
 // ---- the RFC 9180 A.1 vector, both ways ----------------------------------------------------------------
@@ -368,7 +368,7 @@ fn the_rfc_9180_a1_vector_opens_and_reproduces_with_aes_128_gcm() {
     use hpke::kdf::HkdfSha256;
     use hpke::kem::X25519HkdfSha256;
     use hpke::{
-        single_shot_open, single_shot_seal, Deserializable, OpModeR, OpModeS, Serializable,
+        single_shot_open, single_shot_seal_with_rng, Deserializable, OpModeR, OpModeS, Serializable,
     };
     use vault_crypto::sync_keyset::SeedRng;
 
@@ -434,7 +434,7 @@ fn the_rfc_9180_a1_vector_opens_and_reproduces_with_aes_128_gcm() {
         <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(&unhex("pkRm", vector)).unwrap();
     let seed = vault_crypto::SecretBytes::<32>::from_slice(&unhex("ikmE", vector)).unwrap();
     let mut rng = SeedRng::new(&seed);
-    let (enc, sealed) = single_shot_seal::<AesGcm128, HkdfSha256, X25519HkdfSha256, _>(
+    let (enc, sealed) = single_shot_seal_with_rng::<AesGcm128, HkdfSha256, X25519HkdfSha256>(
         &OpModeS::Base,
         &public,
         &info,
