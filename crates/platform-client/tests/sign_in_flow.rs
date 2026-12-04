@@ -475,8 +475,14 @@ fn the_service_interval_is_clamped_and_can_change_between_polls() {
         network(),
     ]);
     let clock = FakeClock::at(T0);
+    assert_eq!(ms(flow.interval()), 3000);
     assert_eq!(ms(wait_of(&flow.poll(&client, &clock))), 3000);
     assert_eq!(ms(wait_of(&flow.poll(&client, &clock))), 5000);
+    assert_eq!(
+        ms(flow.interval()),
+        5000,
+        "a pending answer sets the interval"
+    );
     assert_eq!(ms(wait_of(&flow.poll(&client, &clock))), 5000);
 }
 
@@ -556,6 +562,11 @@ fn the_begin_interval_is_clamped_too() {
         (4000, 4000),
     ] {
         let (client, _fake, mut flow) = start(vec![begin_answer("pt", "111111", said), network()]);
+        assert_eq!(
+            ms(flow.interval()),
+            want,
+            "the interval read before any poll is the clamped begin interval ({said})"
+        );
         let clock = FakeClock::at(T0);
         assert_eq!(
             ms(wait_of(&flow.poll(&client, &clock))),

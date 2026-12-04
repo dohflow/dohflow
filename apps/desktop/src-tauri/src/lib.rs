@@ -12,6 +12,7 @@ pub mod connector_refresh;
 pub mod data_dir;
 pub mod ipc;
 // Runtime isolation probe (personal-cfo-0hp6) — debug builds only.
+mod account;
 #[cfg(debug_assertions)]
 mod isolation_probe;
 pub mod navigation_guard;
@@ -53,6 +54,13 @@ macro_rules! app_commands {
             ipc::commands::lock_vault,
             ipc::commands::change_password,
             ipc::commands::rotate_vault_key,
+            ipc::account_commands::dohflow_account_session,
+            ipc::account_commands::dohflow_account_status,
+            ipc::account_commands::dohflow_account_sign_in_begin,
+            ipc::account_commands::dohflow_account_sign_in_poll,
+            ipc::account_commands::dohflow_account_sign_in_stop,
+            ipc::account_commands::dohflow_account_sign_out,
+            ipc::account_commands::dohflow_account_devices,
             ipc::commands::touch_id_status,
             ipc::commands::touch_id_enable,
             ipc::commands::touch_id_disable,

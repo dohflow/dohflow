@@ -6,6 +6,7 @@
 //! - [`dto`] — serde + `specta::Type` wire types and their conversions.
 //! - [`error::IpcError`] — the single, non-leaky error type the frontend sees.
 
+pub mod account_commands;
 pub mod commands;
 pub mod dto;
 pub mod error;

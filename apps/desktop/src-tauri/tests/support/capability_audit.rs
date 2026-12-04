@@ -266,7 +266,7 @@ fn parse_capability(file: &str, text: &str) -> Result<Capability, Violation> {
 
 /// Command idents out of the command list: the `app_commands!` macro (the commands
 /// every build has) and `ipc_builder` (the desktop-only ones it splices in). Scans for
-/// every `ipc::commands::` occurrence in that region rather than line-by-line, so a
+/// every `ipc::commands::` (or `ipc::<area>_commands::`) occurrence in that region rather than line-by-line, so a
 /// rustfmt reflow can never silently drop a command from the comparison.
 pub fn registered_commands(lib_rs: &str) -> BTreeSet<String> {
     let Some(start) = lib_rs.find("macro_rules! app_commands") else {
@@ -278,15 +278,22 @@ pub fn registered_commands(lib_rs: &str) -> BTreeSet<String> {
     let end = lib_rs[start + builder..]
         .find("\n}\n")
         .map_or(lib_rs.len(), |e| e + start + builder);
+    // A command is registered by path: `ipc::commands::<name>`, or `ipc::<area>_commands::<name>`
+    // for a command file that keeps its own area's commands (the ADR 0066-A account module does).
+    let ident = |s: &str| {
+        s.chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect::<String>()
+    };
     lib_rs[start..end]
-        .split("ipc::commands::")
+        .split("ipc::")
         .skip(1)
-        .map(|rest| {
-            rest.chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect::<String>()
+        .filter_map(|rest| {
+            let module = ident(rest);
+            let after = rest[module.len()..].strip_prefix("::")?;
+            (module == "commands" || module.ends_with("_commands")).then(|| ident(after))
         })
-        .filter(|ident| !ident.is_empty())
+        .filter(|name| !name.is_empty())
         .collect()
 }
 

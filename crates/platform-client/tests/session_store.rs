@@ -477,6 +477,26 @@ fn a_retry_sends_the_same_bearer_with_no_body_and_a_success_consumes_the_handle(
 }
 
 #[test]
+fn a_retry_answered_401_is_done_the_service_no_longer_honors_the_token() {
+    let unauthorized = Ok(Response {
+        status: 401,
+        retry_after_secs: None,
+        body: br#"{"error":{"code":"Unauthorized","message":"m"}}"#.to_vec(),
+    });
+    let r = rig(vec![Err(TransportError("connect")), unauthorized]);
+    r.faults.lock().unwrap().store = Some(SecretError::Platform { code: -1 });
+    let failure = r
+        .sessions
+        .finish_sign_in(&r.client, collected(TOKEN))
+        .unwrap_err();
+    let pending = failure.pending_revoke.unwrap();
+    pending
+        .retry(&r.client)
+        .expect("a dead token needs no revoke, so the handle is consumed");
+    assert_eq!(r.seen.borrow().len(), 2, "one failed revoke and one retry");
+}
+
+#[test]
 fn a_retry_that_fails_gives_the_handle_back_and_the_keychain_is_never_written() {
     let r = rig(vec![
         Err(TransportError("connect")),

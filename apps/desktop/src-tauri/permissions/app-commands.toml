@@ -177,6 +177,20 @@ commands.allow = [
   # Pre-listed for the in-flight paged-transaction-read work (wave2 Part A);
   # remove if that command lands under a different name.
   "transaction_page",
+  # The DohFlow account (personal-cfo-2bxkg.6, ADR 0066-A): a credential, never an unlock. These
+  # touch no vault data and no kernel state (the platform client has no local household, member or
+  # vault id in its vocabulary), call only the account service's documented routes on its pinned
+  # host, and hold the session in the Keychain. dohflow_account_sign_in_begin accepts an email
+  # address inbound and sends it to that service in one request. CAVEAT: like the connector
+  # commands below, re-evaluate this group before granting allow-app-commands to any non-main
+  # window.
+  "dohflow_account_session",
+  "dohflow_account_status",
+  "dohflow_account_sign_in_begin",
+  "dohflow_account_sign_in_poll",
+  "dohflow_account_sign_in_stop",
+  "dohflow_account_sign_out",
+  "dohflow_account_devices",
   # Connectors (personal-cfo-gglk, ADR 0060). connector_forget lives in
   # destructive-commands.toml: it is a hard, un-op-logged DELETE of a stored
   # credential (a new setup token costs the user a Bridge visit). CAVEAT:

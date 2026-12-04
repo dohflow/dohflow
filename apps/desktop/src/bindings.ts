@@ -18,6 +18,13 @@ export const commands = {
 	lockVault: () => typedError<VaultStatusDto, IpcError>(__TAURI_INVOKE("lock_vault")),
 	changePassword: (input: ChangePasswordInput) => typedError<VaultStatusDto, IpcError>(__TAURI_INVOKE("change_password", { input })),
 	rotateVaultKey: (input: RotateVaultKeyInput) => typedError<VaultStatusDto, IpcError>(__TAURI_INVOKE("rotate_vault_key", { input })),
+	dohflowAccountSession: () => typedError<AccountSessionDto, IpcError>(__TAURI_INVOKE("dohflow_account_session")),
+	dohflowAccountStatus: () => typedError<AccountStatusDto, IpcError>(__TAURI_INVOKE("dohflow_account_status")),
+	dohflowAccountSignInBegin: (input: AccountSignInBeginInput) => typedError<AccountSignInBeginDto, IpcError>(__TAURI_INVOKE("dohflow_account_sign_in_begin", { input })),
+	dohflowAccountSignInPoll: () => typedError<AccountSignInPollDto, IpcError>(__TAURI_INVOKE("dohflow_account_sign_in_poll")),
+	dohflowAccountSignInStop: () => typedError<AccountSessionDto, IpcError>(__TAURI_INVOKE("dohflow_account_sign_in_stop")),
+	dohflowAccountSignOut: () => typedError<AccountSignOutDto, IpcError>(__TAURI_INVOKE("dohflow_account_sign_out")),
+	dohflowAccountDevices: () => typedError<AccountDevicesDto, IpcError>(__TAURI_INVOKE("dohflow_account_devices")),
 	touchIdStatus: () => __TAURI_INVOKE<TouchIdStatusDto>("touch_id_status"),
 	touchIdEnable: (input: TouchIdEnableInput) => typedError<TouchIdEnableDto, IpcError>(__TAURI_INVOKE("touch_id_enable", { input })),
 	touchIdDisable: () => typedError<TouchIdStatusDto, IpcError>(__TAURI_INVOKE("touch_id_disable")),
@@ -356,6 +363,26 @@ export type AccountAvailabilityDto = {
 	headroom: MoneyDto,
 };
 
+/**  One device of the household's list (AC3: list-only, no enroll or revoke). */
+export type AccountDeviceDto = {
+	device_id: string,
+	device_key_fingerprint: string,
+	enrolled_at: string,
+	revoked_at: string | null,
+	revoked: boolean,
+};
+
+/**  The household's devices, revoked ones included. */
+export type AccountDevicesDto = {
+	state: AccountDevicesState,
+	device_limit: number | null,
+	devices: AccountDeviceDto[],
+};
+
+export type AccountDevicesState = "not_signed_in" | "no_household" |
+/**  The household has no Sync vault yet: an empty list, not an error. */
+"no_vault_yet" | "listed" | "offline" | "rate_limited" | "server_error" | "session_ended";
+
 /**  Boolean classification flags for an account. Mirrors [`AccountFlags`]. */
 export type AccountFlagsDto = {
 	/**  A retirement account. */
@@ -385,6 +412,34 @@ export type AccountHistoryDto = {
 	days: HistoryDayDto[],
 };
 
+/**  The account's household: the PLATFORM's household id (never the in-vault one) and the role. */
+export type AccountHouseholdDto = {
+	/**  The platform-issued id the support row shows. Not a secret, and never logged. */
+	platform_household_id: string,
+	role: AccountRole,
+};
+
+/**  The household's plan, dates as ISO-8601 text exactly as the service sent them. */
+export type AccountPlanDto = {
+	phase: AccountPlanPhase,
+	term_end: string | null,
+	grace_ends_at: string | null,
+	erase_at: string | null,
+};
+
+/**  The plan phases the client can read. */
+export type AccountPlanPhase = "none" | "active" | "grace" | "retention" | "erased";
+
+/**  Whether the service could be reached for a read. */
+export type AccountReach =
+/**  Nothing was asked: signed out, or no session. */
+"not_asked" | "ok" | "offline" | "rate_limited" | "server_error" |
+/**  The service no longer honors the stored session; it has been signed out on this Mac. */
+"session_ended";
+
+/**  A household role. There are exactly two (owner decision 2026-10-30): never a viewer. */
+export type AccountRole = "primary" | "partner";
+
 /**
  *  One projected series — a liquid account or the synthetic "Unallocated cash"
  *  bucket (`account_id == null`) — for the multi-series chart + table (ADR 0026
@@ -404,6 +459,92 @@ export type AccountSeriesDto = {
 	tier: string,
 	/**  Per-day projected balance + the events attributed to this series. */
 	days: ForecastDayDto[],
+};
+
+export type AccountServerSignOut = "revoked" | "not_revoked" | "no_token";
+
+/**  The session, from the Keychain and memory only: no network call. */
+export type AccountSessionDto = {
+	state: AccountSessionState,
+	/**  Why the Keychain could not be read, as a stable lowercase code, when `state` is `unknown`. */
+	storage_problem: string | null,
+};
+
+/**  Where the session stands. `unknown` is a Keychain that did not answer cleanly: NOT signed out. */
+export type AccountSessionState = "signed_out" | "signing_in" | "signed_in" | "unknown";
+
+/**  How a sign-in began. */
+export type AccountSignInBeginDto = {
+	outcome: AccountSignInBeginOutcome,
+	/**  The code the person compares with the email's. For display only; never logged. */
+	code: string | null,
+	/**  When the link expires, Unix milliseconds. */
+	expires_at_ms: number | null,
+	/**  How long to wait before the first poll. */
+	poll_in_ms: number | null,
+	storage_problem: string | null,
+};
+
+/**  Input to begin a sign-in. The address is personal: `Debug` is redacted. */
+export type AccountSignInBeginInput = {
+	email: string,
+};
+
+export type AccountSignInBeginOutcome =
+/**  A link was sent; `code`, `expires_at_ms` and `poll_in_ms` are set. */
+"started" |
+/**  A session already exists: sign out first. */
+"already_signed_in" |
+/**  What was typed is not an email address. Nothing was sent. */
+"invalid_email" |
+/**  The Keychain cannot keep a session, so no link was begun (`storage_problem` says why). */
+"storage_unavailable" | "offline" | "rate_limited" | "refused" | "server_error";
+
+export type AccountSignInEnding = "completed" | "expired" | "burned" |
+/**  The session was already collected and its answer lost: sign in again. */
+"used" | "invalid" | "rejected" | "stopped" | "timed_out";
+
+/**  What one poll found. */
+export type AccountSignInPollDto = {
+	outcome: AccountSignInPollOutcome,
+	retry_in_ms: number | null,
+	created: boolean | null,
+	ending: AccountSignInEnding | null,
+	storage_problem: string | null,
+	/**  For `storage_failed`: whether the service confirmed it signed the new session out. */
+	revoked: boolean | null,
+};
+
+export type AccountSignInPollOutcome =
+/**  No sign-in is running. */
+"no_sign_in" |
+/**  Not approved yet: poll again after `retry_in_ms`. */
+"pending" | "offline" | "rate_limited" |
+/**  Signed in and kept. `created` says whether the account is new. */
+"signed_in" |
+/**  Over, and not by success: `ending` says how. */
+"ended" |
+/**  Approved, but the Keychain would not keep the session, so it was signed out at once. */
+"storage_failed";
+
+/**  The result of signing out. Both halves always ran. */
+export type AccountSignOutDto = {
+	server: AccountServerSignOut,
+	/**  Whether the Keychain item is gone. `false` means the delete failed. */
+	local_deleted: boolean,
+};
+
+/**
+ *  What the account card reads. Every field but `session` and `reach` is `None` when it is not
+ *  known.
+ */
+export type AccountStatusDto = {
+	session: AccountSessionState,
+	storage_problem: string | null,
+	reach: AccountReach,
+	household: AccountHouseholdDto | null,
+	plan: AccountPlanDto | null,
+	waitlist: AccountWaitlistState | null,
 };
 
 /**  A read-model view of an account for display. */
@@ -436,6 +577,9 @@ export type AccountViewDto = {
 	 */
 	linked_account_name: string | null,
 };
+
+/**  The on-the-list state of the account's own waitlist entry. */
+export type AccountWaitlistState = "comp_granted" | "on_the_list" | "not_on_the_list";
 
 /**
  *  The outcome of applying an in-app update (personal-cfo-1ik.4): whether the rebuild+reinstall
