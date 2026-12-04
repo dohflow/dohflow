@@ -54,14 +54,23 @@ struct Artifact {
 impl Artifact {
     fn from_bytes(bytes: &[u8]) -> Self {
         Self {
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sha256: Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
             base64: STANDARD.encode(bytes),
         }
     }
 
     fn bytes(&self) -> Vec<u8> {
         let bytes = STANDARD.decode(&self.base64).unwrap();
-        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), self.sha256);
+        assert_eq!(
+            Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            self.sha256
+        );
         bytes
     }
 }

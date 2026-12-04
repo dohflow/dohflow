@@ -11,12 +11,12 @@
 //!
 //! # Randomness
 //!
-//! `hpke` 0.13 draws randomness in exactly one place per seal: a 32-byte seed from which it derives
+//! `hpke` 0.15 draws randomness in exactly one place per seal: a 32-byte seed from which it derives
 //! the ephemeral key. This module draws that seed itself from the operating system (a fallible
 //! call, so a failed source is an error and never a zero key) and hands the crate a [`SeedRng`],
 //! a generator that yields exactly those 32 bytes once. Asking it for one byte more panics: that
 //! can only mean `hpke` changed how it draws, and a loud stop beats silent reuse. `SeedRng` is
-//! `CryptoRng` only here and is not a general generator. The known-answer tests feed the RFC's
+//! `TryCryptoRng` only here (rand_core 0.10's name for the marker) and is not a general generator. The known-answer tests feed the RFC's
 //! `ikmE` through the same type, so they pin the code that runs in production.
 //!
 //! # Secret handling
@@ -29,8 +29,11 @@
 use hpke::aead::AesGcm256;
 use hpke::kdf::HkdfSha256;
 use hpke::kem::X25519HkdfSha256;
-use hpke::rand_core::{CryptoRng, RngCore};
-use hpke::{single_shot_open, single_shot_seal, Deserializable, OpModeR, OpModeS, Serializable};
+use hpke::rand_core::{TryCryptoRng, TryRng};
+use hpke::{
+    single_shot_open, single_shot_seal_with_rng, Deserializable, OpModeR, OpModeS, Serializable,
+};
+use std::convert::Infallible;
 use sync_core::keys::x25519_public_key_acceptable;
 use sync_core::membership::SEALED_KEYS_CIPHERTEXT_LEN;
 use zeroize::Zeroizing;
@@ -95,22 +98,24 @@ impl SeedRng {
     }
 }
 
-impl RngCore for SeedRng {
-    fn next_u32(&mut self) -> u32 {
+impl TryRng for SeedRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
         let mut bytes = [0_u8; 4];
-        self.fill_bytes(&mut bytes);
-        u32::from_le_bytes(bytes)
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
     }
 
-    fn next_u64(&mut self) -> u64 {
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
         let mut bytes = [0_u8; 8];
-        self.fill_bytes(&mut bytes);
-        u64::from_le_bytes(bytes)
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
     }
 
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Infallible> {
         let end = self.taken + dest.len();
-        // Unreachable by construction: `hpke` 0.13 asks for exactly its 32-byte private-key size,
+        // Unreachable by construction: `hpke` 0.15 asks for exactly its 32-byte private-key size,
         // once per seal. If that ever changes, stop rather than reuse or invent bytes.
         assert!(
             end <= self.seed.len(),
@@ -118,10 +123,11 @@ impl RngCore for SeedRng {
         );
         dest.copy_from_slice(&self.seed[self.taken..end]);
         self.taken = end;
+        Ok(())
     }
 }
 
-impl CryptoRng for SeedRng {}
+impl TryCryptoRng for SeedRng {}
 
 /// HPKE base-mode single-shot seal of `plaintext` to `recipient_public_key`, with the ephemeral key
 /// derived from `seed`. Low level: it exists so the known-answer tests can fix the seed. Production
@@ -143,7 +149,7 @@ pub fn seal_with_seed(
     let public = <Kem as hpke::Kem>::PublicKey::from_bytes(recipient_public_key)
         .map_err(|_| KeySetError::UnacceptableRecipientKey)?;
     let mut rng = SeedRng::new(seed);
-    let (encapped, ciphertext) = single_shot_seal::<Aead, Kdf, Kem, _>(
+    let (encapped, ciphertext) = single_shot_seal_with_rng::<Aead, Kdf, Kem>(
         &OpModeS::Base,
         &public,
         info,

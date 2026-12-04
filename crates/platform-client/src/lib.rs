@@ -3,8 +3,10 @@
 //! WHAT THIS IS. The single place the app builds a request to the account service. It makes the
 //! calls the desktop account card needs (sign-in begin and poll, sign-out, the account and
 //! household read, the plan, the device list, the waitlist status) and classifies what comes
-//! back. It has no policy and no state: the sign-in loop, the Keychain and the commands that
-//! expose it to the shell are separate pieces that sit on top of it.
+//! back. The client itself has no policy and no state. The sign-in loop ([`SignInFlow`]) is a
+//! state machine on top of it that never sleeps and never spawns (the caller waits, on an
+//! injected [`Clock`]); the Keychain and the commands that expose it to the shell are separate
+//! pieces above that.
 //!
 //! WHAT IT IS NOT. It does not depend on the vault, the kernel, a database or Tauri, and no
 //! unlock path may depend on IT (ADR 0066-A: the account is a credential, never an unlock; the
@@ -24,12 +26,17 @@
 mod client;
 mod endpoint;
 mod secret;
+mod signin;
 mod transport;
 mod wire;
 
 pub use client::{CallError, PlatformClient};
 pub use endpoint::{InvalidPlatformId, PlatformHouseholdId, PINNED_BASE};
 pub use secret::Secret;
+pub use signin::{
+    parse_iso_utc_ms, Clock, Ending, Progress, SignInFlow, SystemClock, BACKOFF_CAP_MS, GRACE_MS,
+    MAX_INTERVAL_MS, MIN_INTERVAL_MS, RETRY_AFTER_CAP_MS,
+};
 pub use transport::{
     Method, Request, Response, Transport, TransportError, UreqTransport, MAX_RESPONSE_BYTES,
 };
