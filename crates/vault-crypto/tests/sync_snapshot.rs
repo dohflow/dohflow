@@ -342,7 +342,7 @@ fn hand_sealed_with(
     plaintext: &[u8],
 ) -> Vec<u8> {
     use aes_gcm::aead::{Aead, KeyInit, Payload};
-    use aes_gcm::{Aes256Gcm, Key, Nonce};
+    use aes_gcm::{Aes256Gcm, Key};
     let id = identity(d);
     let domain = NonceDomain::derive(&VAULT, 1, &id.fingerprint, OBJECT_SNAPSHOT);
     let header = ClearHeader {
@@ -367,9 +367,9 @@ fn hand_sealed_with(
     let mut nonce = [0_u8; 12];
     nonce[..4].copy_from_slice(domain.as_bytes());
     nonce[4..].copy_from_slice(&7_u64.to_be_bytes());
-    let ciphertext = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(aead.expose()))
+    let ciphertext = Aes256Gcm::new(<&Key<Aes256Gcm>>::from(aead.expose()))
         .encrypt(
-            Nonce::from_slice(&nonce),
+            (&nonce).into(),
             Payload {
                 msg: plaintext,
                 aad: &aad,

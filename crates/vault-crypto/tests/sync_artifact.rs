@@ -3,7 +3,7 @@
 //! open path's refusals, the fixed-plaintext guard, the chained re-address and its in-memory reseal.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
+use aes_gcm::{Aes256Gcm, Key};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use sync_core::artifact::{
@@ -135,9 +135,9 @@ fn spec_object_key(key_bytes: &[u8; 32], epoch: u64, id: &ArtifactId) -> [u8; 32
 }
 
 fn raw_seal(object_key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
-    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(object_key))
+    Aes256Gcm::new(<&Key<Aes256Gcm>>::from(object_key))
         .encrypt(
-            Nonce::from_slice(&[0_u8; 12]),
+            (&[0_u8; 12]).into(),
             Payload {
                 msg: plaintext,
                 aad,
