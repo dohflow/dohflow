@@ -21,7 +21,7 @@
 
 [workspace]
 resolver = "2"
-members = ["crates/categorization", "crates/connector-core", "crates/connectors/lunchflow-adapter", "crates/connectors/simplefin-adapter", "crates/core-ids", "crates/core-money", "crates/core-ledger", "crates/forecast-engine", "crates/db-worker", "crates/finance-kernel", "crates/importers/importer-core", "crates/importers/csv-importer", "crates/importers/ofx-importer", "crates/importers/source-presets", "crates/job-runtime", "crates/observability", "crates/pay-schedule", "crates/platform-macos", "crates/platform-mock", "crates/platform-traits", "crates/sync-core", "crates/synthetic-data", "crates/vault-crypto"]
+members = ["crates/categorization", "crates/connector-core", "crates/connectors/lunchflow-adapter", "crates/connectors/simplefin-adapter", "crates/core-ids", "crates/core-money", "crates/core-ledger", "crates/forecast-engine", "crates/db-worker", "crates/finance-kernel", "crates/importers/importer-core", "crates/importers/csv-importer", "crates/importers/ofx-importer", "crates/importers/source-presets", "crates/job-runtime", "crates/observability", "crates/pay-schedule", "crates/platform-macos", "crates/platform-mock", "crates/platform-client", "crates/platform-traits", "crates/sync-core", "crates/synthetic-data", "crates/vault-crypto"]
 
 [workspace.package]
 edition = "2021"
@@ -72,51 +72,56 @@ chrono-tz = "0.10"
 rusqlite = { version = "=0.42.0", features = ["bundled-sqlcipher-vendored-openssl", "uuid"] }
 # Vault-crypto KDF (personal-cfo-j0o): Argon2id key derivation, key-buffer
 # zeroization, and a CSPRNG salt source. Only vault-crypto depends on these.
-argon2 = "0.5"
+argon2 = "0.6"
 zeroize = { version = "1", features = ["derive"] }
 getrandom = "0.2"
 # Best-effort mlock/munlock for protected key buffers (personal-cfo-1t0).
 libc = "0.2"
 # AEAD for the DEK envelope — wrap/unwrap the data key with the KEK
 # (personal-cfo-vhv, ADR 0002). AES-256-GCM, random 96-bit nonce per wrap.
-aes-gcm = { version = "0.10", features = ["zeroize"] }
-# aes-gcm's own zeroize feature only scrubs the GHASH key it derives while constructing a cipher.
-# The AES round keys, the CTR-mode state and the GHASH key schedule live in the crates below, whose
-# zeroize features aes-gcm does not enable. They are named here (and used by vault-crypto) so
-# cargo's feature unification turns them on for every Aes256Gcm in the workspace
-# (personal-cfo-7ie.19).
-aes = { version = "0.8", features = ["zeroize"] }
-ctr = { version = "0.9", features = ["zeroize"] }
-ghash = { version = "0.5", default-features = false, features = ["zeroize"] }
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+# The AES round keys, the CTR-mode state and the GHASH key schedule live in the crates below. aes-gcm
+# 0.11's own zeroize feature turns on the zeroize features of aes and ghash, but not ctr's (the 0.10
+# one scrubbed only the GHASH key it derived). All three are named here and used by vault-crypto so
+# cargo's feature unification turns them on for every Aes256Gcm in the workspace (personal-cfo-7ie.19).
+# Only ctr's entry is needed today (personal-cfo-7ie.22 removed each in turn: without ctr's,
+# tests/aes_zeroize.rs stops compiling; without aes's and ghash's it still passes); the other two stay
+# so the scrub does not depend on aes-gcm's wiring.
+aes = { version = "0.9", features = ["zeroize"] }
+ctr = { version = "0.10", features = ["zeroize"] }
+ghash = { version = "0.6", default-features = false, features = ["zeroize"] }
 # Attachment store (personal-cfo-bcj, ADR 0023): HKDF-SHA256 derives a content-
 # addressing subkey from the DEK; HMAC-SHA256 produces keyed storage IDs over
 # attachment plaintext (dedup without a plaintext-guessable on-disk name). Pure
 # RustCrypto — keeps vault-crypto's no-DB/no-async boundary. Only vault-crypto.
-sha2 = "0.10"
-hkdf = "0.12"
-hmac = "0.12"
-# Strict Ed25519 verification for the Sync membership chain (personal-cfo-g3m.21). Pinned to the 2.x
-# line: 3.x is the next RustCrypto generation and would add a second sha2/digest major. Only
+sha2 = "0.11"
+hkdf = "0.13"
+hmac = "0.13"
+# Strict Ed25519 verification for the Sync membership chain (personal-cfo-g3m.21). On the 3.x line
+# (personal-cfo-7ie.22): it brings curve25519-dalek 5.1, which carries the fix for RUSTSEC-2026-0620, and
+# it shares the sha2/digest generation of the rest of this block. Only
 # `verify_strict` is used to verify; signing (`SigningKey::from_bytes`) is vault-crypto's device and
 # genesis signing (personal-cfo-1cltt.2), the only non-test signer.
-ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast", "zeroize"] }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 subtle = "2"
 # HPKE (RFC 9180) for the Sync key-set sealing of vault-format.md C.6 (personal-cfo-1cltt.2): base
 # mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM, the one suite C.1.4 names. Pinned EXACT
-# and on the 0.13 line on purpose: 0.14 and later move to the next RustCrypto generation (aes-gcm 0.11,
-# sha2 0.11, hkdf 0.13, x25519-dalek 3, rand_core 0.10), which would put a second major of the whole AEAD
-# and hash stack in the tree beside the one the vault already uses, exactly the cost the ed25519-dalek pin
-# above avoids. 0.13.0 resolves to aes-gcm 0.10, hkdf 0.12, sha2 0.10, x25519-dalek 2 (curve25519-dalek 4,
-# already here through ed25519-dalek). Default features are off: P-256 is not a Sync suite. Only
-# vault-crypto uses it. `alloc` is the single-shot seal and open API (heap buffers; no new package).
-# Re-run the RFC 9180 vectors in crates/vault-crypto/tests before any bump. Reopen this pin only for a
-# RustSec advisory against hpke 0.13 or x25519-dalek 2, or for `suite_id` 2 (the hybrid KEM), which is
-# the moment for a whole-workspace RustCrypto generation move.
-hpke = { version = "=0.13.0", default-features = false, features = ["alloc", "x25519"] }
-# hpke's own x25519-dalek entry leaves zeroize off, so the X25519 secret scalar it builds would not be
-# scrubbed on drop. Named here (and used by vault-crypto) so cargo's feature unification turns it on for
-# the copy hpke links, the same device as aes/ctr/ghash above. Pinned to the version hpke 0.13 resolves.
-x25519-dalek = { version = "=2.0.1", default-features = false, features = ["static_secrets", "zeroize"] }
+# and on the 0.15 line (personal-cfo-7ie.22): the whole-workspace RustCrypto generation move (aes-gcm 0.11,
+# sha2 0.11, hkdf 0.13, hmac 0.13, x25519-dalek 3, ed25519-dalek 3, rand_core 0.10), so the tree holds one
+# major of the AEAD and hash stack and curve25519-dalek 5.1 (RUSTSEC-2026-0620). Default features are off:
+# P-256, ML-KEM and ChaCha20-Poly1305 are not Sync suites, and the AEAD is opt-in in 0.15, so `aes` names
+# AES-256-GCM. Only vault-crypto uses it. `alloc` is the single-shot seal and open API (heap buffers; no
+# new package). Re-run the RFC 9180 vectors and the frozen corpus (tests/old_stack_corpus.rs) in
+# crates/vault-crypto/tests before any bump. 0.15 clamps an X25519 private key when it serializes it;
+# vault-crypto serializes none (device keys derive through HKDF and the key is only parsed to open).
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "x25519", "aes"] }
+# The X25519 secret scalar hpke builds must be scrubbed on drop, which needs x25519-dalek's `zeroize`
+# feature. hpke 0.13 left it off and this entry turned it on through cargo's feature unification (the
+# same device as aes/ctr/ghash above); hpke 0.15.2 enables it itself, so today the entry is redundant
+# and is kept deliberately: it holds the feature on if a later hpke stops enabling it, and
+# tests/x25519_zeroize.rs fails to compile if the feature is ever lost. Pinned to the version hpke 0.15
+# resolves. In 3.x its secrets are `ZeroizeOnDrop` with no public `Zeroize`.
+x25519-dalek = { version = "=3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
 # Cross-platform advisory file locks for the single-owner unlocked-vault runner
 # (personal-cfo-ati, ADR 0070 addendum).
 fs2 = "0.4"

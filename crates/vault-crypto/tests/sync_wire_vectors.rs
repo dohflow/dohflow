@@ -13,7 +13,7 @@
 //! RFC 8032 and RFC 9180 known-answer tests.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
+use aes_gcm::{Aes256Gcm, Key};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
@@ -205,15 +205,15 @@ fn hkdf_expand(prk: &[u8; 32], info: &[u8]) -> [u8; 32] {
 }
 
 fn hmac256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).unwrap();
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).unwrap();
     mac.update(msg);
     mac.finalize().into_bytes().into()
 }
 
 fn seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
-    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key))
+    Aes256Gcm::new(<&Key<Aes256Gcm>>::from(key))
         .encrypt(
-            Nonce::from_slice(nonce),
+            nonce.into(),
             Payload {
                 msg: plaintext,
                 aad,
@@ -223,8 +223,8 @@ fn seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u
 }
 
 fn open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ct: &[u8]) -> bool {
-    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key))
-        .decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad })
+    Aes256Gcm::new(<&Key<Aes256Gcm>>::from(key))
+        .decrypt(nonce.into(), Payload { msg: ct, aad })
         .is_ok()
 }
 
