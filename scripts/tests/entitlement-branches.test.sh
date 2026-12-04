@@ -112,6 +112,25 @@ erase at|let erase_at = 1;|const eraseAt = 1;
 upgrade required|fn upgrade_required() {}|const upgradeRequired = true;
 upgrade prompt|fn upgrade_prompt() {}|const upgradePrompt = true;
 upgrade to pro|fn upgrade_to_pro() {}|const upgradeToPro = true;
+plan pro|let t = Plan::Pro;|const t = Plan.Pro;
+tier premium|let tier_premium = 1;|const tierPremium = 1;
+subscription paid|let subscription_paid = 1;|const subscriptionPaid = 1;
+is subscribed|fn is_subscribed() {}|const isSubscribed = true;
+is subscriber|let is_subscriber = 1;|const isSubscriber = true;
+is trial|let is_trial = true;|const isTrial = true;
+has license|fn has_license() {}|const hasLicense = true;
+is licensed|let is_licensed = true;|const isLicensed = true;
+entitlements active|let entitlements_active = 1;|const entitlementsActive = 1;
+entitlements status|let entitlements_status = 1;|const entitlementsStatus = 1;
+trial expired|let trial_expired = true;|const trialExpired = true;
+trial mode|let trial_mode = true;|const trialMode = true;
+license check|fn license_check() {}|function licenseCheck() {}
+license key|let license_key = 1;|const licenseKey = 1;
+paid plan|let paid_plan = 1;|const paidPlan = 1;
+paid feature|let paid_feature = 1;|const paidFeature = 1;
+paid only|fn paid_only() {}|const paidOnly = true;
+paid user|let is_paid_user = true;|const isPaidUser = true;
+user tier|let user_tier = 1;|const userTier = 1;
 CASES_TABLE
 
 echo "the vocabulary is pinned (a phrase added or dropped is a reviewed change to this list)"
@@ -131,6 +150,10 @@ entitlement phase
 entitlement required
 entitlement state
 entitlement status
+entitlements active
+entitlements check
+entitlements state
+entitlements status
 erase at
 free feature
 free only
@@ -141,24 +164,53 @@ gate entitlement
 gate subscription
 grace ends
 has entitlement
+has license
+has licensed
 has premium
 has pro
+has subscribed
+has subscriber
 has subscription
+has trial
 is entitlement
+is license
+is licensed
 is premium
 is pro
+is subscribed
+is subscriber
 is subscription
+is trial
+license check
+license key
+license required
+license valid
 needs entitlement
+needs license
+needs licensed
 needs premium
 needs pro
+needs subscribed
+needs subscriber
 needs subscription
+needs trial
+paid feature
+paid only
+paid plan
+paid tier
+paid user
 paywall
 paywalled
 plan active
 plan check
+plan free
 plan gate
 plan level
+plan paid
 plan phase
+plan plus
+plan premium
+plan pro
 plan required
 plan status
 plan tier
@@ -175,30 +227,51 @@ pro user
 require entitlement
 require subscription
 requires entitlement
+requires license
+requires licensed
 requires premium
 requires pro
+requires subscribed
+requires subscriber
 requires subscription
+requires trial
 retention ends
 retention phase
 subscription active
 subscription check
 subscription expired
+subscription free
 subscription gate
 subscription lapsed
+subscription paid
 subscription phase
 subscription plan
+subscription plus
+subscription premium
+subscription pro
 subscription required
 subscription state
 subscription status
 subscription tier
 tier check
+tier free
 tier gate
 tier limit
+tier paid
+tier plus
+tier premium
+tier pro
 tier required
+trial active
+trial ends
+trial expired
+trial mode
+trial user
 upgrade prompt
 upgrade required
 upgrade to pro
 user plan
+user tier
 valid subscription
 PHRASES
 CASES=$((CASES + 1))
@@ -328,21 +401,30 @@ for line in \
   'let pro = 1; let premium = 2; let upgrade = 3; let comp = 4; let grant = 5;' \
   'let compare_grants = 1; let grace = 1; let retention = 1; let erase = 1;' \
   'let plan = Plan::default(); let tier = Tier::One;' \
-  'fn erase_attachment() {} fn erase_all_at_once() {}'; do
+  'fn erase_attachment() {} fn erase_all_at_once() {}' \
+  'let account_tier = 1; let tier = AccountTier::Cash;' \
+  'let msg = "the app is entitled to use the keychain"; let entitled = 1;' \
+  'let plus = 1; let paid = 2; let trial = 3; let license = 4; let licensed = 5; let subscribed = 6;' \
+  'let entitlements = 1; let user = 2;'; do
   fresh
   put "$DESK/ipc/commands.rs" "$line"
   expect "not gating: $line" 0 "" "$d"
 done
 
 echo "a field or a path reads like an identifier"
-for line in 'if account.plan == Pro {}' 'if (account.plan === "pro") {}' 'if user.plan.is_some() {}' 'let t = Plan::Tier;' 'let t = plan::tier;' 'if (plan.tier > 1) {}' 'if (user.paywall) {}'; do
+for line in 'if account.plan == Pro {}' 'if (account.plan === "pro") {}' 'if user.plan.is_some() {}' 'let t = Plan::Tier;' 'let t = plan::tier;' 'if (plan.tier > 1) {}' 'if (user.paywall) {}' \
+  'if (account?.plan) {}' 'if (account!.plan) {}' 'if (subscription?.status) {}' 'if (plan?.tier) {}' \
+  'if (account["plan"]) {}' "if (account['plan']) {}" 'if (state.subscription().status) {}' 'if (state.subscription()?.status) {}' \
+  'let t = self.plan?.tier;' 'let t = a["plan"]["tier"];' "let t = a['plan']['tier'];" 'let t = a["plan"].tier;' "let t = a['plan'].tier;" \
+  'let t = Plan::Pro;' 'if is_subscribed {}' 'if (isSubscriber) {}' 'if trial_expired {}' 'if has_license {}' \
+  'let t = paid_plan; let u = paid_feature;' 'if is_paid_user {}' 'let t = user_tier;' 'if entitlements.active {}'; do
   fresh
   put "$DESK/ipc/commands.rs" "$line"
   expect "path or field: $line" 1 "$DESK/ipc/commands.rs:2:" "$d"
 done
 
 echo "words only count when they are adjacent"
-for line in 'let plan = 1; let tier = 2;' 'let plan,tier = x;' 'let plan, tier = x;' 'let plan_x_tier = 1;' 'let plan__tier = 1;' 'let plan:tier = 1;' 'let plan..tier = 1;' 'let plan:::tier = 1;'; do
+for line in 'let plan = 1; let tier = 2;' 'let plan?tier = x;' 'let plan?..tier = x;' 'let plan(x).tier = 1;' 'let plan().. tier = 1;' 'let plan[0].tier = 1;' 'let plan[x]tier = 1;' 'let plan"].x.tier = 1;' 'let plan[""].tier = 1;' 'let plan?. .tier = 1;' 'let plan!tier = 1;' 'let plan()tier = 1;' 'let plan[tier = 1;' 'let plan"tier = 1;' 'let plan?tier = 1;' 'let plan,tier = x;' 'let plan, tier = x;' 'let plan_x_tier = 1;' 'let plan__tier = 1;' 'let plan:tier = 1;' 'let plan..tier = 1;' 'let plan:::tier = 1;'; do
   fresh
   put "$DESK/ipc/commands.rs" "$line"
   expect "not adjacent: $line" 0 "" "$d"

@@ -14,7 +14,8 @@
 # HOW IT READS. Every identifier and every run of prose is split into lower-case words (snake_case,
 # kebab-case, camelCase and plain text alike), and adjacent words are matched against the phrases
 # in GATING below. `isPro`, `is_pro` and "is pro" are the same phrase, and `isProduct` is not; a
-# field or a path reads the same (`account.plan`, `Plan::Tier`). A comment or a string that says it
+# field or a path reads the same (`account.plan`, `Plan::Tier`, `account?.plan`, `account!.plan`,
+# `state.subscription().status`, `account["plan"]`). A comment or a string that says it
 # is a match too: the check fails closed.
 #
 # THE ALLOWLIST is the named account code and the client crate, nothing else (widening it is a
@@ -29,7 +30,9 @@
 # not for plans, are NOT phrases: `grace_period_days` (a card's grace period), "Lapsed plan" (a
 # scenario that has expired), a connector's provider plan, `basic_user` (HTTP basic auth),
 # `is_paid` (a bill), `cash_tiers`, "the household plan" (the forecast's plan for the household),
-# `subscription` alone (a bill that recurs) and `entitlement` alone (a macOS keychain entitlement). The phrases below pair a plan word with a gating word. A
+# `subscription` alone (a bill that recurs), `entitlement` alone (a macOS keychain entitlement),
+# `account tier` (the cash account tiers of the forecast) and "entitled to use" (the keychain's
+# wording). The phrases below pair a plan word with a gating word. A
 # new false positive is fixed by renaming in the domain code; the allowlist never grows for it.
 #
 # FAILS CLOSED when it could not do its job: a scanned root is missing.
@@ -108,6 +111,19 @@ phrase("retention", ("phase", "ends"))
 phrase("erase", "at")
 phrase("upgrade", ("required", "prompt"))
 phrase("upgrade", "to", "pro")
+# Added after 04c's review of the first version (#381): what a client would call a paid state.
+phrase(("plan", "tier", "subscription"), ("pro", "premium", "free", "paid", "plus"))
+phrase(("is", "has", "needs", "requires"), ("subscribed", "subscriber", "trial", "licensed", "license"))
+phrase("entitlements", ("active", "check", "state", "status"))
+phrase("trial", ("expired", "ends", "active", "user", "mode"))
+phrase("license", ("check", "key", "valid", "required"))
+phrase("paid", ("plan", "tier", "feature", "user", "only"))
+phrase("user", "tier")
+
+# What may sit between two adjacent words: nothing, `_`, `-`, one space, a path or field access
+# (`.`, `::`, `?.`, `!.`), a call before a field (`().`, `()?.`) and a quoted key (`["`, `['`, and the
+# bracket between two keys).
+GAPS = ("", "_", "-", " ", ".", "::", "?.", "!.", "().", "()?.", '["', "['", '"]["', "']['", '"].', "'].")
 
 CHUNK = re.compile(r"[A-Za-z0-9]+")
 CAMEL = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
@@ -124,14 +140,14 @@ def words(line):
 
 
 def gating_in(line):
-    """The gating phrases the line contains: adjacent words (no gap, or one `_`, `-`, space, `.` or `::`)."""
+    """The gating phrases the line contains: adjacent words (separated by nothing or one of GAPS)."""
     found = []
     ws = words(line)
     for i in range(len(ws)):
         run = [ws[i][0]]
         for j in range(i + 1, min(i + LONGEST, len(ws))):
             gap = line[ws[j - 1][2] : ws[j][1]]
-            if gap not in ("", "_", "-", " ", ".", "::"):
+            if gap not in GAPS:
                 break
             run.append(ws[j][0])
         for n in range(1, len(run) + 1):
