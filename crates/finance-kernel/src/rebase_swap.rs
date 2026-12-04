@@ -144,8 +144,21 @@ fn fsync_dir(dir: &Path) -> Result<(), KernelError> {
 pub(crate) fn sha256_hex(path: &Path) -> Result<String, KernelError> {
     let mut file = File::open(path).map_err(io("hashing rebase file"))?;
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).map_err(io("hashing rebase file"))?;
-    Ok(format!("{:x}", hasher.finalize()))
+    let mut buf = [0_u8; 65536];
+    loop {
+        // Retry an interrupted read, as `io::copy` did before the sha2 0.11 move.
+        let n = match std::io::Read::read(&mut file, &mut buf) {
+            Ok(n) => n,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(io("hashing rebase file")(error)),
+        };
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok(hex(&digest))
 }
 
 fn hex(digest: &[u8; 32]) -> String {
@@ -529,6 +542,33 @@ mod tests {
         ] {
             assert!(!is_plain_rebase_name(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn sha256_hex_matches_the_published_known_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let abc = dir.path().join("abc");
+        std::fs::write(&abc, b"abc").unwrap();
+        // FIPS 180-4 example: SHA-256("abc"). Recovery compares this lowercase hex to the journal's.
+        assert_eq!(
+            sha256_hex(&abc).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            sha256_hex(&empty).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        // Longer than the 64 KiB read buffer, so the read loop runs more than once. 100,000 bytes of
+        // 'a' is not a published vector, so compare with the one-shot digest of the same bytes.
+        let long = dir.path().join("long");
+        let bytes = vec![b'a'; 100_000];
+        std::fs::write(&long, &bytes).unwrap();
+        let one_shot: [u8; 32] = Sha256::digest(&bytes).into();
+        assert_eq!(sha256_hex(&long).unwrap(), hex(&one_shot));
+        // A path that does not exist is an error, not an empty-file digest.
+        assert!(sha256_hex(&dir.path().join("missing")).is_err());
     }
 }
 
