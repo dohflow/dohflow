@@ -822,3 +822,7 @@ drop"). Nothing is queued for it and no transaction is created by a no-op.
   `ENGINE_VERSION` and the engine pins stay as they are (Addendum M's `dohflow-engine-6` rule), and no
   migration or vault-format change is needed. The exception is a property of the plan, which reads the
   command's variant (and, for a commit, whether `authorization` is set) from the decoded outbox payload.
+- **Derived, not stored.** The exemption is computed from the outbox payload each time a rebase is
+  planned and is never persisted, so there is no outbox column and no schema change.
+- **Fail safe.** A command whose payload the plan cannot decode, or whose variant it cannot read, is not
+  exempt: the strict predicate applies to it, as it does to every command outside the exception.
