@@ -38,7 +38,7 @@ use crate::ipc::IpcError;
 /// Where the session stands. `unknown` is a Keychain that did not answer cleanly: NOT signed out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "snake_case")]
-pub enum AccountSessionState {
+pub enum DohflowAccountSessionState {
     SignedOut,
     SigningIn,
     SignedIn,
@@ -47,8 +47,8 @@ pub enum AccountSessionState {
 
 /// The session, from the Keychain and memory only: no network call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
-pub struct AccountSessionDto {
-    pub state: AccountSessionState,
+pub struct DohflowAccountSessionDto {
+    pub state: DohflowAccountSessionState,
     /// Why the Keychain could not be read, as a stable lowercase code, when `state` is `unknown`.
     pub storage_problem: Option<String>,
 }
@@ -56,7 +56,7 @@ pub struct AccountSessionDto {
 /// Whether the service could be reached for a read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "snake_case")]
-pub enum AccountReach {
+pub enum DohflowAccountReach {
     /// Nothing was asked: signed out, or no session.
     NotAsked,
     Ok,
@@ -70,7 +70,7 @@ pub enum AccountReach {
 /// A household role. There are exactly two (owner decision 2026-10-30): never a viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "snake_case")]
-pub enum AccountRole {
+pub enum DohflowAccountRole {
     Primary,
     Partner,
 }
@@ -78,7 +78,7 @@ pub enum AccountRole {
 /// The plan phases the client can read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "snake_case")]
-pub enum AccountPlanPhase {
+pub enum DohflowAccountPlanPhase {
     None,
     Active,
     Grace,
@@ -89,7 +89,7 @@ pub enum AccountPlanPhase {
 /// The on-the-list state of the account's own waitlist entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "snake_case")]
-pub enum AccountWaitlistState {
+pub enum DohflowAccountWaitlistState {
     CompGranted,
     OnTheList,
     NotOnTheList,
@@ -97,16 +97,16 @@ pub enum AccountWaitlistState {
 
 /// The account's household: the PLATFORM's household id (never the in-vault one) and the role.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
-pub struct AccountHouseholdDto {
+pub struct DohflowAccountHouseholdDto {
     /// The platform-issued id the support row shows. Not a secret, and never logged.
     pub platform_household_id: String,
-    pub role: AccountRole,
+    pub role: DohflowAccountRole,
 }
 
 /// The household's plan, dates as ISO-8601 text exactly as the service sent them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
-pub struct AccountPlanDto {
-    pub phase: AccountPlanPhase,
+pub struct DohflowAccountPlanDto {
+    pub phase: DohflowAccountPlanPhase,
     pub term_end: Option<String>,
     pub grace_ends_at: Option<String>,
     pub erase_at: Option<String>,
@@ -115,24 +115,24 @@ pub struct AccountPlanDto {
 /// What the account card reads. Every field but `session` and `reach` is `None` when it is not
 /// known.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
-pub struct AccountStatusDto {
-    pub session: AccountSessionState,
+pub struct DohflowAccountStatusDto {
+    pub session: DohflowAccountSessionState,
     pub storage_problem: Option<String>,
-    pub reach: AccountReach,
-    pub household: Option<AccountHouseholdDto>,
-    pub plan: Option<AccountPlanDto>,
-    pub waitlist: Option<AccountWaitlistState>,
+    pub reach: DohflowAccountReach,
+    pub household: Option<DohflowAccountHouseholdDto>,
+    pub plan: Option<DohflowAccountPlanDto>,
+    pub waitlist: Option<DohflowAccountWaitlistState>,
 }
 
 /// Input to begin a sign-in. The address is personal: `Debug` is redacted.
 #[derive(Clone, Deserialize, Type)]
-pub struct AccountSignInBeginInput {
+pub struct DohflowAccountSignInBeginInput {
     pub email: String,
 }
 
-impl std::fmt::Debug for AccountSignInBeginInput {
+impl std::fmt::Debug for DohflowAccountSignInBeginInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AccountSignInBeginInput")
+        f.debug_struct("DohflowAccountSignInBeginInput")
             .field("email", &"[redacted]")
             .finish()
     }
@@ -140,7 +140,7 @@ impl std::fmt::Debug for AccountSignInBeginInput {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "snake_case")]
-pub enum AccountSignInBeginOutcome {
+pub enum DohflowAccountSignInBeginOutcome {
     /// A link was sent; `code`, `expires_at_ms` and `poll_in_ms` are set.
     Started,
     /// A session already exists: sign out first.
@@ -157,8 +157,8 @@ pub enum AccountSignInBeginOutcome {
 
 /// How a sign-in began.
 #[derive(Clone, PartialEq, Eq, Serialize, Type)]
-pub struct AccountSignInBeginDto {
-    pub outcome: AccountSignInBeginOutcome,
+pub struct DohflowAccountSignInBeginDto {
+    pub outcome: DohflowAccountSignInBeginOutcome,
     /// The code the person compares with the email's. For display only; never logged.
     pub code: Option<String>,
     /// When the link expires, Unix milliseconds.
@@ -170,9 +170,9 @@ pub struct AccountSignInBeginDto {
     pub storage_problem: Option<String>,
 }
 
-impl std::fmt::Debug for AccountSignInBeginDto {
+impl std::fmt::Debug for DohflowAccountSignInBeginDto {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AccountSignInBeginDto")
+        f.debug_struct("DohflowAccountSignInBeginDto")
             .field("outcome", &self.outcome)
             .field("code", &self.code.as_ref().map(|_| "[redacted]"))
             .finish_non_exhaustive()
@@ -181,7 +181,7 @@ impl std::fmt::Debug for AccountSignInBeginDto {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "snake_case")]
-pub enum AccountSignInPollOutcome {
+pub enum DohflowAccountSignInPollOutcome {
     /// No sign-in is running.
     NoSignIn,
     /// Not approved yet: poll again after `retry_in_ms`.
@@ -198,7 +198,7 @@ pub enum AccountSignInPollOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "snake_case")]
-pub enum AccountSignInEnding {
+pub enum DohflowAccountSignInEnding {
     Completed,
     Expired,
     Burned,
@@ -212,12 +212,12 @@ pub enum AccountSignInEnding {
 
 /// What one poll found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
-pub struct AccountSignInPollDto {
-    pub outcome: AccountSignInPollOutcome,
+pub struct DohflowAccountSignInPollDto {
+    pub outcome: DohflowAccountSignInPollOutcome,
     #[specta(type = Option<Number>)]
     pub retry_in_ms: Option<u64>,
     pub created: Option<bool>,
-    pub ending: Option<AccountSignInEnding>,
+    pub ending: Option<DohflowAccountSignInEnding>,
     pub storage_problem: Option<String>,
     /// For `storage_failed`: whether the service confirmed it signed the new session out.
     pub revoked: Option<bool>,
@@ -225,7 +225,7 @@ pub struct AccountSignInPollDto {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "snake_case")]
-pub enum AccountServerSignOut {
+pub enum DohflowAccountServerSignOut {
     Revoked,
     NotRevoked,
     NoToken,
@@ -233,15 +233,15 @@ pub enum AccountServerSignOut {
 
 /// The result of signing out. Both halves always ran.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
-pub struct AccountSignOutDto {
-    pub server: AccountServerSignOut,
+pub struct DohflowAccountSignOutDto {
+    pub server: DohflowAccountServerSignOut,
     /// Whether the Keychain item is gone. `false` means the delete failed.
     pub local_deleted: bool,
 }
 
 /// One device of the household's list (AC3: list-only, no enroll or revoke).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
-pub struct AccountDeviceDto {
+pub struct DohflowAccountDeviceDto {
     pub device_id: String,
     pub device_key_fingerprint: String,
     pub enrolled_at: String,
@@ -251,7 +251,7 @@ pub struct AccountDeviceDto {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "snake_case")]
-pub enum AccountDevicesState {
+pub enum DohflowAccountDevicesState {
     NotSignedIn,
     NoHousehold,
     /// The household has no Sync vault yet: an empty list, not an error.
@@ -265,11 +265,11 @@ pub enum AccountDevicesState {
 
 /// The household's devices, revoked ones included.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
-pub struct AccountDevicesDto {
-    pub state: AccountDevicesState,
+pub struct DohflowAccountDevicesDto {
+    pub state: DohflowAccountDevicesState,
     #[specta(type = Option<Number>)]
     pub device_limit: Option<u64>,
-    pub devices: Vec<AccountDeviceDto>,
+    pub devices: Vec<DohflowAccountDeviceDto>,
 }
 
 // ---- conversions --------------------------------------------------------------------------------
@@ -290,44 +290,47 @@ fn problem_code(problem: StorageProblem) -> String {
     .to_owned()
 }
 
-fn session_parts(session: Session) -> (AccountSessionState, Option<String>) {
+fn session_parts(session: Session) -> (DohflowAccountSessionState, Option<String>) {
     match session {
-        Session::SignedOut => (AccountSessionState::SignedOut, None),
-        Session::SigningIn => (AccountSessionState::SigningIn, None),
-        Session::SignedIn => (AccountSessionState::SignedIn, None),
-        Session::Unknown(problem) => (AccountSessionState::Unknown, Some(problem_code(problem))),
+        Session::SignedOut => (DohflowAccountSessionState::SignedOut, None),
+        Session::SigningIn => (DohflowAccountSessionState::SigningIn, None),
+        Session::SignedIn => (DohflowAccountSessionState::SignedIn, None),
+        Session::Unknown(problem) => (
+            DohflowAccountSessionState::Unknown,
+            Some(problem_code(problem)),
+        ),
     }
 }
 
-fn reach_dto(reach: Reach) -> AccountReach {
+fn reach_dto(reach: Reach) -> DohflowAccountReach {
     match reach {
-        Reach::NotAsked => AccountReach::NotAsked,
-        Reach::Ok => AccountReach::Ok,
-        Reach::Offline => AccountReach::Offline,
-        Reach::RateLimited => AccountReach::RateLimited,
-        Reach::ServerError => AccountReach::ServerError,
-        Reach::SessionEnded => AccountReach::SessionEnded,
+        Reach::NotAsked => DohflowAccountReach::NotAsked,
+        Reach::Ok => DohflowAccountReach::Ok,
+        Reach::Offline => DohflowAccountReach::Offline,
+        Reach::RateLimited => DohflowAccountReach::RateLimited,
+        Reach::ServerError => DohflowAccountReach::ServerError,
+        Reach::SessionEnded => DohflowAccountReach::SessionEnded,
     }
 }
 
-fn household_dto(link: &HouseholdLink) -> AccountHouseholdDto {
-    AccountHouseholdDto {
+fn household_dto(link: &HouseholdLink) -> DohflowAccountHouseholdDto {
+    DohflowAccountHouseholdDto {
         platform_household_id: link.household_id.as_str().to_owned(),
         role: match link.role {
-            Role::Primary => AccountRole::Primary,
-            Role::Partner => AccountRole::Partner,
+            Role::Primary => DohflowAccountRole::Primary,
+            Role::Partner => DohflowAccountRole::Partner,
         },
     }
 }
 
-fn plan_dto(plan: &Entitlement) -> AccountPlanDto {
-    AccountPlanDto {
+fn plan_dto(plan: &Entitlement) -> DohflowAccountPlanDto {
+    DohflowAccountPlanDto {
         phase: match plan.phase {
-            Phase::None => AccountPlanPhase::None,
-            Phase::Active => AccountPlanPhase::Active,
-            Phase::Grace => AccountPlanPhase::Grace,
-            Phase::Retention => AccountPlanPhase::Retention,
-            Phase::Erased => AccountPlanPhase::Erased,
+            Phase::None => DohflowAccountPlanPhase::None,
+            Phase::Active => DohflowAccountPlanPhase::Active,
+            Phase::Grace => DohflowAccountPlanPhase::Grace,
+            Phase::Retention => DohflowAccountPlanPhase::Retention,
+            Phase::Erased => DohflowAccountPlanPhase::Erased,
         },
         term_end: plan.term_end.clone(),
         grace_ends_at: plan.grace_ends_at.clone(),
@@ -335,18 +338,18 @@ fn plan_dto(plan: &Entitlement) -> AccountPlanDto {
     }
 }
 
-fn status_dto(status: &Status) -> AccountStatusDto {
+fn status_dto(status: &Status) -> DohflowAccountStatusDto {
     let (session, storage_problem) = session_parts(status.session);
-    AccountStatusDto {
+    DohflowAccountStatusDto {
         session,
         storage_problem,
         reach: reach_dto(status.reach),
         household: status.household.as_ref().map(household_dto),
         plan: status.plan.as_ref().map(plan_dto),
         waitlist: status.waitlist.map(|w| match w {
-            WaitlistState::CompGranted => AccountWaitlistState::CompGranted,
-            WaitlistState::OnTheList => AccountWaitlistState::OnTheList,
-            WaitlistState::NotOnTheList => AccountWaitlistState::NotOnTheList,
+            WaitlistState::CompGranted => DohflowAccountWaitlistState::CompGranted,
+            WaitlistState::OnTheList => DohflowAccountWaitlistState::OnTheList,
+            WaitlistState::NotOnTheList => DohflowAccountWaitlistState::NotOnTheList,
         }),
     }
 }
@@ -355,8 +358,8 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn poll_dto(outcome: AccountSignInPollOutcome) -> AccountSignInPollDto {
-    AccountSignInPollDto {
+fn poll_dto(outcome: DohflowAccountSignInPollOutcome) -> DohflowAccountSignInPollDto {
+    DohflowAccountSignInPollDto {
         outcome,
         retry_in_ms: None,
         created: None,
@@ -366,8 +369,11 @@ fn poll_dto(outcome: AccountSignInPollOutcome) -> AccountSignInPollDto {
     }
 }
 
-fn waiting(outcome: AccountSignInPollOutcome, retry_in: Duration) -> AccountSignInPollDto {
-    AccountSignInPollDto {
+fn waiting(
+    outcome: DohflowAccountSignInPollOutcome,
+    retry_in: Duration,
+) -> DohflowAccountSignInPollDto {
+    DohflowAccountSignInPollDto {
         retry_in_ms: Some(millis(retry_in)),
         ..poll_dto(outcome)
     }
@@ -379,9 +385,9 @@ fn waiting(outcome: AccountSignInPollOutcome, retry_in: Duration) -> AccountSign
 pub(crate) fn account_session_impl<T: Transport, S: SecretStore, C: Clock>(
     state: &AccountState,
     env: &Env<T, S, C>,
-) -> AccountSessionDto {
+) -> DohflowAccountSessionDto {
     let (state, storage_problem) = session_parts(account::session(state, env));
-    AccountSessionDto {
+    DohflowAccountSessionDto {
         state,
         storage_problem,
     }
@@ -391,7 +397,7 @@ pub(crate) fn account_session_impl<T: Transport, S: SecretStore, C: Clock>(
 pub(crate) fn account_status_impl<T: Transport, S: SecretStore, C: Clock>(
     state: &AccountState,
     env: &Env<T, S, C>,
-) -> AccountStatusDto {
+) -> DohflowAccountStatusDto {
     status_dto(&account::status(state, env))
 }
 
@@ -399,9 +405,9 @@ pub(crate) fn account_status_impl<T: Transport, S: SecretStore, C: Clock>(
 pub(crate) fn account_sign_in_begin_impl<T: Transport, S: SecretStore, C: Clock>(
     state: &AccountState,
     env: &Env<T, S, C>,
-    input: &AccountSignInBeginInput,
-) -> AccountSignInBeginDto {
-    let blank = |outcome| AccountSignInBeginDto {
+    input: &DohflowAccountSignInBeginInput,
+) -> DohflowAccountSignInBeginDto {
+    let blank = |outcome| DohflowAccountSignInBeginDto {
         outcome,
         code: None,
         expires_at_ms: None,
@@ -413,22 +419,22 @@ pub(crate) fn account_sign_in_begin_impl<T: Transport, S: SecretStore, C: Clock>
             code,
             expires_at_ms,
             poll_in,
-        } => AccountSignInBeginDto {
+        } => DohflowAccountSignInBeginDto {
             code: Some(code),
             expires_at_ms: Some(expires_at_ms),
             poll_in_ms: Some(millis(poll_in)),
-            ..blank(AccountSignInBeginOutcome::Started)
+            ..blank(DohflowAccountSignInBeginOutcome::Started)
         },
-        Begin::AlreadySignedIn => blank(AccountSignInBeginOutcome::AlreadySignedIn),
-        Begin::InvalidEmail => blank(AccountSignInBeginOutcome::InvalidEmail),
-        Begin::Storage(problem) => AccountSignInBeginDto {
+        Begin::AlreadySignedIn => blank(DohflowAccountSignInBeginOutcome::AlreadySignedIn),
+        Begin::InvalidEmail => blank(DohflowAccountSignInBeginOutcome::InvalidEmail),
+        Begin::Storage(problem) => DohflowAccountSignInBeginDto {
             storage_problem: Some(problem_code(problem)),
-            ..blank(AccountSignInBeginOutcome::StorageUnavailable)
+            ..blank(DohflowAccountSignInBeginOutcome::StorageUnavailable)
         },
-        Begin::Failed(Failure::Offline) => blank(AccountSignInBeginOutcome::Offline),
-        Begin::Failed(Failure::RateLimited) => blank(AccountSignInBeginOutcome::RateLimited),
-        Begin::Failed(Failure::Refused) => blank(AccountSignInBeginOutcome::Refused),
-        Begin::Failed(Failure::ServerError) => blank(AccountSignInBeginOutcome::ServerError),
+        Begin::Failed(Failure::Offline) => blank(DohflowAccountSignInBeginOutcome::Offline),
+        Begin::Failed(Failure::RateLimited) => blank(DohflowAccountSignInBeginOutcome::RateLimited),
+        Begin::Failed(Failure::Refused) => blank(DohflowAccountSignInBeginOutcome::Refused),
+        Begin::Failed(Failure::ServerError) => blank(DohflowAccountSignInBeginOutcome::ServerError),
     }
 }
 
@@ -437,33 +443,35 @@ pub(crate) fn account_sign_in_begin_impl<T: Transport, S: SecretStore, C: Clock>
 pub(crate) fn account_sign_in_poll_impl<T: Transport, S: SecretStore, C: Clock>(
     state: &AccountState,
     env: &Env<T, S, C>,
-) -> AccountSignInPollDto {
+) -> DohflowAccountSignInPollDto {
     match account::sign_in_poll(state, env) {
-        Poll::NoSignIn => poll_dto(AccountSignInPollOutcome::NoSignIn),
-        Poll::Pending { retry_in } => waiting(AccountSignInPollOutcome::Pending, retry_in),
-        Poll::Offline { retry_in } => waiting(AccountSignInPollOutcome::Offline, retry_in),
-        Poll::RateLimited { retry_in } => waiting(AccountSignInPollOutcome::RateLimited, retry_in),
-        Poll::SignedIn { created } => AccountSignInPollDto {
+        Poll::NoSignIn => poll_dto(DohflowAccountSignInPollOutcome::NoSignIn),
+        Poll::Pending { retry_in } => waiting(DohflowAccountSignInPollOutcome::Pending, retry_in),
+        Poll::Offline { retry_in } => waiting(DohflowAccountSignInPollOutcome::Offline, retry_in),
+        Poll::RateLimited { retry_in } => {
+            waiting(DohflowAccountSignInPollOutcome::RateLimited, retry_in)
+        }
+        Poll::SignedIn { created } => DohflowAccountSignInPollDto {
             created: Some(created),
-            ..poll_dto(AccountSignInPollOutcome::SignedIn)
+            ..poll_dto(DohflowAccountSignInPollOutcome::SignedIn)
         },
-        Poll::Ended(ending) => AccountSignInPollDto {
+        Poll::Ended(ending) => DohflowAccountSignInPollDto {
             ending: Some(match ending {
-                Ending::Completed => AccountSignInEnding::Completed,
-                Ending::Expired => AccountSignInEnding::Expired,
-                Ending::Burned => AccountSignInEnding::Burned,
-                Ending::Used => AccountSignInEnding::Used,
-                Ending::Invalid => AccountSignInEnding::Invalid,
-                Ending::Rejected => AccountSignInEnding::Rejected,
-                Ending::Stopped => AccountSignInEnding::Stopped,
-                Ending::TimedOut => AccountSignInEnding::TimedOut,
+                Ending::Completed => DohflowAccountSignInEnding::Completed,
+                Ending::Expired => DohflowAccountSignInEnding::Expired,
+                Ending::Burned => DohflowAccountSignInEnding::Burned,
+                Ending::Used => DohflowAccountSignInEnding::Used,
+                Ending::Invalid => DohflowAccountSignInEnding::Invalid,
+                Ending::Rejected => DohflowAccountSignInEnding::Rejected,
+                Ending::Stopped => DohflowAccountSignInEnding::Stopped,
+                Ending::TimedOut => DohflowAccountSignInEnding::TimedOut,
             }),
-            ..poll_dto(AccountSignInPollOutcome::Ended)
+            ..poll_dto(DohflowAccountSignInPollOutcome::Ended)
         },
-        Poll::StorageFailed { problem, revoked } => AccountSignInPollDto {
+        Poll::StorageFailed { problem, revoked } => DohflowAccountSignInPollDto {
             storage_problem: Some(problem_code(problem)),
             revoked: Some(revoked),
-            ..poll_dto(AccountSignInPollOutcome::StorageFailed)
+            ..poll_dto(DohflowAccountSignInPollOutcome::StorageFailed)
         },
     }
 }
@@ -472,7 +480,7 @@ pub(crate) fn account_sign_in_poll_impl<T: Transport, S: SecretStore, C: Clock>(
 pub(crate) fn account_sign_in_stop_impl<T: Transport, S: SecretStore, C: Clock>(
     state: &AccountState,
     env: &Env<T, S, C>,
-) -> AccountSessionDto {
+) -> DohflowAccountSessionDto {
     account::sign_in_stop(state);
     account_session_impl(state, env)
 }
@@ -481,16 +489,16 @@ pub(crate) fn account_sign_in_stop_impl<T: Transport, S: SecretStore, C: Clock>(
 pub(crate) fn account_sign_out_impl<T: Transport, S: SecretStore, C: Clock>(
     state: &AccountState,
     env: &Env<T, S, C>,
-) -> AccountSignOutDto {
+) -> DohflowAccountSignOutDto {
     let SignOutReport {
         server,
         local_deleted,
     } = account::sign_out(state, env);
-    AccountSignOutDto {
+    DohflowAccountSignOutDto {
         server: match server {
-            ServerSignOut::Revoked => AccountServerSignOut::Revoked,
-            ServerSignOut::NotRevoked => AccountServerSignOut::NotRevoked,
-            ServerSignOut::NoToken => AccountServerSignOut::NoToken,
+            ServerSignOut::Revoked => DohflowAccountServerSignOut::Revoked,
+            ServerSignOut::NotRevoked => DohflowAccountServerSignOut::NotRevoked,
+            ServerSignOut::NoToken => DohflowAccountServerSignOut::NoToken,
         },
         local_deleted,
     }
@@ -500,23 +508,23 @@ pub(crate) fn account_sign_out_impl<T: Transport, S: SecretStore, C: Clock>(
 pub(crate) fn account_devices_impl<T: Transport, S: SecretStore, C: Clock>(
     state: &AccountState,
     env: &Env<T, S, C>,
-) -> AccountDevicesDto {
-    let empty = |state| AccountDevicesDto {
+) -> DohflowAccountDevicesDto {
+    let empty = |state| DohflowAccountDevicesDto {
         state,
         device_limit: None,
         devices: Vec::new(),
     };
     match account::devices(state, env) {
-        Devices::NotSignedIn => empty(AccountDevicesState::NotSignedIn),
-        Devices::NoHousehold => empty(AccountDevicesState::NoHousehold),
-        Devices::NoVaultYet => empty(AccountDevicesState::NoVaultYet),
-        Devices::List(list) => AccountDevicesDto {
-            state: AccountDevicesState::Listed,
+        Devices::NotSignedIn => empty(DohflowAccountDevicesState::NotSignedIn),
+        Devices::NoHousehold => empty(DohflowAccountDevicesState::NoHousehold),
+        Devices::NoVaultYet => empty(DohflowAccountDevicesState::NoVaultYet),
+        Devices::List(list) => DohflowAccountDevicesDto {
+            state: DohflowAccountDevicesState::Listed,
             device_limit: Some(list.device_limit),
             devices: list
                 .devices
                 .iter()
-                .map(|device| AccountDeviceDto {
+                .map(|device| DohflowAccountDeviceDto {
                     device_id: device.device_id.clone(),
                     device_key_fingerprint: device.device_key_fingerprint.clone(),
                     enrolled_at: device.enrolled_at.clone(),
@@ -526,10 +534,12 @@ pub(crate) fn account_devices_impl<T: Transport, S: SecretStore, C: Clock>(
                 .collect(),
         },
         Devices::Failed(reach) => empty(match reach {
-            Reach::Offline => AccountDevicesState::Offline,
-            Reach::RateLimited => AccountDevicesState::RateLimited,
-            Reach::SessionEnded => AccountDevicesState::SessionEnded,
-            Reach::NotAsked | Reach::Ok | Reach::ServerError => AccountDevicesState::ServerError,
+            Reach::Offline => DohflowAccountDevicesState::Offline,
+            Reach::RateLimited => DohflowAccountDevicesState::RateLimited,
+            Reach::SessionEnded => DohflowAccountDevicesState::SessionEnded,
+            Reach::NotAsked | Reach::Ok | Reach::ServerError => {
+                DohflowAccountDevicesState::ServerError
+            }
         }),
     }
 }
@@ -550,13 +560,17 @@ async fn run<R: Send + 'static>(
 
 #[tauri::command]
 #[specta::specta]
-pub async fn dohflow_account_session(app: tauri::AppHandle) -> Result<AccountSessionDto, IpcError> {
+pub async fn dohflow_account_session(
+    app: tauri::AppHandle,
+) -> Result<DohflowAccountSessionDto, IpcError> {
     run(app, account_session_impl).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub async fn dohflow_account_status(app: tauri::AppHandle) -> Result<AccountStatusDto, IpcError> {
+pub async fn dohflow_account_status(
+    app: tauri::AppHandle,
+) -> Result<DohflowAccountStatusDto, IpcError> {
     run(app, account_status_impl).await
 }
 
@@ -564,8 +578,8 @@ pub async fn dohflow_account_status(app: tauri::AppHandle) -> Result<AccountStat
 #[specta::specta]
 pub async fn dohflow_account_sign_in_begin(
     app: tauri::AppHandle,
-    input: AccountSignInBeginInput,
-) -> Result<AccountSignInBeginDto, IpcError> {
+    input: DohflowAccountSignInBeginInput,
+) -> Result<DohflowAccountSignInBeginDto, IpcError> {
     run(app, move |state, env| {
         account_sign_in_begin_impl(state, env, &input)
     })
@@ -576,7 +590,7 @@ pub async fn dohflow_account_sign_in_begin(
 #[specta::specta]
 pub async fn dohflow_account_sign_in_poll(
     app: tauri::AppHandle,
-) -> Result<AccountSignInPollDto, IpcError> {
+) -> Result<DohflowAccountSignInPollDto, IpcError> {
     run(app, account_sign_in_poll_impl).await
 }
 
@@ -584,7 +598,7 @@ pub async fn dohflow_account_sign_in_poll(
 #[specta::specta]
 pub async fn dohflow_account_sign_in_stop(
     app: tauri::AppHandle,
-) -> Result<AccountSessionDto, IpcError> {
+) -> Result<DohflowAccountSessionDto, IpcError> {
     run(app, account_sign_in_stop_impl).await
 }
 
@@ -592,12 +606,14 @@ pub async fn dohflow_account_sign_in_stop(
 #[specta::specta]
 pub async fn dohflow_account_sign_out(
     app: tauri::AppHandle,
-) -> Result<AccountSignOutDto, IpcError> {
+) -> Result<DohflowAccountSignOutDto, IpcError> {
     run(app, account_sign_out_impl).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub async fn dohflow_account_devices(app: tauri::AppHandle) -> Result<AccountDevicesDto, IpcError> {
+pub async fn dohflow_account_devices(
+    app: tauri::AppHandle,
+) -> Result<DohflowAccountDevicesDto, IpcError> {
     run(app, account_devices_impl).await
 }

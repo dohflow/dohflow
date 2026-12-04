@@ -32,6 +32,13 @@
 //!   service's interval has passed sends nothing and says how long to wait.
 //! - A 401 on a read means the stored session is dead: it is signed out locally and the report says
 //!   `SessionEnded`, rather than leaving a dead token to fail every later read.
+//! - THE LOCK AND THE NETWORK. `status` and `devices` make their reads with the lock released, and
+//!   so do the revoke retry that starts them and the sign-out of a dead session. `sign_in_begin`,
+//!   `sign_in_poll` and `sign_out` hold the lock across their own service call (and a poll's
+//!   Keychain write and revoke): they are one-shot, user-started steps, and the lock is what keeps
+//!   a restart, a stop and a poll from interleaving. A `session` or `sign_in_stop` that arrives
+//!   during one waits at most as long as that call, which the transport bounds (a global 60 s
+//!   timeout in `platform-client`; a poll that also has to revoke is two calls).
 //! - Reads that fail leave their field `None`: an unknown answer is never a remembered or guessed
 //!   one (AC8's "never 'you're on the list' when unknown").
 
@@ -230,7 +237,6 @@ fn failure_of(error: &CallError) -> Failure {
 }
 
 /// How a sign-in began.
-#[derive(Debug)]
 pub(crate) enum Begin {
     /// A link was sent. `code` is for the person to compare with the email; `poll_in` is the wait
     /// before the first poll.
@@ -247,6 +253,28 @@ pub(crate) enum Begin {
     /// The Keychain cannot keep a session, so no link was begun.
     Storage(StorageProblem),
     Failed(Failure),
+}
+
+impl std::fmt::Debug for Begin {
+    /// The code is on-screen text for the person only: never printed, like `DohflowAccountSignInBeginDto`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Started {
+                expires_at_ms,
+                poll_in,
+                ..
+            } => f
+                .debug_struct("Started")
+                .field("code", &"[redacted]")
+                .field("expires_at_ms", expires_at_ms)
+                .field("poll_in", poll_in)
+                .finish(),
+            Self::AlreadySignedIn => f.write_str("AlreadySignedIn"),
+            Self::InvalidEmail => f.write_str("InvalidEmail"),
+            Self::Storage(problem) => f.debug_tuple("Storage").field(problem).finish(),
+            Self::Failed(failure) => f.debug_tuple("Failed").field(failure).finish(),
+        }
+    }
 }
 
 fn plausible_email(email: &str) -> bool {
@@ -454,14 +482,25 @@ fn token_for_reads<T: Transport, S: SecretStore, C: Clock>(
     state: &AccountState,
     env: &Env<T, S, C>,
 ) -> (Session, Option<Secret>) {
-    let mut inner = state.lock();
-    ensure_loaded(&mut inner, env);
-    retry_revoke(&mut inner, env);
-    let token = match &inner.slot {
-        Slot::SignedIn(active) => Some(Secret::new(active.token().expose().to_owned())),
-        Slot::NotLoaded | Slot::SignedOut | Slot::Unknown(_) => None,
+    let (pending, token, shown) = {
+        let mut inner = state.lock();
+        ensure_loaded(&mut inner, env);
+        let token = match &inner.slot {
+            Slot::SignedIn(active) => Some(Secret::new(active.token().expose().to_owned())),
+            Slot::NotLoaded | Slot::SignedOut | Slot::Unknown(_) => None,
+        };
+        (inner.revoke.take(), token, view(&inner))
     };
-    (view(&inner), token)
+    // The retry is a service call, made with the lock released.
+    if let Some(pending) = pending {
+        if let Err(pending) = pending.retry(&env.client) {
+            let mut inner = state.lock();
+            if inner.revoke.is_none() {
+                inner.revoke = Some(pending);
+            }
+        }
+    }
+    (shown, token)
 }
 
 /// Signs the stored session out locally because the service no longer honors it, but only if it is
@@ -471,14 +510,20 @@ fn end_dead_session<T: Transport, S: SecretStore, C: Clock>(
     env: &Env<T, S, C>,
     token: &Secret,
 ) {
-    let mut inner = state.lock();
-    let same =
-        matches!(&inner.slot, Slot::SignedIn(active) if active.token().expose() == token.expose());
-    if same {
-        let held = match std::mem::replace(&mut inner.slot, Slot::SignedOut) {
-            Slot::SignedIn(active) => Some(active),
-            _ => None,
-        };
+    let held = {
+        let mut inner = state.lock();
+        let same = matches!(&inner.slot, Slot::SignedIn(active) if active.token().expose() == token.expose());
+        if same {
+            match std::mem::replace(&mut inner.slot, Slot::SignedOut) {
+                Slot::SignedIn(active) => Some(active),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+    // The service call and the Keychain delete are made with the lock released.
+    if held.is_some() {
         let _ = env.sessions.sign_out(&env.client, held);
     }
 }

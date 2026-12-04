@@ -10,7 +10,12 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 // renamed command set on the frontend side.
 describe("generated IPC bindings", () => {
   it("exposes the expected command surface", () => {
-    expect(Object.keys(commands).sort()).toEqual(
+    // The DohFlow account commands are pinned in src/account/bindings.test.ts, inside the named
+    // account directory (ADR 0066-A: nothing else names them), so this list is every other command.
+    const notAccount = Object.keys(commands).filter(
+      (name) => !name.startsWith("dohflowAccount"),
+    );
+    expect(notAccount.sort()).toEqual(
       [
         "accountBalance",
         "accountCount",

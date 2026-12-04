@@ -6,13 +6,13 @@
 //! binding exporter ([`export_bindings`] / the `export_bindings` binary).
 
 mod abandonable;
+mod account;
 pub mod backup_job;
 pub mod connector_attention;
 pub mod connector_refresh;
 pub mod data_dir;
 pub mod ipc;
 // Runtime isolation probe (personal-cfo-0hp6) — debug builds only.
-mod account;
 #[cfg(debug_assertions)]
 mod isolation_probe;
 pub mod navigation_guard;

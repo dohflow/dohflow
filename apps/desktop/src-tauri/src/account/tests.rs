@@ -23,9 +23,9 @@ use super::*;
 use crate::ipc::account_commands::{
     account_devices_impl, account_session_impl, account_sign_in_begin_impl,
     account_sign_in_poll_impl, account_sign_in_stop_impl, account_sign_out_impl,
-    account_status_impl, AccountDevicesState, AccountReach, AccountSessionState,
-    AccountSignInBeginInput, AccountSignInBeginOutcome, AccountSignInEnding,
-    AccountSignInPollOutcome,
+    account_status_impl, DohflowAccountDevicesState, DohflowAccountReach,
+    DohflowAccountSessionState, DohflowAccountSignInBeginInput, DohflowAccountSignInBeginOutcome,
+    DohflowAccountSignInEnding, DohflowAccountSignInPollOutcome,
 };
 
 // ---- the fake service ---------------------------------------------------------------------------
@@ -133,6 +133,9 @@ struct Call {
     route: String,
     bearer: Option<String>,
     body: Option<String>,
+    /// The account state's lock was free while this call was in flight (the call was made with
+    /// it released).
+    lock_free: bool,
 }
 
 /// The shared half of the fake service: the test scripts routes and reads the calls.
@@ -140,6 +143,8 @@ struct Call {
 struct Service {
     calls: Arc<Mutex<Vec<Call>>>,
     routes: Arc<Mutex<BTreeMap<String, VecDeque<Answer>>>>,
+    /// The state the calls are made for, so the transport can look at its lock.
+    state: Arc<Mutex<Option<Arc<AccountState>>>>,
 }
 
 impl Service {
@@ -206,6 +211,13 @@ impl Transport for FakeTransport {
             body: request
                 .json_body
                 .map(|b| String::from_utf8_lossy(b).into_owned()),
+            lock_free: self
+                .0
+                .state
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|state| state.inner.try_lock().is_ok()),
         });
         let mut routes = self.0.routes.lock().unwrap();
         let Some(queue) = routes.get_mut(&route) else {
@@ -307,7 +319,7 @@ impl Clock for TestClock {
 }
 
 struct Rig {
-    state: AccountState,
+    state: Arc<AccountState>,
     env: Env<FakeTransport, Store, TestClock>,
     service: Service,
     mock: Arc<MockSecretStore>,
@@ -322,33 +334,33 @@ impl Rig {
         self.clock.fetch_add(ms, Ordering::SeqCst);
     }
 
-    fn begin(&self) -> AccountSignInBeginDto {
+    fn begin(&self) -> DohflowAccountSignInBeginDto {
         account_sign_in_begin_impl(
             &self.state,
             &self.env,
-            &AccountSignInBeginInput {
+            &DohflowAccountSignInBeginInput {
                 email: "pat@example.com".to_owned(),
             },
         )
     }
 
-    fn poll(&self) -> AccountSignInPollDto {
+    fn poll(&self) -> DohflowAccountSignInPollDto {
         account_sign_in_poll_impl(&self.state, &self.env)
     }
 
-    fn status(&self) -> AccountStatusDto {
+    fn status(&self) -> DohflowAccountStatusDto {
         account_status_impl(&self.state, &self.env)
     }
 
-    fn session(&self) -> AccountSessionDto {
+    fn session(&self) -> DohflowAccountSessionDto {
         account_session_impl(&self.state, &self.env)
     }
 
-    fn devices(&self) -> AccountDevicesDto {
+    fn devices(&self) -> DohflowAccountDevicesDto {
         account_devices_impl(&self.state, &self.env)
     }
 
-    fn sign_out(&self) -> AccountSignOutDto {
+    fn sign_out(&self) -> DohflowAccountSignOutDto {
         account_sign_out_impl(&self.state, &self.env)
     }
 
@@ -359,8 +371,8 @@ impl Rig {
 }
 
 use crate::ipc::account_commands::{
-    AccountDevicesDto, AccountSessionDto, AccountSignInBeginDto, AccountSignInPollDto,
-    AccountSignOutDto, AccountStatusDto,
+    DohflowAccountDevicesDto, DohflowAccountSessionDto, DohflowAccountSignInBeginDto,
+    DohflowAccountSignInPollDto, DohflowAccountSignOutDto, DohflowAccountStatusDto,
 };
 
 fn rig() -> Rig {
@@ -376,8 +388,10 @@ fn rig() -> Rig {
         loads: Arc::clone(&loads),
         touched: Arc::clone(&touched),
     };
+    let state = Arc::new(AccountState::new());
+    *service.state.lock().unwrap() = Some(Arc::clone(&state));
     Rig {
-        state: AccountState::new(),
+        state,
         env: Env::new(
             PlatformClient::with_transport(FakeTransport(service.clone())),
             store,
@@ -407,9 +421,9 @@ fn signed_in(phase: &str) -> Rig {
     r.service
         .on("GET /v1/households/H/vault/devices", devices_ok());
     r.service.on("POST /v1/auth/sign-out", signed_out_ok());
-    assert_eq!(r.begin().outcome, AccountSignInBeginOutcome::Started);
+    assert_eq!(r.begin().outcome, DohflowAccountSignInBeginOutcome::Started);
     r.advance(2000);
-    assert_eq!(r.poll().outcome, AccountSignInPollOutcome::SignedIn);
+    assert_eq!(r.poll().outcome, DohflowAccountSignInPollOutcome::SignedIn);
     r
 }
 
@@ -426,9 +440,9 @@ fn a_new_state_reads_and_sends_nothing() {
     assert!(r.service.calls().is_empty(), "no request");
     assert_eq!(r.mock.len(), 0);
     // The first operation, and only it, reads the Keychain, once.
-    assert_eq!(r.session().state, AccountSessionState::SignedOut);
+    assert_eq!(r.session().state, DohflowAccountSessionState::SignedOut);
     assert_eq!(r.loads.load(Ordering::SeqCst), 1);
-    assert_eq!(r.session().state, AccountSessionState::SignedOut);
+    assert_eq!(r.session().state, DohflowAccountSessionState::SignedOut);
     assert_eq!(
         r.loads.load(Ordering::SeqCst),
         1,
@@ -444,7 +458,7 @@ fn a_saved_session_is_found_at_launch_and_the_keychain_that_does_not_answer_is_n
         .sessions
         .save(&Secret::new(SESSION.to_owned()))
         .unwrap();
-    assert_eq!(r.session().state, AccountSessionState::SignedIn);
+    assert_eq!(r.session().state, DohflowAccountSessionState::SignedIn);
     assert!(r.service.calls().is_empty(), "found, not asked about");
 
     for (error, code) in [
@@ -462,7 +476,7 @@ fn a_saved_session_is_found_at_launch_and_the_keychain_that_does_not_answer_is_n
         let r = rig();
         r.faults.lock().unwrap().load = Some(error);
         let session = r.session();
-        assert_eq!(session.state, AccountSessionState::Unknown);
+        assert_eq!(session.state, DohflowAccountSessionState::Unknown);
         assert_eq!(session.storage_problem.as_deref(), Some(code));
     }
 }
@@ -472,11 +486,14 @@ fn a_session_of_unknown_state_blocks_sign_in_and_reads_nothing() {
     let r = rig();
     r.faults.lock().unwrap().load = Some(SecretError::Unavailable(UnavailableReason::Locked));
     let begun = r.begin();
-    assert_eq!(begun.outcome, AccountSignInBeginOutcome::StorageUnavailable);
+    assert_eq!(
+        begun.outcome,
+        DohflowAccountSignInBeginOutcome::StorageUnavailable
+    );
     assert_eq!(begun.storage_problem.as_deref(), Some("locked"));
     let status = r.status();
-    assert_eq!(status.session, AccountSessionState::Unknown);
-    assert_eq!(status.reach, AccountReach::NotAsked);
+    assert_eq!(status.session, DohflowAccountSessionState::Unknown);
+    assert_eq!(status.reach, DohflowAccountReach::NotAsked);
     assert!(r.service.calls().is_empty());
 }
 
@@ -487,7 +504,7 @@ fn sign_in_sends_the_email_once_and_returns_the_code_and_the_first_wait() {
     let r = rig();
     r.service.on("POST /v1/auth/magic-link", begin_ok(2000));
     let begun = r.begin();
-    assert_eq!(begun.outcome, AccountSignInBeginOutcome::Started);
+    assert_eq!(begun.outcome, DohflowAccountSignInBeginOutcome::Started);
     assert_eq!(begun.code.as_deref(), Some(CODE));
     assert_eq!(begun.poll_in_ms, Some(2000));
     assert_eq!(
@@ -500,7 +517,7 @@ fn sign_in_sends_the_email_once_and_returns_the_code_and_the_first_wait() {
         calls[0].body.as_deref(),
         Some(r#"{"email":"pat@example.com"}"#)
     );
-    assert_eq!(r.session().state, AccountSessionState::SigningIn);
+    assert_eq!(r.session().state, DohflowAccountSessionState::SigningIn);
     // The email is in that one request body and nowhere else.
     assert!(calls[0].bearer.is_none());
     assert!(!calls[0].url.contains("pat"));
@@ -521,13 +538,13 @@ fn an_email_that_is_not_an_address_is_refused_before_anything_is_sent() {
         let begun = account_sign_in_begin_impl(
             &r.state,
             &r.env,
-            &AccountSignInBeginInput {
+            &DohflowAccountSignInBeginInput {
                 email: email.to_owned(),
             },
         );
         assert_eq!(
             begun.outcome,
-            AccountSignInBeginOutcome::InvalidEmail,
+            DohflowAccountSignInBeginOutcome::InvalidEmail,
             "{email:?}"
         );
         assert!(r.service.calls().is_empty());
@@ -536,16 +553,20 @@ fn an_email_that_is_not_an_address_is_refused_before_anything_is_sent() {
     let r = rig();
     let long = format!("{}@example.com", "a".repeat(250));
     assert_eq!(
-        account_sign_in_begin_impl(&r.state, &r.env, &AccountSignInBeginInput { email: long })
-            .outcome,
-        AccountSignInBeginOutcome::InvalidEmail
+        account_sign_in_begin_impl(
+            &r.state,
+            &r.env,
+            &DohflowAccountSignInBeginInput { email: long }
+        )
+        .outcome,
+        DohflowAccountSignInBeginOutcome::InvalidEmail
     );
     // Whitespace around an address is trimmed, not sent.
     r.service.on("POST /v1/auth/magic-link", begin_ok(2000));
     account_sign_in_begin_impl(
         &r.state,
         &r.env,
-        &AccountSignInBeginInput {
+        &DohflowAccountSignInBeginInput {
             email: "  pat@example.com \n".to_owned(),
         },
     );
@@ -563,7 +584,10 @@ fn a_build_that_cannot_keep_a_session_is_refused_before_a_link_is_begun() {
     ));
     r.service.on("POST /v1/auth/magic-link", begin_ok(2000));
     let begun = r.begin();
-    assert_eq!(begun.outcome, AccountSignInBeginOutcome::StorageUnavailable);
+    assert_eq!(
+        begun.outcome,
+        DohflowAccountSignInBeginOutcome::StorageUnavailable
+    );
     assert_eq!(
         begun.storage_problem.as_deref(),
         Some("missing_entitlement")
@@ -577,12 +601,15 @@ fn a_keychain_that_did_not_answer_stays_unknown_after_it_recovers() {
     // `Unknown` is sticky for the process: it is not "signed out", so it is not re-read into one.
     let r = rig();
     r.faults.lock().unwrap().load = Some(SecretError::Unavailable(UnavailableReason::Locked));
-    assert_eq!(r.session().state, AccountSessionState::Unknown);
+    assert_eq!(r.session().state, DohflowAccountSessionState::Unknown);
     *r.faults.lock().unwrap() = Faults::default();
     let begun = r.begin();
-    assert_eq!(begun.outcome, AccountSignInBeginOutcome::StorageUnavailable);
+    assert_eq!(
+        begun.outcome,
+        DohflowAccountSignInBeginOutcome::StorageUnavailable
+    );
     assert_eq!(begun.storage_problem.as_deref(), Some("locked"));
-    assert_eq!(r.session().state, AccountSessionState::Unknown);
+    assert_eq!(r.session().state, DohflowAccountSessionState::Unknown);
     assert!(r.service.calls().is_empty());
 }
 
@@ -591,13 +618,16 @@ fn a_keychain_that_stops_working_after_launch_refuses_sign_in_before_a_link_is_b
     // Loaded signed out; then the store becomes unusable. The probe read, not the first load,
     // is what refuses.
     let r = rig();
-    assert_eq!(r.session().state, AccountSessionState::SignedOut);
+    assert_eq!(r.session().state, DohflowAccountSessionState::SignedOut);
     r.faults.lock().unwrap().load = Some(SecretError::Unavailable(
         UnavailableReason::MissingEntitlement,
     ));
     r.service.on("POST /v1/auth/magic-link", begin_ok(2000));
     let begun = r.begin();
-    assert_eq!(begun.outcome, AccountSignInBeginOutcome::StorageUnavailable);
+    assert_eq!(
+        begun.outcome,
+        DohflowAccountSignInBeginOutcome::StorageUnavailable
+    );
     assert_eq!(
         begun.storage_problem.as_deref(),
         Some("missing_entitlement")
@@ -611,32 +641,32 @@ fn a_restart_that_fails_leaves_no_old_sign_in_to_poll() {
     r.service.on("POST /v1/auth/magic-link", begin_ok(2000));
     r.service.on("POST /v1/auth/magic-link", offline());
     r.service.on("POST /v1/auth/poll", pending(2000));
-    assert_eq!(r.begin().outcome, AccountSignInBeginOutcome::Started);
-    assert_eq!(r.begin().outcome, AccountSignInBeginOutcome::Offline);
-    assert_eq!(r.session().state, AccountSessionState::SignedOut);
-    assert_eq!(r.poll().outcome, AccountSignInPollOutcome::NoSignIn);
+    assert_eq!(r.begin().outcome, DohflowAccountSignInBeginOutcome::Started);
+    assert_eq!(r.begin().outcome, DohflowAccountSignInBeginOutcome::Offline);
+    assert_eq!(r.session().state, DohflowAccountSessionState::SignedOut);
+    assert_eq!(r.poll().outcome, DohflowAccountSignInPollOutcome::NoSignIn);
     assert_eq!(r.service.count("POST /v1/auth/poll"), 0);
 }
 
 #[test]
 fn begin_failures_are_states_and_leave_no_sign_in_running() {
     for (answer, want) in [
-        (offline(), AccountSignInBeginOutcome::Offline),
+        (offline(), DohflowAccountSignInBeginOutcome::Offline),
         (
             error_body(429, "RateLimited"),
-            AccountSignInBeginOutcome::RateLimited,
+            DohflowAccountSignInBeginOutcome::RateLimited,
         ),
         (
             error_body(400, "InvalidEmail"),
-            AccountSignInBeginOutcome::Refused,
+            DohflowAccountSignInBeginOutcome::Refused,
         ),
         (
             error_body(503, "Unavailable"),
-            AccountSignInBeginOutcome::ServerError,
+            DohflowAccountSignInBeginOutcome::ServerError,
         ),
         (
             answer(202, "not json"),
-            AccountSignInBeginOutcome::ServerError,
+            DohflowAccountSignInBeginOutcome::ServerError,
         ),
     ] {
         let r = rig();
@@ -644,8 +674,8 @@ fn begin_failures_are_states_and_leave_no_sign_in_running() {
         let begun = r.begin();
         assert_eq!(begun.outcome, want);
         assert!(begun.code.is_none() && begun.poll_in_ms.is_none());
-        assert_eq!(r.session().state, AccountSessionState::SignedOut);
-        assert_eq!(r.poll().outcome, AccountSignInPollOutcome::NoSignIn);
+        assert_eq!(r.session().state, DohflowAccountSessionState::SignedOut);
+        assert_eq!(r.poll().outcome, DohflowAccountSignInPollOutcome::NoSignIn);
     }
 }
 
@@ -657,7 +687,7 @@ fn a_poll_asked_for_too_early_sends_nothing_and_says_how_long_to_wait() {
     r.begin();
     r.advance(500);
     let early = r.poll();
-    assert_eq!(early.outcome, AccountSignInPollOutcome::Pending);
+    assert_eq!(early.outcome, DohflowAccountSignInPollOutcome::Pending);
     assert_eq!(early.retry_in_ms, Some(1500));
     assert_eq!(
         r.service.count("POST /v1/auth/poll"),
@@ -666,7 +696,7 @@ fn a_poll_asked_for_too_early_sends_nothing_and_says_how_long_to_wait() {
     );
     r.advance(1500);
     let first = r.poll();
-    assert_eq!(first.outcome, AccountSignInPollOutcome::Pending);
+    assert_eq!(first.outcome, DohflowAccountSignInPollOutcome::Pending);
     assert_eq!(first.retry_in_ms, Some(3000), "the service's new interval");
     assert_eq!(r.service.count("POST /v1/auth/poll"), 1);
     // And again: too early sends nothing; on time sends one.
@@ -703,18 +733,18 @@ fn an_approved_link_stores_the_session_first_and_signs_in_once() {
     r.poll();
     r.advance(2000);
     let done = r.poll();
-    assert_eq!(done.outcome, AccountSignInPollOutcome::SignedIn);
+    assert_eq!(done.outcome, DohflowAccountSignInPollOutcome::SignedIn);
     assert_eq!(done.created, Some(true));
     assert!(r.stored(), "the session is in the Keychain");
-    assert_eq!(r.session().state, AccountSessionState::SignedIn);
+    assert_eq!(r.session().state, DohflowAccountSessionState::SignedIn);
     // The flow is over: nothing more to poll, and nothing is sent.
     let before = r.service.calls().len();
-    assert_eq!(r.poll().outcome, AccountSignInPollOutcome::NoSignIn);
+    assert_eq!(r.poll().outcome, DohflowAccountSignInPollOutcome::NoSignIn);
     assert_eq!(r.service.calls().len(), before);
     // A second begin while signed in is refused and sends nothing.
     assert_eq!(
         r.begin().outcome,
-        AccountSignInBeginOutcome::AlreadySignedIn
+        DohflowAccountSignInBeginOutcome::AlreadySignedIn
     );
     assert_eq!(r.service.calls().len(), before);
     // The in-memory session is the one the service issued, and later reads carry it as the bearer.
@@ -737,11 +767,11 @@ fn an_approved_link_stores_the_session_first_and_signs_in_once() {
 #[test]
 fn a_dead_link_ends_the_flow_once_and_is_never_polled_again() {
     for (code, want) in [
-        ("LinkExpired", AccountSignInEnding::Expired),
-        ("LinkBurned", AccountSignInEnding::Burned),
-        ("LinkUsed", AccountSignInEnding::Used),
-        ("LinkInvalid", AccountSignInEnding::Invalid),
-        ("Whatever", AccountSignInEnding::Rejected),
+        ("LinkExpired", DohflowAccountSignInEnding::Expired),
+        ("LinkBurned", DohflowAccountSignInEnding::Burned),
+        ("LinkUsed", DohflowAccountSignInEnding::Used),
+        ("LinkInvalid", DohflowAccountSignInEnding::Invalid),
+        ("Whatever", DohflowAccountSignInEnding::Rejected),
     ] {
         let r = rig();
         r.service.on("POST /v1/auth/magic-link", begin_ok(2000));
@@ -749,11 +779,15 @@ fn a_dead_link_ends_the_flow_once_and_is_never_polled_again() {
         r.begin();
         r.advance(2000);
         let ended = r.poll();
-        assert_eq!(ended.outcome, AccountSignInPollOutcome::Ended, "{code}");
+        assert_eq!(
+            ended.outcome,
+            DohflowAccountSignInPollOutcome::Ended,
+            "{code}"
+        );
         assert_eq!(ended.ending, Some(want), "{code}");
-        assert_eq!(r.poll().outcome, AccountSignInPollOutcome::NoSignIn);
+        assert_eq!(r.poll().outcome, DohflowAccountSignInPollOutcome::NoSignIn);
         assert_eq!(r.service.count("POST /v1/auth/poll"), 1);
-        assert_eq!(r.session().state, AccountSessionState::SignedOut);
+        assert_eq!(r.session().state, DohflowAccountSessionState::SignedOut);
         assert!(!r.stored());
     }
 }
@@ -767,10 +801,10 @@ fn the_loop_gives_up_by_itself_five_minutes_after_the_link_expires() {
     // Jump past expires_at + five minutes: the flow ends without a request.
     r.advance(10 * 60 * 1000 + 5 * 60 * 1000 + 1);
     let ended = r.poll();
-    assert_eq!(ended.outcome, AccountSignInPollOutcome::Ended);
-    assert_eq!(ended.ending, Some(AccountSignInEnding::TimedOut));
+    assert_eq!(ended.outcome, DohflowAccountSignInPollOutcome::Ended);
+    assert_eq!(ended.ending, Some(DohflowAccountSignInEnding::TimedOut));
     assert_eq!(r.service.count("POST /v1/auth/poll"), 0);
-    assert_eq!(r.session().state, AccountSessionState::SignedOut);
+    assert_eq!(r.session().state, DohflowAccountSessionState::SignedOut);
 }
 
 #[test]
@@ -784,19 +818,22 @@ fn offline_and_rate_limited_polls_back_off() {
     r.begin();
     r.advance(2000);
     let first = r.poll();
-    assert_eq!(first.outcome, AccountSignInPollOutcome::Offline);
+    assert_eq!(first.outcome, DohflowAccountSignInPollOutcome::Offline);
     assert_eq!(first.retry_in_ms, Some(2000));
     r.advance(2000);
     let second = r.poll();
-    assert_eq!(second.outcome, AccountSignInPollOutcome::Offline);
+    assert_eq!(second.outcome, DohflowAccountSignInPollOutcome::Offline);
     assert_eq!(second.retry_in_ms, Some(4000), "the wait doubles");
     r.advance(4000);
     let limited = r.poll();
-    assert_eq!(limited.outcome, AccountSignInPollOutcome::RateLimited);
+    assert_eq!(
+        limited.outcome,
+        DohflowAccountSignInPollOutcome::RateLimited
+    );
     assert!(limited.retry_in_ms.unwrap() >= 2000);
     assert_eq!(
         r.session().state,
-        AccountSessionState::SigningIn,
+        DohflowAccountSessionState::SigningIn,
         "still waiting, not failed"
     );
 }
@@ -807,22 +844,22 @@ fn stop_is_local_and_a_new_sign_in_is_a_new_link() {
     r.service.on("POST /v1/auth/magic-link", begin_ok(2000));
     r.service.on("POST /v1/auth/poll", pending(2000));
     r.begin();
-    assert_eq!(r.session().state, AccountSessionState::SigningIn);
+    assert_eq!(r.session().state, DohflowAccountSessionState::SigningIn);
     let before = r.service.calls().len();
     let stopped = account_sign_in_stop_impl(&r.state, &r.env);
-    assert_eq!(stopped.state, AccountSessionState::SignedOut);
+    assert_eq!(stopped.state, DohflowAccountSessionState::SignedOut);
     assert_eq!(r.service.calls().len(), before, "stop sends nothing");
-    assert_eq!(r.poll().outcome, AccountSignInPollOutcome::NoSignIn);
+    assert_eq!(r.poll().outcome, DohflowAccountSignInPollOutcome::NoSignIn);
     // Idempotent.
     assert_eq!(
         account_sign_in_stop_impl(&r.state, &r.env).state,
-        AccountSessionState::SignedOut
+        DohflowAccountSessionState::SignedOut
     );
     // Beginning again mints a new link; beginning twice replaces the first flow.
-    assert_eq!(r.begin().outcome, AccountSignInBeginOutcome::Started);
-    assert_eq!(r.begin().outcome, AccountSignInBeginOutcome::Started);
+    assert_eq!(r.begin().outcome, DohflowAccountSignInBeginOutcome::Started);
+    assert_eq!(r.begin().outcome, DohflowAccountSignInBeginOutcome::Started);
     assert_eq!(r.service.count("POST /v1/auth/magic-link"), 3);
-    assert_eq!(r.session().state, AccountSessionState::SigningIn);
+    assert_eq!(r.session().state, DohflowAccountSessionState::SigningIn);
 }
 
 #[test]
@@ -835,13 +872,16 @@ fn a_session_the_keychain_will_not_keep_is_signed_out_at_once_and_never_held() {
     r.faults.lock().unwrap().store = Some(SecretError::Platform { code: -34018 });
     r.advance(2000);
     let failed = r.poll();
-    assert_eq!(failed.outcome, AccountSignInPollOutcome::StorageFailed);
+    assert_eq!(
+        failed.outcome,
+        DohflowAccountSignInPollOutcome::StorageFailed
+    );
     assert_eq!(failed.storage_problem.as_deref(), Some("platform_error"));
     assert_eq!(failed.revoked, Some(true));
     assert!(!r.stored());
     assert_eq!(
         r.session().state,
-        AccountSessionState::SignedOut,
+        DohflowAccountSessionState::SignedOut,
         "no in-memory fallback"
     );
     let sign_outs: Vec<_> = r
@@ -867,7 +907,10 @@ fn a_revoke_that_did_not_land_is_retried_while_the_process_lives_and_dropped_on_
     r.faults.lock().unwrap().store = Some(SecretError::Platform { code: -1 });
     r.advance(2000);
     let failed = r.poll();
-    assert_eq!(failed.outcome, AccountSignInPollOutcome::StorageFailed);
+    assert_eq!(
+        failed.outcome,
+        DohflowAccountSignInPollOutcome::StorageFailed
+    );
     assert_eq!(failed.revoked, Some(false), "the sign-out call failed too");
     assert_eq!(r.service.count("POST /v1/auth/sign-out"), 1);
     // The next status read retries it once (offline again): the handle is kept.
@@ -893,11 +936,11 @@ fn sign_out_tells_the_service_then_clears_the_keychain() {
     let out = r.sign_out();
     assert_eq!(
         out.server,
-        crate::ipc::account_commands::AccountServerSignOut::Revoked
+        crate::ipc::account_commands::DohflowAccountServerSignOut::Revoked
     );
     assert!(out.local_deleted);
     assert!(!r.stored());
-    assert_eq!(r.session().state, AccountSessionState::SignedOut);
+    assert_eq!(r.session().state, DohflowAccountSessionState::SignedOut);
     let sign_outs: Vec<_> = r
         .service
         .calls()
@@ -916,11 +959,11 @@ fn an_offline_sign_out_still_signs_out_locally() {
     let out = r.sign_out();
     assert_eq!(
         out.server,
-        crate::ipc::account_commands::AccountServerSignOut::NotRevoked
+        crate::ipc::account_commands::DohflowAccountServerSignOut::NotRevoked
     );
     assert!(out.local_deleted);
     assert!(!r.stored());
-    assert_eq!(r.session().state, AccountSessionState::SignedOut);
+    assert_eq!(r.session().state, DohflowAccountSessionState::SignedOut);
 }
 
 #[test]
@@ -931,12 +974,12 @@ fn a_failed_keychain_delete_is_reported() {
     assert!(!out.local_deleted);
     assert_eq!(
         r.session().state,
-        AccountSessionState::SignedOut,
+        DohflowAccountSessionState::SignedOut,
         "signed out in this process even when the item could not be deleted"
     );
     assert_eq!(
         out.server,
-        crate::ipc::account_commands::AccountServerSignOut::Revoked
+        crate::ipc::account_commands::DohflowAccountServerSignOut::Revoked
     );
 }
 
@@ -947,7 +990,7 @@ fn sign_out_stops_a_running_sign_in_and_signs_out_a_session_found_at_launch() {
     r.service.on("POST /v1/auth/sign-out", signed_out_ok());
     r.begin();
     r.sign_out();
-    assert_eq!(r.poll().outcome, AccountSignInPollOutcome::NoSignIn);
+    assert_eq!(r.poll().outcome, DohflowAccountSignInPollOutcome::NoSignIn);
     // A session saved by an earlier run, never loaded in this process: its token is read from the
     // Keychain and signed out.
     let r = rig();
@@ -959,7 +1002,7 @@ fn sign_out_stops_a_running_sign_in_and_signs_out_a_session_found_at_launch() {
     let out = r.sign_out();
     assert_eq!(
         out.server,
-        crate::ipc::account_commands::AccountServerSignOut::Revoked
+        crate::ipc::account_commands::DohflowAccountServerSignOut::Revoked
     );
     assert_eq!(r.service.calls()[0].bearer.as_deref(), Some(SESSION));
     assert!(!r.stored());
@@ -971,7 +1014,7 @@ fn signing_out_with_no_session_anywhere_sends_nothing() {
     let out = r.sign_out();
     assert_eq!(
         out.server,
-        crate::ipc::account_commands::AccountServerSignOut::NoToken
+        crate::ipc::account_commands::DohflowAccountServerSignOut::NoToken
     );
     assert!(r.service.calls().is_empty());
 }
@@ -982,15 +1025,17 @@ fn signing_out_with_no_session_anywhere_sends_nothing() {
 fn signed_out_asks_nothing() {
     let r = rig();
     let status = r.status();
-    assert_eq!(status.session, AccountSessionState::SignedOut);
-    assert_eq!(status.reach, AccountReach::NotAsked);
+    assert_eq!(status.session, DohflowAccountSessionState::SignedOut);
+    assert_eq!(status.reach, DohflowAccountReach::NotAsked);
     assert!(status.household.is_none() && status.plan.is_none() && status.waitlist.is_none());
     assert!(r.service.calls().is_empty());
 }
 
 #[test]
 fn every_plan_phase_reaches_the_card_as_the_service_said_it() {
-    use crate::ipc::account_commands::{AccountPlanPhase as P, AccountWaitlistState as W};
+    use crate::ipc::account_commands::{
+        DohflowAccountPlanPhase as P, DohflowAccountWaitlistState as W,
+    };
     for (word, want) in [
         ("none", P::None),
         ("active", P::Active),
@@ -1000,8 +1045,8 @@ fn every_plan_phase_reaches_the_card_as_the_service_said_it() {
     ] {
         let r = signed_in(word);
         let status = r.status();
-        assert_eq!(status.session, AccountSessionState::SignedIn);
-        assert_eq!(status.reach, AccountReach::Ok);
+        assert_eq!(status.session, DohflowAccountSessionState::SignedIn);
+        assert_eq!(status.reach, DohflowAccountReach::Ok);
         assert_eq!(status.plan.as_ref().unwrap().phase, want, "{word}");
         assert_eq!(status.waitlist, Some(W::CompGranted));
         let household = status.household.unwrap();
@@ -1011,7 +1056,7 @@ fn every_plan_phase_reaches_the_card_as_the_service_said_it() {
 
 #[test]
 fn the_waitlist_states_are_the_services_and_nothing_else() {
-    use crate::ipc::account_commands::AccountWaitlistState as W;
+    use crate::ipc::account_commands::DohflowAccountWaitlistState as W;
     for (word, want) in [
         ("comp_granted", W::CompGranted),
         ("on_the_list", W::OnTheList),
@@ -1025,7 +1070,7 @@ fn the_waitlist_states_are_the_services_and_nothing_else() {
     let r = signed_in("active");
     r.service.set("GET /v1/waitlist/status", waitlist("maybe"));
     let status = r.status();
-    assert_eq!(status.reach, AccountReach::ServerError);
+    assert_eq!(status.reach, DohflowAccountReach::ServerError);
     assert!(status.waitlist.is_none());
 }
 
@@ -1035,7 +1080,7 @@ fn the_household_null_state_is_a_state_with_no_plan() {
     r.service
         .set("GET /v1/account", account_without_household());
     let status = r.status();
-    assert_eq!(status.reach, AccountReach::Ok);
+    assert_eq!(status.reach, DohflowAccountReach::Ok);
     assert!(status.household.is_none() && status.plan.is_none());
     assert_eq!(r.service.count("GET /v1/households/H/entitlement"), 0);
     assert!(
@@ -1049,16 +1094,16 @@ fn the_household_null_state_is_a_state_with_no_plan() {
         error_body(404, "NotFound"),
     );
     let status = r.status();
-    assert_eq!(status.reach, AccountReach::Ok);
+    assert_eq!(status.reach, DohflowAccountReach::Ok);
     assert!(status.household.is_none() && status.plan.is_none());
 }
 
 #[test]
 fn only_primary_and_partner_reach_the_screen() {
-    use crate::ipc::account_commands::AccountRole;
+    use crate::ipc::account_commands::DohflowAccountRole;
     for (word, want) in [
-        ("primary", AccountRole::Primary),
-        ("partner", AccountRole::Partner),
+        ("primary", DohflowAccountRole::Primary),
+        ("partner", DohflowAccountRole::Partner),
     ] {
         let r = signed_in("active");
         r.service.set("GET /v1/account", account_in_household(word));
@@ -1068,7 +1113,7 @@ fn only_primary_and_partner_reach_the_screen() {
         let r = signed_in("active");
         r.service.set("GET /v1/account", account_in_household(word));
         let status = r.status();
-        assert_eq!(status.reach, AccountReach::ServerError, "{word:?}");
+        assert_eq!(status.reach, DohflowAccountReach::ServerError, "{word:?}");
         assert!(status.household.is_none());
         let shown = serde_json::to_string(&status).unwrap();
         assert!(
@@ -1086,16 +1131,22 @@ fn a_failed_read_leaves_its_field_unknown_never_remembered() {
     assert!(known.plan.is_some() && known.waitlist.is_some());
     r.service.all_offline();
     let gone = r.status();
-    assert_eq!(gone.session, AccountSessionState::SignedIn);
-    assert_eq!(gone.reach, AccountReach::Offline);
+    assert_eq!(gone.session, DohflowAccountSessionState::SignedIn);
+    assert_eq!(gone.reach, DohflowAccountReach::Offline);
     assert!(gone.household.is_none() && gone.plan.is_none() && gone.waitlist.is_none());
 
     for (answer, want) in [
-        (error_body(503, "Unavailable"), AccountReach::ServerError),
-        (error_body(500, "Boom"), AccountReach::ServerError),
-        (answer(200, "<html>"), AccountReach::ServerError),
-        (error_body(429, "RateLimited"), AccountReach::RateLimited),
-        (offline(), AccountReach::Offline),
+        (
+            error_body(503, "Unavailable"),
+            DohflowAccountReach::ServerError,
+        ),
+        (error_body(500, "Boom"), DohflowAccountReach::ServerError),
+        (answer(200, "<html>"), DohflowAccountReach::ServerError),
+        (
+            error_body(429, "RateLimited"),
+            DohflowAccountReach::RateLimited,
+        ),
+        (offline(), DohflowAccountReach::Offline),
     ] {
         let r = signed_in("active");
         r.service.set("GET /v1/account", answer);
@@ -1104,7 +1155,7 @@ fn a_failed_read_leaves_its_field_unknown_never_remembered() {
         assert!(status.plan.is_none() && status.waitlist.is_none() && status.household.is_none());
         assert_eq!(
             status.session,
-            AccountSessionState::SignedIn,
+            DohflowAccountSessionState::SignedIn,
             "still signed in"
         );
         assert!(r.stored(), "a failed read never signs anyone out");
@@ -1113,16 +1164,22 @@ fn a_failed_read_leaves_its_field_unknown_never_remembered() {
     let r = signed_in("grace");
     r.service.set("GET /v1/waitlist/status", offline());
     let status = r.status();
-    assert_eq!(status.reach, AccountReach::Offline);
+    assert_eq!(status.reach, DohflowAccountReach::Offline);
     assert!(status.plan.is_some() && status.waitlist.is_none());
 }
 
 #[test]
 fn a_failed_plan_read_still_shows_the_household_and_no_plan() {
     for (answer, want) in [
-        (offline(), AccountReach::Offline),
-        (error_body(503, "Unavailable"), AccountReach::ServerError),
-        (error_body(429, "RateLimited"), AccountReach::RateLimited),
+        (offline(), DohflowAccountReach::Offline),
+        (
+            error_body(503, "Unavailable"),
+            DohflowAccountReach::ServerError,
+        ),
+        (
+            error_body(429, "RateLimited"),
+            DohflowAccountReach::RateLimited,
+        ),
     ] {
         let r = signed_in("active");
         r.service.set("GET /v1/households/H/entitlement", answer);
@@ -1142,13 +1199,13 @@ fn a_dead_session_is_signed_out_locally_and_said_so() {
     r.service
         .set("GET /v1/account", error_body(401, "Unauthorized"));
     let status = r.status();
-    assert_eq!(status.reach, AccountReach::SessionEnded);
-    assert_eq!(status.session, AccountSessionState::SignedOut);
+    assert_eq!(status.reach, DohflowAccountReach::SessionEnded);
+    assert_eq!(status.session, DohflowAccountSessionState::SignedOut);
     assert!(!r.stored(), "the dead token is gone");
-    assert_eq!(r.session().state, AccountSessionState::SignedOut);
+    assert_eq!(r.session().state, DohflowAccountSessionState::SignedOut);
     // The next read asks nothing.
     let before = r.service.calls().len();
-    assert_eq!(r.status().reach, AccountReach::NotAsked);
+    assert_eq!(r.status().reach, DohflowAccountReach::NotAsked);
     assert_eq!(r.service.calls().len(), before);
 
     // A 401 on a later read (the plan) ends it the same way.
@@ -1157,8 +1214,70 @@ fn a_dead_session_is_signed_out_locally_and_said_so() {
         "GET /v1/households/H/entitlement",
         error_body(401, "Unauthorized"),
     );
-    assert_eq!(r.status().reach, AccountReach::SessionEnded);
+    assert_eq!(r.status().reach, DohflowAccountReach::SessionEnded);
     assert!(!r.stored());
+}
+
+#[test]
+fn the_reads_and_what_they_trigger_are_made_with_the_lock_released() {
+    // The revoke retry that starts a read, the reads themselves and the sign-out of a dead
+    // session are service calls; none holds the state lock, so `session` and a stop never wait on
+    // them.
+    let r = rig();
+    r.service.on("POST /v1/auth/magic-link", begin_ok(2000));
+    r.service.on("POST /v1/auth/poll", complete(false));
+    r.service.on("POST /v1/auth/sign-out", offline());
+    r.service
+        .on("GET /v1/account", account_in_household("primary"));
+    r.service
+        .on("GET /v1/households/H/entitlement", entitlement("active"));
+    r.service
+        .on("GET /v1/waitlist/status", waitlist("comp_granted"));
+    r.begin();
+    r.faults.lock().unwrap().store = Some(SecretError::Platform { code: -1 });
+    r.advance(2000);
+    assert_eq!(
+        r.poll().outcome,
+        DohflowAccountSignInPollOutcome::StorageFailed
+    );
+    // A revoke is pending. The next read retries it, then reads the account (signed out: it asks
+    // nothing, but the retry is the call under test).
+    let before = r.service.calls().len();
+    r.status();
+    let during: Vec<_> = r.service.calls().into_iter().skip(before).collect();
+    assert_eq!(during.len(), 1, "{during:?}");
+    assert_eq!(during[0].route, "POST /v1/auth/sign-out");
+    assert!(during[0].lock_free, "the revoke retry held the state lock");
+
+    // Signed in: every read is made with the lock released, and so is the dead session's sign-out.
+    let r = signed_in("active");
+    let before = r.service.calls().len();
+    r.status();
+    r.devices();
+    for call in r.service.calls().into_iter().skip(before) {
+        assert!(call.lock_free, "{} held the state lock", call.route);
+    }
+    r.service
+        .set("GET /v1/account", error_body(401, "Unauthorized"));
+    r.service.set("POST /v1/auth/sign-out", signed_out_ok());
+    let before = r.service.calls().len();
+    assert_eq!(r.status().reach, DohflowAccountReach::SessionEnded);
+    let after: Vec<_> = r.service.calls().into_iter().skip(before).collect();
+    assert!(after.iter().any(|c| c.route == "POST /v1/auth/sign-out"));
+    for call in after {
+        assert!(call.lock_free, "{} held the state lock", call.route);
+    }
+}
+
+#[test]
+fn the_begin_answer_never_prints_its_code() {
+    let r = rig();
+    r.service.on("POST /v1/auth/magic-link", begin_ok(2000));
+    let begun = sign_in_begin(&r.state, &r.env, "pat@example.com");
+    assert!(matches!(begun, Begin::Started { .. }));
+    let shown = format!("{begun:?}");
+    assert!(!shown.contains(CODE), "{shown}");
+    assert!(shown.contains("[redacted]"));
 }
 
 #[test]
@@ -1171,11 +1290,11 @@ fn a_dead_session_does_not_sign_out_a_newer_one() {
         &r.env,
         &Secret::new("an-older-session".to_owned()),
     );
-    assert_eq!(r.session().state, AccountSessionState::SignedIn);
+    assert_eq!(r.session().state, DohflowAccountSessionState::SignedIn);
     assert!(r.stored(), "the newer session is still in the Keychain");
     assert_eq!(r.service.count("POST /v1/auth/sign-out"), 0);
     end_dead_session(&r.state, &r.env, &Secret::new(SESSION.to_owned()));
-    assert_eq!(r.session().state, AccountSessionState::SignedOut);
+    assert_eq!(r.session().state, DohflowAccountSessionState::SignedOut);
     assert!(!r.stored());
 }
 
@@ -1185,7 +1304,7 @@ fn a_dead_session_does_not_sign_out_a_newer_one() {
 fn the_device_list_includes_the_revoked_and_nothing_to_enroll_or_revoke() {
     let r = signed_in("active");
     let list = r.devices();
-    assert_eq!(list.state, AccountDevicesState::Listed);
+    assert_eq!(list.state, DohflowAccountDevicesState::Listed);
     assert_eq!(list.device_limit, Some(5));
     assert_eq!(list.devices.len(), 2);
     assert!(!list.devices[0].revoked && list.devices[0].revoked_at.is_none());
@@ -1203,13 +1322,13 @@ fn the_device_list_includes_the_revoked_and_nothing_to_enroll_or_revoke() {
 #[test]
 fn devices_states() {
     let r = rig();
-    assert_eq!(r.devices().state, AccountDevicesState::NotSignedIn);
+    assert_eq!(r.devices().state, DohflowAccountDevicesState::NotSignedIn);
     assert!(r.service.calls().is_empty());
 
     let r = signed_in("active");
     r.service
         .set("GET /v1/account", account_without_household());
-    assert_eq!(r.devices().state, AccountDevicesState::NoHousehold);
+    assert_eq!(r.devices().state, DohflowAccountDevicesState::NoHousehold);
 
     let r = signed_in("active");
     r.service.set(
@@ -1217,7 +1336,7 @@ fn devices_states() {
         error_body(404, "VaultNotBound"),
     );
     let none = r.devices();
-    assert_eq!(none.state, AccountDevicesState::NoVaultYet);
+    assert_eq!(none.state, DohflowAccountDevicesState::NoVaultYet);
     assert!(none.devices.is_empty());
 
     let r = signed_in("active");
@@ -1225,17 +1344,17 @@ fn devices_states() {
         "GET /v1/households/H/vault/devices",
         error_body(404, "NotFound"),
     );
-    assert_eq!(r.devices().state, AccountDevicesState::NoHousehold);
+    assert_eq!(r.devices().state, DohflowAccountDevicesState::NoHousehold);
 
     for (answer, want) in [
-        (offline(), AccountDevicesState::Offline),
+        (offline(), DohflowAccountDevicesState::Offline),
         (
             error_body(429, "RateLimited"),
-            AccountDevicesState::RateLimited,
+            DohflowAccountDevicesState::RateLimited,
         ),
         (
             error_body(503, "Unavailable"),
-            AccountDevicesState::ServerError,
+            DohflowAccountDevicesState::ServerError,
         ),
     ] {
         let r = signed_in("active");
@@ -1249,7 +1368,7 @@ fn devices_states() {
         "GET /v1/households/H/vault/devices",
         error_body(401, "Unauthorized"),
     );
-    assert_eq!(r.devices().state, AccountDevicesState::SessionEnded);
+    assert_eq!(r.devices().state, DohflowAccountDevicesState::SessionEnded);
     assert!(!r.stored());
 }
 
@@ -1289,7 +1408,7 @@ fn no_dto_carries_a_token_and_the_code_is_only_in_the_begin_answer() {
         }
     }
     // The email input prints redacted.
-    let input = AccountSignInBeginInput {
+    let input = DohflowAccountSignInBeginInput {
         email: "pat@example.com".to_owned(),
     };
     assert!(!format!("{input:?}").contains("pat@example.com"));
@@ -1329,24 +1448,16 @@ fn the_state_holds_its_secrets_as_zeroizing_values_and_prints_nothing() {
 /// nothing else can have made it first.
 #[test]
 fn the_global_is_made_by_the_first_account_command_and_by_nothing_else() {
-    use crate::ipc::commands::{
-        account_count_impl, create_account_impl, create_vault_impl, lock_vault_impl,
-        unlock_vault_impl, vault_status_impl,
-    };
     assert!(!global_initialized(), "nothing has made it at the start");
+    // The whole local work of the app, every feature the AC5 script drives: create, accounts,
+    // transactions, balances, lists, cash availability, readiness, the forecast, the CSV and
+    // backup exports, lock and unlock.
     let dir = tempfile::TempDir::new().unwrap();
-    let state = crate::AppState::new(finance_kernel::VaultController::open(
-        dir.path().join("vault.db"),
-    ));
-    create_vault_impl(&state, PASSWORD.to_owned()).unwrap();
-    create_account_impl(&state, local_script::create_input("Checking")).unwrap();
-    lock_vault_impl(&state).unwrap();
-    unlock_vault_impl(&state, PASSWORD.to_owned()).unwrap();
-    assert_eq!(account_count_impl(&state).unwrap(), 1);
-    vault_status_impl(&state).unwrap();
+    let (outputs, _app) = local_script::run(dir.path(), PASSWORD);
+    assert!(outputs.len() >= 12, "the script did real work");
     assert!(
         !global_initialized(),
-        "create, unlock, lock and local work never make the account state"
+        "no local feature makes the account state, so none can read it"
     );
     // The first account command makes it. The session read reads the Keychain only (an unsigned
     // test build has none, which is the typed `Unknown`) and sends nothing.
@@ -1524,18 +1635,48 @@ mod local_script {
     }
 }
 
-/// AC5 and ADR 0066-A decision 4's integration test: the app with the account in each phase (and
-/// none, and signed out, and the service unreachable, and the session dead) does the same local
-/// work, with the same results, and never asks the service while it does.
+/// The calendar days in force at this instant (UTC, and the machine's own, which is the household
+/// time zone the app captures). The forecast and readiness outputs depend on today's date, so a
+/// comparison that spans midnight is not a comparison.
+fn day_key() -> (chrono::NaiveDate, chrono::NaiveDate) {
+    (
+        chrono::Utc::now().date_naive(),
+        chrono::Local::now().date_naive(),
+    )
+}
+
+/// Runs `f` and returns its result from a run that began and ended on the same day, running it
+/// again (up to three times) if midnight passed during it.
+fn within_one_day<T>(mut f: impl FnMut() -> T) -> T {
+    for _ in 0..3 {
+        let before = day_key();
+        let value = f();
+        if day_key() == before {
+            return value;
+        }
+    }
+    panic!("the date changed during every attempt");
+}
+
+/// AC5, the output half: the local work is deterministic and the same beside an account in each
+/// phase (and signed out, the service unreachable, the session dead, the Keychain unknown), and
+/// none of those accounts is asked anything while it runs.
+///
+/// What this does NOT show by itself: each scenario's account is a rig's own state with a fake
+/// environment, which local code cannot reach (local code can reach only the process-global, always
+/// with the real environment). That independence is shown by
+/// `the_global_is_made_by_the_first_account_command_and_by_nothing_else`, which runs this same
+/// script and asserts the only account state is never created by it (so never read), and by the
+/// unlock-path scan, which fences every name that could reach it.
 #[test]
 fn no_local_feature_changes_with_account_state_and_none_asks_the_service() {
     // The baseline: an app that has no account at all (the state is never even made).
     let dir = tempfile::TempDir::new().unwrap();
-    let (baseline, _state) = local_script::run(dir.path(), PASSWORD);
+    let (first, _state) = local_script::run(dir.path(), PASSWORD);
     assert!(
-        baseline.len() >= 12,
+        first.len() >= 12,
         "the script did real work: {}",
-        baseline.len()
+        first.len()
     );
 
     enum Scenario {
@@ -1575,7 +1716,7 @@ fn no_local_feature_changes_with_account_state_and_none_asks_the_service() {
             }
             Scenario::PendingSignIn => {
                 r.service.on("POST /v1/auth/magic-link", begin_ok(2000));
-                assert_eq!(r.begin().outcome, AccountSignInBeginOutcome::Started);
+                assert_eq!(r.begin().outcome, DohflowAccountSignInBeginOutcome::Started);
             }
             Scenario::SignedOut | Scenario::Phase(_) => {}
         }
@@ -1587,9 +1728,15 @@ fn no_local_feature_changes_with_account_state_and_none_asks_the_service() {
         }
         let account_calls = r.service.calls().len();
 
-        // The local work, in a fresh vault, in this account state.
-        let dir = tempfile::TempDir::new().unwrap();
-        let (outputs, _state) = local_script::run(dir.path(), PASSWORD);
+        // The local work, in a fresh vault, in this account state, beside a baseline run on the
+        // same day.
+        let (baseline, outputs) = within_one_day(|| {
+            let base_dir = tempfile::TempDir::new().unwrap();
+            let (baseline, _) = local_script::run(base_dir.path(), PASSWORD);
+            let dir = tempfile::TempDir::new().unwrap();
+            let (outputs, _) = local_script::run(dir.path(), PASSWORD);
+            (baseline, outputs)
+        });
         assert_eq!(
             outputs, baseline,
             "{name}: the local work differs from an app with no account"
