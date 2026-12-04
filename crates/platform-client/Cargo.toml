@@ -13,8 +13,12 @@ description = "The one place the app builds requests to the DohFlow account serv
 # token and a sign-in code are never in a URL, an error, a Debug string or a log line, and the
 # local household, member and vault ids are not in this crate's vocabulary at all (AC8).
 [dependencies]
+platform-traits = { path = "../platform-traits" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 ureq = { workspace = true }
 zeroize = { workspace = true }
+
+[dev-dependencies]
+platform-mock = { path = "../platform-mock" }
