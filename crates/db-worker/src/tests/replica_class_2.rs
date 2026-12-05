@@ -873,8 +873,9 @@ fn every_snooze_and_dismiss_the_origin_issued_applies_on_a_replica() {
     assert_the_inbox_lists_are_equal(&origin, &replica, "after the retired soft actions");
 }
 
-/// personal-cfo-5ymg8.6 AC4: the worker methods are device-local: no operation-log entry, one journal
-/// row, and the inbox is rebuilt.
+/// personal-cfo-5ymg8.6 AC4: the worker methods are device-local: no operation-log entry and one
+/// journal row each, of the right kind. (That a dismiss rebuilds the inbox is asserted in the IPC
+/// test `snooze_and_dismiss_inbox_items_through_ipc`.)
 #[test]
 fn the_worker_soft_actions_write_no_operation_log_entry() {
     let (_odir, origin, _checking, _verified) = origin();
@@ -896,6 +897,27 @@ fn the_worker_soft_actions_write_no_operation_log_entry() {
         )
         .unwrap();
     assert_eq!(rows, 2);
+    // Each call journals its own kind and detail: a snooze is not a dismiss.
+    let entries: Vec<(String, String)> = {
+        let conn = origin.read_connection().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT entry_kind, payload_json FROM change_journal_entries
+                 WHERE item_id = ?1 ORDER BY created_at, id",
+            )
+            .unwrap();
+        stmt.query_map([item], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        entries,
+        vec![
+            ("snooze".to_owned(), "{\"until\":\"2999-01-01\"}".to_owned()),
+            ("dismiss".to_owned(), "{\"reason\":\"other\"}".to_owned()),
+        ]
+    );
 }
 
 /// AC7: on a replica, after each step (genesis, a local command, a pulled batch, a local command)
