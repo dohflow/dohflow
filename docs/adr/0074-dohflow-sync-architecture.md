@@ -1578,6 +1578,49 @@ records the migration's safety rule. It changes no decision above. Nothing here 
      resolved with nothing committed, and a raise that reopens after every landed row is voided while other
      claimed rows are in flight makes those rows no-ops through the row gate.
 
+## Addendum M — The lost set of a key-changing epoch (2026-12-05, `personal-cfo-1cltt.6`; provisional letter, it settles in merge order)
+
+Decision 8's cutover re-seals every live artifact, and `personal-cfo-0g528.2` decision D8 refuses to
+publish a closure with a hole. An artifact that is gone from the service **and** from the sealing
+device would then block a revocation for good, which turns data loss into a wedged security operation.
+The owner decided on 2026-11-05 (option C, recorded on `personal-cfo-1cltt.6`) that the cutover may mark
+such an artifact **lost** only after an explicit confirmation naming each one, never silently. This
+addendum fixes how the mark is carried. It changes no decision above. Nothing here is business-sensitive
+(ADR 0082, public tier). The bytes are specified in vault-format.md C.7 to C.9, C.11 and C.13
+(spec-version 58).
+
+1. **Carrier: the cutover snapshot's manifest.** The mark is the `lost_attachments` member of the
+   snapshot's manifest, sealed under the new epoch's key. It is not in the epoch record, because the
+   service reads that header and no logical attachment id may reach it. It is not a command, because a
+   cutover is one service transaction that carries no envelope, so a command could not be atomic with it,
+   and a command sent after it would leave the snapshot's closure at the cutover head short of an artifact.
+   It is not a class-1 column written at install, because that is a class-1 write outside a command that a
+   rollback to the base image would lose.
+2. **It is an overlay, not state.** The snapshot at `h` still equals the log at `h` (the K1 rule of
+   `personal-cfo-1cltt.6`): its exported rows do not change. The lost set is applied at the epoch's
+   position and stored in a device-derived class-3 table, `sync_lost_attachments`. The `attachments` row
+   keeps its logical metadata and no device's local bytes change, so a later re-attach stays possible
+   (it is not part of this decision).
+3. **Cumulative, on every snapshot.** Each key-changing snapshot carries the previous set plus the
+   entries it adds, tagged with the key epoch that added them, and so does every later snapshot of the
+   same epoch (`publishSnapshot`), because a device can bootstrap from either. An entry whose attachments
+   row is absent at the snapshot's position is dropped, which is deterministic: two exporters at one
+   position carry one set.
+4. **Recorded before anything past the position applies.** A member records the set in the transaction
+   that installs the epoch and applies no envelope at a later sequence number until it has. A member that
+   cannot read the set stops at that position, as at any position it cannot determine, and recovers by
+   bootstrapping from the latest snapshot.
+5. **The closure rule.** A lost attachment is not a reference: stage 9's set equality and a snapshot's
+   closure both exclude it, and a set that names an absent attachment, or one whose artifact is still in
+   the closure, is a deterministic defect. This moves the engine (`dohflow-engine-9`, provisional).
+6. **The refusal is the default.** A cutover that would lose an artifact is refused with
+   `CutoverArtifactsLost`, naming each one by the attachment's filename and owning record. Only the
+   owner's confirmation of the **same** set moves past it (`LostSetChanged` otherwise), and "lost" is the
+   confirming device's judgment, which the confirmation says.
+7. **No ADR 0073 row.** No command is added, so no disposition is. The confirmation's owner-facing
+   dialog is outside this addendum; until a Sync settings surface exists it ships as a command contract
+   only.
+
 ## Linked beads
 
 - `personal-cfo-j8ab7` (this ADR)
@@ -1591,6 +1634,7 @@ records the migration's safety rule. It changes no decision above. Nothing here 
 - `personal-cfo-0g528` (SYNC-2c: payload materialization)
 - `personal-cfo-0g528.3` (Addendum J: import identities, dispositions and the restore question; ADR 0013-A section 12)
 - `personal-cfo-1cltt` (SYNC-3: logical genesis and Sync key)
+- `personal-cfo-1cltt.6` (Addendum M: the lost set of a key-changing epoch)
 - `personal-cfo-v98vd` (S2-1: service CAS, device authorization, and epochs)
 - `personal-cfo-elciw` (S3-1: client engine)
 - `personal-cfo-mpep3` (S3-2: rebase queue UI)

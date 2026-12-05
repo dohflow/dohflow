@@ -272,6 +272,7 @@ synthetic no-app recovery test before any such public claim.
   door, and that a client MUST run the receiver checks on the exact bytes it uploads), binds the
   receiver-check rule set to `engine_version`, and adds the typed failure
   `AuthenticatedEnvelopeInvalid` to C.11. No wire layout or vector changes.
+- `spec-version = 58` (personal-cfo-1cltt.6, slice A, spec only; provisional: it settles at merge, in merge order with 55 to 57; `dohflow-engine-9`, schema version 80 for the table the build slice adds) specifies **the lost set** of a key-changing epoch (ADR 0074 Addendum M, provisional letter). A cutover (`reason 2`) or a forced rotation (`reason 4`) may, after the owner's explicit confirmation naming each one, record an attachment whose bytes are gone from the service and from the sealing device as **lost**: the mark travels sealed inside the epoch's snapshot as one more required member of its manifest (`lost_attachments`, C.8), is cumulative and carried forward by every later snapshot, is recorded by every member at the epoch position into a device-derived class-3 table (`sync_lost_attachments`, B.2 row and migration in the build slice), and removes the attachment from the closure, so stage 9 of C.4 and the snapshot's closure check judge the references **minus** the lost set (C.9). It adds no command, no class-1 column and no write-set rule, and no logical attachment id reaches the service. The manifest gains a member, which is an engine change under C.13 and moves the engine to `dohflow-engine-9`.
 - `spec-version = 54` (personal-cfo-0g528.3, S3c part 1, no schema change, `dohflow-engine-6`; provisional: it settles at merge, and 53 is claimed by another change) adds five version 1 commands over **the restore question** of a re-uploaded file whose committed rows are all voided (ADR 0074 Addendum J items 5 and 9), and one more OPTIONAL payload member of `CommitImportedTransaction`, `authorization` (absent when `None`, so every payload written before it is byte for byte unchanged and decodes; the five new fixtures are new files and the 84 existing ones are byte-identical). **The question** is one `import_dispositions` row per file (`kind = 'restore_question'`): its `subject_id` is the question id, a content id (tag `import.restore-question`) of the file's decoded 32-byte fingerprint, and its `disposition_id` is the content id (tag `import.disposition`) of the question id and `restore_question`, so every replica names the same row. **`RaiseRestoreQuestion { file_fingerprint }`** carries the fingerprint only; apply derives the id, acts only when the file has file identities and none points at an active transaction, and not while an interim active copy (below) stands, and not while the question is resolved `import_anyway` and no transaction, active or voided, was created from a record of the claimed batch (a claim closes the question everywhere, so a raise between a won claim and its rows does not undo it), and computes the generation itself: no row, insert `pending` at 1; pending, nothing (a re-upload does not raise the generation); resolved, `pending` at the stored generation plus 1 with `outcome`, `claimed_source_batch_id` and `decided_at` cleared. **`ConfirmRestore { question_id, file_fingerprint, generation }`, `DismissRestore { question_id, generation }` and `ClaimImportAnyway { question_id, generation, source_record_id }`** act only when the question is pending at exactly the carried generation and are otherwise a no-op, so two answers from two devices settle as whichever applies first; a malformed fingerprint, a generation of 0, a question id that is not the file's derived id (apply recomputes it), or a claim whose record is in no file batch or whose batch carries another file's fingerprint is a deterministic `PayloadInvalid`. A command that loses its race stays in the operation log with its question id and generation (it is an applied no-op), which is what a later "answered on another device" state reads. A confirm carries the fingerprint because the question row names no file; the claim carries a record (class 1b) so the artifact closure delivers the batch ahead of it, and apply derives the batch from the record. A **confirm** commits, for each of the file's voided identities in ordinal order, a fresh copy of its transaction (id: a content id, tag `import.restore-copy`, of the decoded fingerprint, the ordinal and the generation, the last two as big-endian 64-bit integers): the postings, the details (memo, counterparty, note, date), the categorization **with its real source and confidence**, the review state, the tags, the split lines (ids: content ids, tag `import.restore-split`, of the copy id and the original line id) with their tags, and a `created_from` link to the original's source record; it points the identity at the copy with the snapshot the copy's own rows give (its user posting and the UTC day of its instant, the derivation of a commit) and resolves the question `restored`. The originals stay voided and the ledger stays append-only. **Attachment links and obligation confirmations do not come back** (attachments are another class; a confirmation is a person's action a copy would double-count). A **dismiss** resolves `dismissed`. A **claim** resolves `import_anyway` and stores the claimant's batch as `claimed_source_batch_id` (and in `detail`); its audit event has the constant type `import.restore_claimed`, whose `command_id` joins to the logged claim and so to its record and batch. **The row gate:** a `CommitImportedTransaction` whose file identity exists and points at a voided transaction commits as an ordinary commit and **replaces** the identity's transaction and snapshot only when its `authorization` names the file's question and the one question row says `resolved`, `import_anyway`, at the authorization's generation, with this row's own batch as the claimed one (it reads `status`, `outcome`, `generation` and `claimed_source_batch_id`, never `detail`); otherwise it is the no-op of spec-version 52; an identity whose ordinal the claimed batch lacks stays on its voided row. **`RepointImportIdentities { file_fingerprint }`** settles the interim a vault holds if it re-imported a voided file silently before the question existed (the identities point at the voided originals while the rows are active under another batch): each such identity is pointed at the active transaction at `content('txn.import', (batch, ordinal))` created from a record of a batch of the same fingerprint (the lowest ledger id across batches), with that transaction's snapshot; it checks every condition itself and is idempotent. **One committed decision per identity:** a restore's copy, a claimed row and a repoint each take `identity_id` off the identity's previous `committed` decision (which keeps its transaction) and put it on the new transaction's, so at any time exactly one `committed` decision carries a given `identity_id`. The engine moves to `dohflow-engine-6` (C.13): a replica of engine 5 does not know the commands or the member. The payload schema version stays 1.
 - `spec-version = 53` (personal-cfo-5vto5; provisional: it settles at merge) moves the engine markers to SQLCipher 4.20.0 community / SQLite 3.54.1, the engine that carries SQLite's fix for RUSTSEC-2026-0459 (a `-wal` whose page size differs from the database's no longer leaves uninitialized page-cache memory in a page read). No vault, envelope, backup, wire layout, write-set rule, vector, `engine_version` or schema change: every vault and backup package the 4.14.0 engine wrote opens unchanged, shown by the frozen corpus in `crates/finance-kernel/tests/fixtures/sqlcipher-4.14.0.json`.
 - `spec-version = 52` (personal-cfo-0g528.3, S3b part 3a, no schema change, `dohflow-engine-5`; provisional: it settles at merge) gives `CommitImportedTransaction` an OPTIONAL payload member `identity` (the cross-device identity the row claims: its derived id and its components, externally tagged `provider` or `file`; absent when the row has none, so every payload written before it is byte for byte unchanged and decodes). **Apply decides a claimed row by what `import_identities` holds** (ADR 0074 Addendum J item 3): it recomputes the id from the components (ADR 0013-A section 9 or 12) and refuses a mismatch, binds the components to the row (a provider row's connection is its batch's `connector_connection_id`, its transaction id its record's `external_id`, its account key the record's own, and its ledger id the derived id; a file row's fingerprint is its batch's and its ledger id the id of the batch and ordinal), looks the identity up by identity (never by ledger id), and computes the comparison snapshot itself, so a payload cannot forge one. No identity row: the commit proceeds, the identity is recorded with its snapshot and the committed decision names it. Equal: a no-op, one `merged` decision (its id a content id of the identity and `merged`) and an audit line. Differing: nothing is committed, and one pending `provider_revision` or `file_row_conflict` disposition is recorded or its `detail` (the names of the fields that differ) updated, never surfaced. The identity's transaction voided: a no-op. Every refusal is a deterministic `PayloadInvalid`. The engine moves to `dohflow-engine-5` (C.13): a replica of engine 4 would commit the row without the identity. The payload schema version stays 1.
@@ -2021,6 +2022,45 @@ unchanged.
   epoch's position, so a malicious service can still place a stale envelope before
   a cutover in history the client has not yet seen (the residual of C.6). This adds
   nothing to the AAD of ADR 0074.
+- **The lost set.** An artifact that is gone from the service **and** from the sealing device
+  (C.9 "Key-changing epochs") cannot be re-sealed, and a closure never has a hole. The way out is
+  the owner's, never silent: the cutover is **refused** with `CutoverArtifactsLost`, which names
+  every such artifact; the owner may then confirm, naming the same set, that those attachments are
+  **lost**; and the cutover (or rotation) then records them in the **lost set** of its snapshot.
+  The set is cumulative and is carried as below.
+  1. *Where it lives.* The lost set is the `lost_attachments` member of the snapshot's manifest
+     (C.8), which is inside the AEAD plaintext. It is **not** in the epoch record, whose header the
+     service reads and which must never show a logical attachment id, and it is not a command,
+     because a cutover is one service transaction that carries no envelope. The snapshot at `h` is
+     still the state of the log at `h` (the exported rows are unchanged by it); the lost set is an
+     **overlay** on that state, applied at the epoch's position.
+  2. *Cumulative.* Every snapshot of epoch `e+1` or later carries the whole set: the entries of the
+     snapshot it follows, plus the entries this epoch's cutover or rotation adds, each tagged with
+     the `key_epoch` that added it. **This includes a same-epoch re-snapshot** (`publishSnapshot`,
+     C.8), because a device can bootstrap from either. An entry whose `attachments` row is absent
+     at the snapshot's `base_seq` is **dropped** from what the exporter carries: the set is the
+     exporter's `sync_lost_attachments` table filtered to the attachment ids present in the rows
+     the snapshot exports, so two exporters at one position carry one set.
+  3. *At the epoch position.* A member that installs the epoch record of a key-changing epoch `e'`
+     records the lost set **in the transaction that installs the epoch**, and applies **no
+     envelope at `seq > h` until it has**. It reads the set from the snapshot published with the
+     record (the retained snapshot of epoch `e'` with the lowest `base_seq`); if that is no longer
+     retained, from any retained snapshot of a later epoch whose key it holds, keeping only the
+     entries with `key_epoch <= e'`. If it can read neither, the position is **not determinable**:
+     the replica stops there (recomputed at every start, never persisted) and its exit is to
+     bootstrap from the latest snapshot. A device that bootstraps from a snapshot records the set
+     in the bootstrap's own transaction.
+  4. *What a mark does.* It never deletes or alters any device's local bytes and never touches the
+     `attachments` row, which keeps its logical metadata: it is a **display and closure state**,
+     "unavailable (lost)", the same on every member. A member that still holds the bytes keeps
+     them. Lifting a mark by re-attaching is not specified here, and the table keeps it possible.
+  5. *Kept across a rebase and a restore.* `sync_lost_attachments` is derived from the **epoch
+     chain**, not from class-1 state at a position, so a rollback to the base image does **not**
+     restore it to its state at the base: a rebase carries the live table into its scratch vault
+     and back, and never rebuilds it from class-1 rows. A rekey re-wraps
+     the vault file and changes nothing in it. A restore from a backup that predates the epoch
+     leaves the device behind the epoch position, and it crosses the position again by the
+     rule above.
 - **Cutover and grant records.** A revocation cutover is an epoch record with
   `reason 2` naming the `revoke` record; an added device is brought in by a grant
   with `reason 3` naming the `add` record and sealing the current keys to it
@@ -2088,6 +2128,7 @@ Canonical JSON (C.1.2), so every integer in it is a decimal string and every mem
 | `vault_created_at` | the origin vault's creation time, the `created_at` of its `vault_metadata` row |
 | `tables` | one object per table file, ascending by `name`: `name`, `row_count` (a decimal string), `sha256` (of the file's bytes, lowercase hex), `state_digest` (below; `null` for a folded child) and `columns`, an array of `name` and `kind` in file order |
 | `voids` | the honored voids the snapshot records, as `void_id` (lowercase hex), `first` and `last` (decimal strings), strictly ascending and disjoint, as the C.10 ledger encodes them (ADR 0074 Addendum D rule 8) |
+| `lost_attachments` | the lost set (C.7): an array of objects `{"attachment_id": "<uuid as lowercase hex, 32 characters>", "key_epoch": "<decimal string>"}`, strictly ascending by `attachment_id`, at most 2^20, **required in every snapshot** (an empty array when nothing is lost). Each `key_epoch` is `2` or more and at most the snapshot's own; each `attachment_id` is the `id` of a row of `data/attachments.jsonl` and is **not** the logical id of any artifact in `artifacts`. A violation of either is a defect of the snapshot (deterministic, below). Not committed by a header field: it is authenticated by the AEAD, like the rest of the manifest |
 | `artifacts` | the complete closure manifest: an array of objects `{"id": "<sync_artifact_id_e as lowercase hex>", "ciphertext_sha256": "<64 lowercase hex>"}`, strictly ascending by `id`, at most 2^20 (empty until the artifact closure ships, `personal-cfo-1cltt.7`). The header's fields 17 and 18 are the commitments of the ids and of the hashes |
 
 An unknown member, a value out of its form (a count with a leading zero, a hash that is not 32
@@ -2144,7 +2185,11 @@ with `reason 1`, `base_seq` `0`, the genesis records exactly as the device persi
 snapshot's closure sidecar (empty until class-1b artifacts join the genesis). A later snapshot (a
 re-snapshot that truncates a tail) is published by `publishSnapshot` with `base_seq` equal to the
 head and to the snapshot's own; a snapshot that starts a key epoch is never sent there. A client
-stages the snapshot first. A refused stage while enabling is not evidence of anything, because the
+stages the snapshot first. **Every snapshot carries the cumulative lost set (C.7), a same-epoch
+`publishSnapshot` included**: the exporter carries the set its own `sync_lost_attachments` holds,
+filtered to the attachments present at the snapshot's `base_seq`, and a snapshot that omits an entry
+the previous snapshot of its epoch carried (and whose row is still present) is a defect of the
+snapshot at every opener that has both. A refused stage while enabling is not evidence of anything, because the
 service refuses the account credential at `stageSnapshot` once the genesis is installed (which is
 the state after a lost `installEpoch` response): the client goes on to `installEpoch` with the same
 bytes, and only that answer says the vault is known (`VaultExists`, R39), after which the genesis is
@@ -2266,7 +2311,12 @@ object, one batch per record). The `attachments` rows are then created: the colu
 and only the crypto fields come from the artifact's staging (a media type that differs from the
 artifact's is a later edit of the row, not an error), and the staging is cleared in the same
 transaction; the row's plaintext size must equal the artifact's; `ref_count` is rebuilt from the
-links; a row with no artifact, or an artifact with no row, is a defect of the snapshot. The live
+links; a row with no artifact, or an artifact with no row, is a defect of the snapshot, **except**
+that a row named by the manifest's `lost_attachments` has no artifact **by definition**: it is
+created with no crypto fields (the state a peer-created row has before its bytes arrive), and its id
+is recorded in `sync_lost_attachments` in the same transaction. A `lost_attachments` entry that names
+no row of `data/attachments.jsonl`, or whose attachment an artifact of the closure binds, is a
+defect of the snapshot. The live
 closure (B.2 `sync_live_closure`) is seeded from what was fetched. Foreign keys are then turned on,
 `foreign_key_check` over the whole database must return nothing (a row naming a row that is not there
 is a defect of the snapshot), and the installed state is exported again and must equal the snapshot
@@ -2554,15 +2604,41 @@ implements them.
 
 **Key-changing epochs.** At a revocation cutover or a forced rotation a client
 re-addresses and re-seals every live artifact under the new epoch before the
-replacement snapshot is accepted. The live artifacts are the full closure at the cutover head; an
-object that was uploaded and never referenced is not live. For each one the client derives
-`sync_artifact_id_{e+1}` from the id it holds (C.3), takes the plaintext from its **local
+replacement snapshot is accepted. The live artifacts are the full closure at the cutover head, **minus
+the lost set (C.7)**; an object that was uploaded and never referenced is not live. For each one the
+client derives `sync_artifact_id_{e+1}` from the id it holds (C.3), takes the plaintext from its **local
 materialized copy** if it has one whose plaintext digest matches the mapping and otherwise fetches the
 epoch-`e` ciphertext and opens it under `K_e`, reseals it under the new epoch's object key in memory
 (the plaintext is zeroized and never materialized by this step), puts it, and takes the receipt. It
-never publishes a closure with a hole: if the old bytes cannot be fetched the cutover is refused with
-`ArtifactMissing`, and if they fail the outer AEAD or the descriptor with
-`ArtifactMaterializationFailed`, each carrying the artifact id, and no snapshot is published.
+never publishes a closure with a hole. **What it does with an artifact it cannot re-seal:**
+
+- If the old bytes cannot be fetched **and** the device holds no copy whose digest matches the mapping,
+  the artifact is *gone from the service and from this device*. The cutover is refused with
+  `CutoverArtifactsLost`, naming **every** such artifact, each shown to the owner by its attachment's
+  filename and owning record and never by an id alone, and no snapshot is published. The refusal is
+  the default: no timeout, default or agent path confirms.
+- The owner may then **confirm, naming the same set**, that these attachments are lost. A confirmation
+  whose set differs from the artifacts the cutover would still lose (one more, one fewer) is refused
+  with `LostSetChanged` and asked again; a confirmed artifact that is held or fetchable after all is
+  never marked. "Lost" is **this device's** judgment, and the confirmation says so, because another
+  member's offline device may still hold the file.
+- After confirmation the cutover adds each named attachment to the lost set, tagged with the new
+  `key_epoch` (C.7), leaves its artifact out of the `e+1` closure and publishes as usual. The mark
+  lands in the **same service transaction** as the epoch record and the snapshot, because it is a member
+  of that snapshot.
+- An old object that is fetched but fails the outer AEAD or the descriptor is not lost: it is refused
+  with `ArtifactMaterializationFailed` carrying the artifact id, and a service that is unreachable is
+  `ArtifactMissing` (retried), because neither says the bytes are gone.
+
+**The lost set in the closure rule (stage 9 of C.4 and the snapshot check).** An attachment in the
+receiver's lost set (`sync_lost_attachments`, as of the preceding position) is **not a reference**:
+the set of logical ids a payload references, which stage 9's set equality compares with the logical
+ids the delta's artifacts bind, **excludes** a lost attachment, and a delta that binds an artifact for
+one is `ArtifactClosureMismatch` (the producer computes the same set, so it never names one). A
+snapshot's closure is, in the same way, the attachments its rows reference **minus** the lost set;
+an entry of the lost set that names no row, or whose attachment the closure still binds, is a defect
+of the snapshot (C.8). Linking, unlinking and deleting a lost attachment's row follow the ordinary
+commands.
 
 ## C.10 Accepted-envelope index and retry protocol
 
@@ -2779,7 +2855,11 @@ log position `V` the service assigns when it appends the void is not in the body
 `AuthenticatedEnvelopeInvalid` (an envelope that authenticates but fails the receiver checks at a
 log position, C.4 "Push and producer rules"; neither a fork nor retryable) and
 `ArtifactMissing` (an artifact id the service cannot deliver; a cutover that cannot fetch the old
-bytes of an artifact is refused with it, C.9). Each fails closed,
+bytes of an artifact while the service is unreachable is refused with it, C.9),
+`CutoverArtifactsLost` (a cutover or rotation that would leave artifacts gone from the service and from
+this device out of its closure, naming each one; it publishes nothing and changes nothing, and only the
+owner's explicit confirmation of the same set moves past it, C.7 and C.9) and `LostSetChanged` (a
+confirmation that names a set other than the one the cutover would lose). Each fails closed,
 mutates nothing, and retains diagnostic evidence.
 
 `SnapshotTooLarge` covers a snapshot plaintext above 2^30 bytes (C.8) and a closure above 2^20 ids
@@ -2793,8 +2873,8 @@ required artifact is neither held by this device nor fetchable from the service 
 retention window (ADR 0074 Decision 1; sync-service-protocol 4.10). The device retains its outbox,
 bootstraps from the current complete snapshot, and uploads any artifact it still holds locally before it
 reissues a reference; it never drops the reference or rebuilds it from a stale base. A cutover that
-cannot re-address an artifact (C.9) is not this state: it is refused with `ArtifactMissing` or
-`ArtifactMaterializationFailed`, carrying the artifact id.
+cannot re-address an artifact (C.9) is not this state: it is refused with `ArtifactMissing`,
+`ArtifactMaterializationFailed` or `CutoverArtifactsLost`, each carrying the artifact id or ids.
 
 ## C.12 Portable bundle container
 
@@ -2893,7 +2973,7 @@ typed outcomes of Part B apply unchanged.
   an operation-log row stores is the one the producing build wrote, unchanged. (The first
   value is `dohflow-engine-1`.) The stage-9(b) verdicts of C.4 (the canonical-split rule, the record-id
   rules and the hash binding of C.9) and the batch decoder's acceptance set are part of what the engine
-  version names; the change that adds them is `dohflow-engine-3`. The restore question's five commands and the `authorization` member of `CommitImportedTransaction` (spec-version 54) are `dohflow-engine-6`.
+  version names; the change that adds them is `dohflow-engine-3`. The restore question's five commands and the `authorization` member of `CommitImportedTransaction` (spec-version 54) are `dohflow-engine-6`. The `lost_attachments` manifest member, the receiver's lost set and the stage-9 and snapshot closure rules that exclude it (spec-version 58) are `dohflow-engine-9` (provisional; it settles at merge).
 
 ## C.14 Conformance tests and vectors
 
