@@ -2051,7 +2051,7 @@ unchanged.
      `sync_lost_attachments` table, and a test runs that race.
   3. *At the epoch position.* A member that installs the epoch record of a key-changing epoch `e'`
      records the lost set **in the transaction that installs the epoch**, and applies **no
-     envelope at `seq > h` until it has**. It reads the set **only from the snapshot whose `base_seq`
+     envelope at `seq > h'` until it has**. It reads the set **only from the snapshot whose `base_seq`
      equals `h'`**, the one published with the record, because that is the only snapshot
      attributable to the signed sealer (only the sealer held `K_{e'}` at the compare-and-swap); a
      re-snapshot or a later epoch's snapshot can come from any member and could carry old-tagged
@@ -2140,7 +2140,7 @@ Canonical JSON (C.1.2), so every integer in it is a decimal string and every mem
 | `vault_created_at` | the origin vault's creation time, the `created_at` of its `vault_metadata` row |
 | `tables` | one object per table file, ascending by `name`: `name`, `row_count` (a decimal string), `sha256` (of the file's bytes, lowercase hex), `state_digest` (below; `null` for a folded child) and `columns`, an array of `name` and `kind` in file order |
 | `voids` | the honored voids the snapshot records, as `void_id` (lowercase hex), `first` and `last` (decimal strings), strictly ascending and disjoint, as the C.10 ledger encodes them (ADR 0074 Addendum D rule 8) |
-| `lost_attachments` | the lost set (C.7): an array of objects `{"attachment_id": "<uuid as lowercase hex, 32 characters>", "key_epoch": "<decimal string>"}`, strictly ascending by `attachment_id`, at most 2^20, **required in every snapshot** (an empty array when nothing is lost). Each `key_epoch` is `2` or more and at most the snapshot's own; an entry tagged with the snapshot's **own** `key_epoch` (one a key-changing snapshot adds) names a row of `data/attachments.jsonl`, and no entry's `attachment_id` is the logical id of an artifact in `artifacts`. Entries tagged with an earlier epoch are permanent and need not name a row (C.7). A violation is a defect of the snapshot (deterministic, below). Not committed by a header field: it is authenticated by the AEAD, like the rest of the manifest |
+| `lost_attachments` | the lost set (C.7): an array of objects `{"attachment_id": "<uuid as lowercase hex, 32 characters>", "key_epoch": "<decimal string>"}`, strictly ascending by `attachment_id`, at most 2^20, **required in every snapshot** (an empty array when nothing is lost). Each `key_epoch` is `2` or more and at most the snapshot's own; in the epoch's **own** snapshot (the one whose `base_seq` equals the epoch's position `h'`, judged by the epoch record's position), an entry tagged with that epoch names a row of `data/attachments.jsonl`; in a same-epoch re-snapshot **no** entry needs a row; and no entry's `attachment_id` is the logical id of an artifact in `artifacts`. Every other entry is permanent and need not name a row (C.7). A violation is a defect of the snapshot (deterministic, below). Not committed by a header field: it is authenticated by the AEAD, like the rest of the manifest |
 | `artifacts` | the complete closure manifest: an array of objects `{"id": "<sync_artifact_id_e as lowercase hex>", "ciphertext_sha256": "<64 lowercase hex>"}`, strictly ascending by `id`, at most 2^20 (empty until the artifact closure ships, `personal-cfo-1cltt.7`). The header's fields 17 and 18 are the commitments of the ids and of the hashes |
 
 An unknown member, a value out of its form (a count with a leading zero, a hash that is not 32
@@ -2333,11 +2333,12 @@ that they are all NULL or all set, following the table rebuild of migration 76, 
 written by it. Only an attachment in the lost set may have none; any other row without them is a
 defect. Every reader handles a row without them: the byte read answers "unavailable (lost)", rekey's
 re-wrap and verify skip it, the orphan sweep and the blob-ownership check count no blob for it, and
-an unlink's removal of the storage id takes none. A `lost_attachments` entry that a key-changing
-snapshot adds (tagged with its own `key_epoch`) and that names no row of `data/attachments.jsonl`, or
+an unlink's removal of the storage id takes none. In the epoch's own snapshot (`base_seq` equal to the epoch's position `h'`), a `lost_attachments` entry
+tagged with that epoch that names no row of `data/attachments.jsonl`, or, in any snapshot,
 any entry whose attachment an artifact of the closure binds (checked after the artifacts are opened,
-because only opening an artifact says which attachment it is), is a defect of the snapshot. An
-older entry whose row is absent is recorded and dormant. The live
+because only opening an artifact says which attachment it is), is a defect of the snapshot. Any other
+entry whose row is absent (an older one, or any entry of a same-epoch re-snapshot) is recorded and
+dormant. The live
 closure (B.2 `sync_live_closure`) is seeded from what was fetched. Foreign keys are then turned on,
 `foreign_key_check` over the whole database must return nothing (a row naming a row that is not there
 is a defect of the snapshot), and the installed state is exported again and must equal the snapshot
@@ -2670,8 +2671,9 @@ the set of logical ids a payload references, which stage 9's set equality compar
 ids the delta's artifacts bind, **excludes** a lost attachment, and a delta that binds an artifact for
 one is `ArtifactClosureMismatch` (the producer computes the same set, so it never names one). A
 snapshot's closure is, in the same way, the attachments its rows reference **minus** the lost set;
-an entry of the lost set that names no row, or whose attachment the closure still binds, is a defect
-of the snapshot (C.8). Linking, unlinking and deleting a lost attachment's row follow the ordinary
+an entry that C.8 requires to name a row (one tagged with the epoch, in the epoch's own snapshot) and
+does not, or any entry whose attachment the closure still binds, is a defect of the snapshot (C.8);
+every other entry whose row is absent is dormant, not a defect. Linking, unlinking and deleting a lost attachment's row follow the ordinary
 commands. A member still behind `h'` that needs the artifact of a lost attachment (an envelope at
 `seq <= h'` names it, and the service no longer holds it) is in the device state
 `ArtifactRebootstrapRequired` (C.11): it bootstraps from a snapshot that carries the lost set. A
