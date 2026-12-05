@@ -147,6 +147,62 @@ pub fn load(conn: &Connection, key_epoch: u64) -> Result<LiveClosure, LiveClosur
     Ok(live)
 }
 
+/// The rows of `key_epoch`'s live closure, ascending by artifact id: the set a snapshot at the
+/// vault's accepted position carries.
+///
+/// # Errors
+/// [`LiveClosureError`].
+pub fn entries(conn: &Connection, key_epoch: u64) -> Result<Vec<LiveEntry>, LiveClosureError> {
+    let epoch = epoch_of(key_epoch)?;
+    let mut stmt = conn.prepare(
+        "SELECT sync_artifact_id, ciphertext_sha256, logical_kind, logical_id
+           FROM sync_live_closure WHERE key_epoch = ?1 ORDER BY sync_artifact_id",
+    )?;
+    let rows = stmt.query_map([epoch], |r| {
+        Ok((
+            r.get::<_, Vec<u8>>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Vec<u8>>(3)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, hash, kind, logical) = row?;
+        let id = <[u8; 32]>::try_from(id).map_err(|_| LiveClosureError::Malformed)?;
+        let ciphertext_sha256 =
+            <[u8; 32]>::try_from(hash).map_err(|_| LiveClosureError::Malformed)?;
+        let logical = <[u8; 16]>::try_from(logical).map_err(|_| LiveClosureError::Malformed)?;
+        let logical = match kind.as_str() {
+            "attachment" => LogicalRef::Attachment(logical),
+            "batch" => LogicalRef::Batch(logical),
+            _ => return Err(LiveClosureError::Malformed),
+        };
+        out.push(LiveEntry {
+            id: ArtifactId::from_derived(id),
+            ciphertext_sha256,
+            logical,
+        });
+    }
+    Ok(out)
+}
+
+/// Replace the whole live closure with `entries` of `key_epoch`, **without** the accepted-state
+/// check [`rebuild_for_epoch`] makes. For a cutover's install only: the entries are the accepted
+/// cutover snapshot's closure, read from the attempt's own rows, not derived from class-1 state, so
+/// no prune is evaluated and a pending or stuck outbox row cannot make the table wrong. (The
+/// outbox rule exists because a prune beside an unpushed delete would drop an object the accepted
+/// log still holds live; nothing here prunes. AC7: a stuck outbox entry never blocks a revocation.)
+pub(crate) fn replace_for_cutover(
+    conn: &Connection,
+    key_epoch: u64,
+    entries: &[LiveEntry],
+) -> Result<(), LiveClosureError> {
+    let epoch = epoch_of(key_epoch)?;
+    conn.execute("DELETE FROM sync_live_closure", [])?;
+    insert(conn, epoch, entries)
+}
+
 fn insert(
     conn: &Connection,
     key_epoch: i64,

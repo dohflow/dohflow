@@ -444,6 +444,15 @@ rebase_preservation = "the base image carries the table at the accepted base; th
 reference_validation = "every row names an attachment row or a batch a provenance link reaches, in the current epoch; an id has one hash; the set equals what a snapshot at the accepted position carries"
 
 [[table]]
+table = "sync_cutover_artifacts"
+class = "3"
+owner_bead = "personal-cfo-1cltt.6"
+note = "Device-local: the e+1 artifacts of ONE cutover or forced-rotation attempt, keyed by the commitment of that attempt's fresh K_{e+1} (C.9 re-addressing). A row is written, with the digest of its complete transport plaintext and its logical metadata bytes, before its put, so a retry in the same attempt is an exact retry; its receipt is recorded after the put. The rows are promoted into sync_artifacts, in one transaction with the live-closure rebuild, when the installed epoch record's commitment is this attempt's, and deleted when the chain shows another commitment at that epoch or the attempt is superseded. Holds no key material, wrapped or otherwise. Never replicated, exported or snapshotted."
+rebase_phase = "stable"
+rebase_preservation = "preserve every row byte for byte across the swap; a rebase never reads, writes or re-derives an attempt's rows"
+reference_validation = "every row names an artifact the attempt put under its own epoch key; a row whose commitment is not the installed epoch record's at its epoch is a discarded attempt's"
+
+[[table]]
 table = "vault_meta"
 class = "3"
 owner_bead = "personal-cfo-bxsbz"
