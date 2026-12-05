@@ -11,7 +11,8 @@ use common::{create_account_cmd, meta};
 use db_worker::logical_export::{export_genesis_plaintext, ExportInput};
 use db_worker::sync_artifacts::{
     create_attachment_from_staged, lookup, lookup_logical, record, record_produced, record_receipt,
-    take_staged, ArtifactKind, CreateAttachmentError, Descriptor, Mapping, StagedAttachment,
+    take_staged, ArtifactKind, CreateAttachmentError, Descriptor, Mapping, Origin,
+    StagedAttachment,
 };
 use db_worker::{verify_rekeyed_copy, DbWorker};
 use vault_crypto::{
@@ -51,6 +52,14 @@ fn attachment_mapping(artifact_id: [u8; 32], hash: u8) -> Mapping {
     }
 }
 
+/// What a receiver opened at an address: the digest of the plaintext and its metadata.
+fn opened_descriptor() -> Descriptor {
+    Descriptor {
+        transport_plaintext_sha256: [0x33; 32],
+        logical_metadata: br#"{"attachment_id":"y"}"#.to_vec(),
+    }
+}
+
 fn staged(storage_id: &str) -> StagedAttachment {
     StagedAttachment {
         storage_id: storage_id.to_owned(),
@@ -64,7 +73,7 @@ fn staged(storage_id: &str) -> StagedAttachment {
 }
 
 #[test]
-fn a_mapping_is_recorded_replaced_by_a_newer_hash_and_keeps_its_receipt() {
+fn a_mapping_is_recorded_and_replaced_by_a_newer_hash_with_its_pair_and_no_receipt() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault.db");
     {
@@ -72,7 +81,13 @@ fn a_mapping_is_recorded_replaced_by_a_newer_hash_and_keeps_its_receipt() {
         let conn = worker.read_connection().unwrap();
         assert_eq!(lookup(&conn, 1, &ID).unwrap(), None);
 
-        record(&conn, &attachment_mapping(ID, 1), None).unwrap();
+        record(
+            &conn,
+            &attachment_mapping(ID, 1),
+            &opened_descriptor(),
+            None,
+        )
+        .unwrap();
         let stored = lookup(&conn, 1, &ID).unwrap().unwrap();
         assert_eq!(stored.mapping, attachment_mapping(ID, 1));
         assert_eq!(stored.receipt_at, None);
@@ -94,12 +109,34 @@ fn a_mapping_is_recorded_replaced_by_a_newer_hash_and_keeps_its_receipt() {
             "no row, no receipt"
         );
 
-        // The same address under another epoch is another row; a newer verified hash replaces the
-        // old one and keeps the receipt.
-        record(&conn, &attachment_mapping(ID, 2), None).unwrap();
+        // The same hash again keeps the receipt. A different hash is a different object at the
+        // address: the row takes it with that object's descriptor, and the receipt (another
+        // object's) is gone.
+        record(
+            &conn,
+            &attachment_mapping(ID, 1),
+            &opened_descriptor(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            lookup(&conn, 1, &ID)
+                .unwrap()
+                .unwrap()
+                .receipt_at
+                .as_deref(),
+            Some(NOW)
+        );
+        record(
+            &conn,
+            &attachment_mapping(ID, 2),
+            &opened_descriptor(),
+            None,
+        )
+        .unwrap();
         let again = lookup(&conn, 1, &ID).unwrap().unwrap();
         assert_eq!(again.mapping.ciphertext_sha256, [2; 32]);
-        assert_eq!(again.receipt_at.as_deref(), Some(NOW));
+        assert_eq!(again.receipt_at, None);
         assert_eq!(lookup(&conn, 2, &ID).unwrap(), None);
 
         // A batch part keeps its place in the batch.
@@ -108,7 +145,7 @@ fn a_mapping_is_recorded_replaced_by_a_newer_hash_and_keeps_its_receipt() {
             logical_id: [0x09; 16],
             ..attachment_mapping(OTHER, 5)
         };
-        record(&conn, &part, None).unwrap();
+        record(&conn, &part, &opened_descriptor(), None).unwrap();
         assert_eq!(lookup(&conn, 1, &OTHER).unwrap().unwrap().mapping, part);
     }
 }
@@ -141,10 +178,23 @@ fn a_producers_descriptor_is_recorded_once_and_found_by_the_logical_id() {
     assert_eq!(kept.descriptor.as_ref(), Some(&first));
     assert_eq!(kept.mapping.ciphertext_sha256, [1; 32]);
 
-    // A receiver's row (another address for the same logical id) has no descriptor, and the lookup by
-    // the logical id returns both, in address order.
-    record(&conn, &attachment_mapping(OTHER, 3), None).unwrap();
-    assert_eq!(lookup(&conn, 1, &OTHER).unwrap().unwrap().descriptor, None);
+    // A receiver's row (another address for the same logical id) carries the descriptor of what it
+    // opened, with origin `received`; the producer's row is `produced`. The lookup by the logical id
+    // returns both, in address order.
+    record(
+        &conn,
+        &attachment_mapping(OTHER, 3),
+        &opened_descriptor(),
+        None,
+    )
+    .unwrap();
+    let received = lookup(&conn, 1, &OTHER).unwrap().unwrap();
+    assert_eq!(received.origin, Origin::Received);
+    assert_eq!(received.descriptor, Some(opened_descriptor()));
+    assert_eq!(
+        lookup(&conn, 1, &ID).unwrap().unwrap().origin,
+        Origin::Produced
+    );
     let found = lookup_logical(&conn, 1, true, &[0x07; 16]).unwrap();
     assert_eq!(found.len(), 2);
     assert!(lookup_logical(&conn, 1, false, &[0x07; 16])
@@ -153,6 +203,54 @@ fn a_producers_descriptor_is_recorded_once_and_found_by_the_logical_id() {
     assert!(lookup_logical(&conn, 2, true, &[0x07; 16])
         .unwrap()
         .is_empty());
+}
+
+/// H1-A: a row's hash, digest, metadata and origin change only together. A produced row (written
+/// before its put, and kept when the put fails closed) is squatted by another object materialized
+/// at the same address: the row then holds the squatter's pair, is `received`, and has no receipt.
+#[test]
+fn a_different_object_at_a_produced_address_replaces_the_whole_pair_and_the_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker =
+        DbWorker::open_with_raw_key(dir.path().join("vault.db"), generate_dek().unwrap()).unwrap();
+    let conn = worker.read_connection().unwrap();
+    let mine = Descriptor {
+        transport_plaintext_sha256: [0x11; 32],
+        logical_metadata: br#"{"attachment_id":"mine"}"#.to_vec(),
+    };
+    record_produced(&conn, &attachment_mapping(ID, 1), &mine).unwrap();
+    assert!(record_receipt(&conn, 1, &ID, NOW).unwrap());
+
+    // The same object arriving again (an exact retry) keeps the pair, the origin and the receipt.
+    record(
+        &conn,
+        &attachment_mapping(ID, 1),
+        &opened_descriptor(),
+        None,
+    )
+    .unwrap();
+    let same = lookup(&conn, 1, &ID).unwrap().unwrap();
+    assert_eq!(same.descriptor.as_ref(), Some(&mine));
+    assert_eq!(same.origin, Origin::Produced);
+    assert_eq!(same.receipt_at.as_deref(), Some(NOW));
+
+    // Another object at the address: the new pair, `received`, no receipt.
+    let theirs = opened_descriptor();
+    record(&conn, &attachment_mapping(ID, 7), &theirs, None).unwrap();
+    let swapped = lookup(&conn, 1, &ID).unwrap().unwrap();
+    assert_eq!(swapped.mapping.ciphertext_sha256, [7; 32]);
+    assert_eq!(swapped.descriptor.as_ref(), Some(&theirs));
+    assert_eq!(swapped.origin, Origin::Received);
+    assert_eq!(swapped.receipt_at, None);
+
+    // A producer taking a received row over for a different hash drops the other object's receipt.
+    assert!(record_receipt(&conn, 1, &ID, NOW).unwrap());
+    record_produced(&conn, &attachment_mapping(ID, 8), &mine).unwrap();
+    let taken = lookup(&conn, 1, &ID).unwrap().unwrap();
+    assert_eq!(taken.origin, Origin::Produced);
+    assert_eq!(taken.mapping.ciphertext_sha256, [8; 32]);
+    assert_eq!(taken.descriptor.as_ref(), Some(&mine));
+    assert_eq!(taken.receipt_at, None);
 }
 
 #[test]
@@ -165,6 +263,7 @@ fn a_restart_keeps_the_mapping_and_its_staging() {
         record(
             &worker.read_connection().unwrap(),
             &attachment_mapping(ID, 1),
+            &opened_descriptor(),
             Some(&staged("blob-a")),
         )
         .unwrap();
@@ -182,7 +281,13 @@ fn the_staging_is_consumed_once_and_the_mapping_stays() {
     let worker =
         DbWorker::open_with_raw_key(dir.path().join("vault.db"), generate_dek().unwrap()).unwrap();
     let conn = worker.read_connection().unwrap();
-    record(&conn, &attachment_mapping(ID, 1), Some(&staged("blob-a"))).unwrap();
+    record(
+        &conn,
+        &attachment_mapping(ID, 1),
+        &opened_descriptor(),
+        Some(&staged("blob-a")),
+    )
+    .unwrap();
 
     // What the attach command's apply does, in one transaction with creating the attachments row.
     assert_eq!(take_staged(&conn, 1, &ID).unwrap(), Some(staged("blob-a")));
@@ -208,7 +313,13 @@ fn the_staging_is_consumed_once_and_the_mapping_stays() {
     assert_eq!(take_staged(&conn, 1, &ID).unwrap(), None);
     assert_eq!(take_staged(&conn, 1, &OTHER).unwrap(), None);
     // Re-recording the address (a refetch) does not bring a consumed staging back by itself.
-    record(&conn, &attachment_mapping(ID, 3), None).unwrap();
+    record(
+        &conn,
+        &attachment_mapping(ID, 3),
+        &opened_descriptor(),
+        None,
+    )
+    .unwrap();
     assert_eq!(lookup(&conn, 1, &ID).unwrap().unwrap().staged, None);
 }
 
@@ -228,7 +339,13 @@ fn the_genesis_export_excludes_the_mapping() {
         DbWorker::open_with_raw_key(dir.path().join("vault.db"), generate_dek().unwrap()).unwrap();
     worker.dispatch(meta(), create_account_cmd()).unwrap();
     let conn = worker.read_connection().unwrap();
-    record(&conn, &attachment_mapping(ID, 1), Some(&staged("blob-a"))).unwrap();
+    record(
+        &conn,
+        &attachment_mapping(ID, 1),
+        &opened_descriptor(),
+        Some(&staged("blob-a")),
+    )
+    .unwrap();
 
     let plaintext = export_genesis_plaintext(&conn, &ExportInput::default()).unwrap();
     let verified = sync_core::snapshot::verify(&plaintext).unwrap();
@@ -289,6 +406,7 @@ fn vault_with_a_staged_attachment_and_id() -> (
             logical_id: *id.as_uuid().as_bytes(),
             ..attachment_mapping(ID, 1)
         },
+        &opened_descriptor(),
         Some(&StagedAttachment {
             storage_id: storage_id.clone(),
             wrapped_content_key: wrapped,
@@ -610,6 +728,7 @@ fn a_batch_part_has_no_attachment_to_create() {
             kind: ArtifactKind::BatchPart { index: 0, count: 1 },
             ..attachment_mapping(ID, 1)
         },
+        &opened_descriptor(),
         None,
     )
     .unwrap();

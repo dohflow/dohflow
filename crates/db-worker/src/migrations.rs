@@ -3007,6 +3007,66 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         rebuilds_read_models: false,
         foreign_keys_off: false,
     },
+    // Version 79 (personal-cfo-1cltt.6, C3; provisional: it moves if another migration lands first).
+    // `sync_cutover_artifacts` holds the e+1 artifacts of ONE cutover or forced-rotation attempt
+    // (C.9 "Re-addressing at a key-changing epoch"). Each attempt seals under a fresh `K_{e+1}`, so
+    // an attempt's rows are keyed by that key's commitment, never by the epoch number alone: an
+    // abandoned attempt's rows and the next attempt's cannot collide, and the installed epoch's rows
+    // are told apart from the rest by the commitment the installed epoch record carries. The rows
+    // are promoted into `sync_artifacts` on install and deleted when the attempt is discarded. A
+    // row is written, descriptor included, BEFORE its put (the descriptor is what makes a retry in
+    // the same attempt an exact retry). Class 3, device-local, no key material of any kind.
+    // * `sync_artifacts.origin` (`produced` or `received`, NOT NULL) says who sealed the artifact at
+    //   an address. Descriptor presence used to say it (migration 74 left both descriptor columns
+    //   NULL on a receiver's row), and it must not: a RECEIVER now stores the descriptor too, from
+    //   the plaintext it opened at materialization, so the cutover can judge a local copy by its
+    //   transport plaintext digest and never by sealing it under K_e (C.9, the fixed-plaintext rule).
+    //   The three readers that meant "this device sealed it" (the producer's lookup, its re-seal, and
+    //   `record_produced`'s upsert) key on `origin`. The backfill is exact: a row with a descriptor
+    //   was produced here (migration 74 wrote the pair only at a producer's first seal), a row
+    //   without one was received. The column's default is `received`, the safe side (a row that never
+    //   names its origin is never re-sealed from), and every insert in the code names it. A received
+    //   row from before this migration has no digest and falls back to a fetch (a development or test
+    //   vault only: no release has Sync). Migration 74's comment stays as history.
+    Migration {
+        version: 79,
+        name: "sync_cutover_artifacts",
+        up: "CREATE TABLE sync_cutover_artifacts (
+                 attempt_commitment         BLOB    NOT NULL CHECK (length(attempt_commitment) = 32),
+                 key_epoch                  INTEGER NOT NULL CHECK (key_epoch >= 2),
+                 sync_artifact_id           BLOB    NOT NULL CHECK (length(sync_artifact_id) = 32),
+                 ciphertext_sha256          BLOB    NOT NULL CHECK (length(ciphertext_sha256) = 32),
+                 kind                       INTEGER NOT NULL CHECK (kind IN (1, 2)),
+                 logical_id                 BLOB    NOT NULL CHECK (length(logical_id) = 16),
+                 part_index                 INTEGER,
+                 part_count                 INTEGER,
+                 transport_plaintext_sha256 BLOB    NOT NULL
+                     CHECK (length(transport_plaintext_sha256) = 32),
+                 logical_metadata           BLOB    NOT NULL
+                     CHECK (length(logical_metadata) BETWEEN 1 AND 65536),
+                 receipt_at                 TEXT,
+                 PRIMARY KEY (attempt_commitment, sync_artifact_id),
+                 CHECK (
+                     (kind = 1 AND part_index IS NULL AND part_count IS NULL)
+                     OR (kind = 2 AND part_index IS NOT NULL AND part_count IS NOT NULL
+                         AND part_count >= 1 AND part_index >= 0 AND part_index < part_count)
+                 )
+             );
+             CREATE INDEX sync_cutover_artifacts_logical
+                 ON sync_cutover_artifacts (attempt_commitment, kind, logical_id);
+             ALTER TABLE sync_artifacts ADD COLUMN origin TEXT NOT NULL DEFAULT 'received'
+                 CHECK (origin IN ('produced', 'received')
+                        AND (origin = 'received' OR transport_plaintext_sha256 IS NOT NULL));
+             UPDATE sync_artifacts SET origin = 'produced'
+              WHERE transport_plaintext_sha256 IS NOT NULL;",
+        down: Some(
+            "ALTER TABLE sync_artifacts DROP COLUMN origin;
+             DROP INDEX sync_cutover_artifacts_logical;
+             DROP TABLE sync_cutover_artifacts;",
+        ),
+        rebuilds_read_models: false,
+        foreign_keys_off: false,
+    },
 ];
 
 /// The migrations that write class-1 rows outside a command (a backfill): `(version, what it writes)`.
@@ -4623,10 +4683,10 @@ mod tests {
         );
         assert!(origin.is_ok(), "an unchanged cursor is not a move back");
 
-        // 70 to 78 (`sync_artifacts`, `sync_notices`, the outbox rebuild, the genesis identity, the
+        // 70 to 79 (`sync_artifacts`, `sync_notices`, the outbox rebuild, the genesis identity, the
         // artifact descriptor, the live closure, shared blobs, import identities, the dedupe
-        // decisions' new shape) sit above 69: stepping to 68 reverts all ten.
-        assert_eq!(migrate_down(&mut conn, 68).unwrap(), 10);
+        // decisions' new shape, the cutover attempt's artifacts) sit above 69: stepping to 68 reverts all eleven.
+        assert_eq!(migrate_down(&mut conn, 68).unwrap(), 11);
         assert!(
             objects(&conn).is_empty(),
             "down drops both tables and every trigger"
@@ -4668,7 +4728,7 @@ mod tests {
         // 71 to 78 (`sync_notices`, the outbox rebuild, the genesis identity, the artifact
         // descriptor, the live closure, shared blobs, import identities, the dedupe decisions' new
         // shape) sit above 70: stepping to 69 reverts all nine.
-        assert_eq!(migrate_down(&mut conn, 69).unwrap(), 9);
+        assert_eq!(migrate_down(&mut conn, 69).unwrap(), 10);
         assert!(objects(&conn).is_empty());
         apply(&mut conn, MIGRATIONS).unwrap();
         let rows: i64 = conn
@@ -4797,7 +4857,7 @@ mod tests {
         // 72 to 78 (the outbox rebuild, the genesis identity, the artifact descriptor, the live
         // closure, shared blobs, import identities, the dedupe decisions' new shape) sit above 71:
         // stepping to 70 reverts all eight.
-        assert_eq!(migrate_down(&mut conn, 70).unwrap(), 8);
+        assert_eq!(migrate_down(&mut conn, 70).unwrap(), 9);
         let left: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%sync_notices%'",
@@ -4877,7 +4937,7 @@ mod tests {
 
         // 73 to 78 (the genesis identity, the artifact descriptor, the live closure, shared blobs,
         // import identities, the dedupe decisions' new shape) sit above 72: step past them first.
-        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 6);
+        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 7);
         assert_eq!(migrate_down(&mut conn, 71).unwrap(), 1);
 
         let rows: i64 = conn
@@ -4926,7 +4986,7 @@ mod tests {
         outbox_insert(&conn, 1, "Bound", "zeroblob(1)", "6", "NULL").unwrap();
         outbox_insert(&conn, 2, "Pending", "NULL", "NULL", "NULL").unwrap();
 
-        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 6);
+        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 7);
         assert!(migrate_down(&mut conn, 71).is_err());
 
         let applied: i64 = conn
@@ -5030,7 +5090,7 @@ mod tests {
 
         // 75 to 78 (the live closure, shared blobs, import identities, the dedupe decisions' new
         // shape) sit above 74: stepping to 73 reverts all five.
-        assert_eq!(migrate_down(&mut conn, 73).unwrap(), 5);
+        assert_eq!(migrate_down(&mut conn, 73).unwrap(), 6);
         let columns: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sync_artifacts')
@@ -5126,7 +5186,7 @@ mod tests {
     fn v76_lets_rows_share_a_blob_and_carries_every_row_over() {
         let mut conn = Connection::open_in_memory().unwrap();
         // Up to 75: the unique constraint is still there.
-        apply(&mut conn, &MIGRATIONS[..MIGRATIONS.len() - 3]).unwrap();
+        apply(&mut conn, &MIGRATIONS[..MIGRATIONS.len() - 4]).unwrap();
         let attach = |conn: &Connection, id: u8, sid: &str| {
             conn.execute(
                 "INSERT INTO attachments (id, storage_id, wrapped_content_key, content_key_nonce,
@@ -5357,7 +5417,7 @@ mod tests {
             .unwrap();
         assert_eq!(index, 1);
 
-        assert_eq!(migrate_down(&mut conn, 74).unwrap(), 4);
+        assert_eq!(migrate_down(&mut conn, 74).unwrap(), 5);
         let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'sync_live_closure%'",
