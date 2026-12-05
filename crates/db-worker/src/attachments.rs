@@ -22,7 +22,6 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
 use core_ledger::AttachmentId;
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
@@ -143,6 +142,9 @@ pub(crate) fn names_in_image(
             "SELECT staged_storage_id FROM sync_artifacts WHERE staged_storage_id IS NOT NULL",
         )?;
     }
+    if has("attachment_staging")? {
+        collect("SELECT storage_id FROM attachment_staging")?;
+    }
     Ok(names)
 }
 
@@ -159,11 +161,14 @@ pub(crate) struct BlobKeep {
     pub(crate) image: std::collections::HashSet<String>,
 }
 
-/// Whether the database names the blob `name`: an `attachments` row or a staged mapping.
+/// Whether the database names the blob `name`: an `attachments` row, a staged mapping or a
+/// retained `attachment_staging` row (an origin's own staged fields, or a Create's kept until the
+/// base image passes it).
 pub(crate) fn named_in_db(conn: &Connection, name: &str) -> Result<bool, DbError> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM attachments WHERE storage_id = ?1)
-             OR EXISTS (SELECT 1 FROM sync_artifacts WHERE staged_storage_id = ?1)",
+             OR EXISTS (SELECT 1 FROM sync_artifacts WHERE staged_storage_id = ?1)
+             OR EXISTS (SELECT 1 FROM attachment_staging WHERE storage_id = ?1)",
         params![name],
         |r| r.get(0),
     )?)
@@ -289,33 +294,174 @@ pub(crate) fn insert_attachment_fields(
     Ok(())
 }
 
-/// Insert a new attachment metadata row for freshly imported bytes (ref_count starts at 0).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn insert_attachment(
+/// The logical fields an `attachments` row carries that a `CreateAttachment` payload also carries:
+/// what a redelivery is compared on, never `storage_id` or any crypto field (those are
+/// receiver-local).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CanonicalFields {
+    pub original_filename: Option<String>,
+    pub mime_type: Option<String>,
+    pub plaintext_size: u64,
+}
+
+/// The logical fields of the `attachments` row `id`, or `None` if there is none.
+pub(crate) fn canonical_fields(
     conn: &Connection,
     id: AttachmentId,
-    storage_id: &StorageId,
-    wrapped: &WrappedContentKey,
-    content_nonce: &[u8; NONCE_LEN],
-    plaintext_size: u64,
-    mime_type: Option<&str>,
-    original_filename: Option<&str>,
+) -> Result<Option<CanonicalFields>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT original_filename, mime_type, plaintext_size FROM attachments WHERE id = ?1",
+            params![id.as_uuid()],
+            |r| {
+                Ok(CanonicalFields {
+                    original_filename: r.get(0)?,
+                    mime_type: r.get(1)?,
+                    plaintext_size: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Record the staged fields of an attachment this device imported, before its `CreateAttachment` is
+/// dispatched. `create_applied` starts at 0.
+pub(crate) fn insert_staging(
+    conn: &Connection,
+    id: AttachmentId,
+    fields: &crate::sync_artifacts::StagedAttachment,
 ) -> Result<(), DbError> {
-    insert_attachment_fields(
-        conn,
-        id,
-        &AttachmentFields {
-            storage_id: storage_id.as_str(),
-            wrapped_content_key: &wrapped.ciphertext,
-            content_key_nonce: wrapped.nonce.as_slice(),
-            content_nonce: content_nonce.as_slice(),
-            content_alg: CONTENT_ALG,
-            plaintext_size,
-            mime_type,
-            original_filename,
-            created_at: &Utc::now().to_rfc3339(),
-        },
-    )
+    conn.execute(
+        "INSERT INTO attachment_staging (
+            attachment_id, storage_id, wrapped_content_key, content_key_nonce, content_nonce,
+            content_alg, plaintext_size, mime_type, create_applied
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+        params![
+            id.as_uuid(),
+            fields.storage_id,
+            fields.wrapped_content_key,
+            fields.content_key_nonce,
+            fields.content_nonce,
+            fields.content_alg,
+            i64::try_from(fields.plaintext_size).unwrap_or(i64::MAX),
+            fields.mime_type,
+        ],
+    )?;
+    Ok(())
+}
+
+/// The staging row of attachment `id`, if there is one.
+pub(crate) fn read_staging(
+    conn: &Connection,
+    id: AttachmentId,
+) -> Result<Option<crate::sync_artifacts::StagedAttachment>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT storage_id, wrapped_content_key, content_key_nonce, content_nonce, content_alg,
+                    plaintext_size, mime_type
+               FROM attachment_staging WHERE attachment_id = ?1",
+            params![id.as_uuid()],
+            |r| {
+                Ok(crate::sync_artifacts::StagedAttachment {
+                    storage_id: r.get(0)?,
+                    wrapped_content_key: r.get(1)?,
+                    content_key_nonce: r.get(2)?,
+                    content_nonce: r.get(3)?,
+                    content_alg: r.get(4)?,
+                    plaintext_size: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+                    mime_type: r.get(6)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Keep `fields` as the retained staging of `id` with its `CreateAttachment` applied: the row is
+/// inserted, or an existing one is marked applied (its fields are the same bytes). A retained row
+/// keeps the wrapped content key and pins the blob until the base image passes the Create.
+pub(crate) fn retain_applied_staging(
+    conn: &Connection,
+    id: AttachmentId,
+    fields: &crate::sync_artifacts::StagedAttachment,
+) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT INTO attachment_staging (
+            attachment_id, storage_id, wrapped_content_key, content_key_nonce, content_nonce,
+            content_alg, plaintext_size, mime_type, create_applied
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)
+         ON CONFLICT (attachment_id) DO UPDATE SET create_applied = 1",
+        params![
+            id.as_uuid(),
+            fields.storage_id,
+            fields.wrapped_content_key,
+            fields.content_key_nonce,
+            fields.content_nonce,
+            fields.content_alg,
+            i64::try_from(fields.plaintext_size).unwrap_or(i64::MAX),
+            fields.mime_type,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Delete the staging row of `id`. Returns how many rows went.
+pub(crate) fn delete_staging(conn: &Connection, id: AttachmentId) -> Result<usize, DbError> {
+    Ok(conn.execute(
+        "DELETE FROM attachment_staging WHERE attachment_id = ?1",
+        params![id.as_uuid()],
+    )?)
+}
+
+/// Take every retained staging row whose `CreateAttachment` has been applied (delete it and return
+/// it): the base image is about to be copied from a state that includes those Creates, so no replay
+/// or re-apply will need the staged fields again, and the copy must not carry the wrapped keys of
+/// attachments removed since. The caller restores the rows with [`retain_applied_staging`] if the
+/// capture then fails (the old base still needs them).
+pub(crate) fn take_applied_staging(
+    conn: &Connection,
+) -> Result<Vec<(AttachmentId, crate::sync_artifacts::StagedAttachment)>, DbError> {
+    let tx = conn.unchecked_transaction()?;
+    let rows = {
+        let mut stmt = tx.prepare(
+            "SELECT attachment_id, storage_id, wrapped_content_key, content_key_nonce,
+                    content_nonce, content_alg, plaintext_size, mime_type
+               FROM attachment_staging WHERE create_applied = 1 ORDER BY attachment_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                AttachmentId::from_uuid(r.get(0)?),
+                crate::sync_artifacts::StagedAttachment {
+                    storage_id: r.get(1)?,
+                    wrapped_content_key: r.get(2)?,
+                    content_key_nonce: r.get(3)?,
+                    content_nonce: r.get(4)?,
+                    content_alg: r.get(5)?,
+                    plaintext_size: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
+                    mime_type: r.get(7)?,
+                },
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    tx.execute(
+        "DELETE FROM attachment_staging WHERE create_applied = 1",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(rows)
+}
+
+/// Delete the staging rows an import left without a command: `create_applied = 0` and no
+/// `attachments` row, which is only what a crash between the import's staging write and its
+/// `CreateAttachment` leaves. Called with the writer lock held at unlock, when no import is in
+/// flight. Returns how many rows went.
+pub(crate) fn clear_orphan_staging(conn: &Connection) -> Result<usize, DbError> {
+    Ok(conn.execute(
+        "DELETE FROM attachment_staging
+          WHERE create_applied = 0
+            AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.id = attachment_id)",
+        [],
+    )?)
 }
 
 /// Insert a link from a domain entity to an attachment.
@@ -324,16 +470,12 @@ pub(crate) fn insert_link(
     id: AttachmentId,
     entity_kind: &str,
     entity_id: Uuid,
+    created_at: &str,
 ) -> Result<(), DbError> {
     conn.execute(
         "INSERT INTO attachment_links (attachment_id, entity_kind, entity_id, created_at)
          VALUES (?1, ?2, ?3, ?4)",
-        params![
-            id.as_uuid(),
-            entity_kind,
-            entity_id,
-            Utc::now().to_rfc3339()
-        ],
+        params![id.as_uuid(), entity_kind, entity_id, created_at],
     )?;
     Ok(())
 }
@@ -426,6 +568,39 @@ pub(crate) fn crypto_fields(
         })
     })
     .transpose()
+}
+
+/// The crypto fields and media type of attachment `id` for a producer sealing its artifact: the
+/// live row's, or, when the row is gone, the retained `attachment_staging` row's. A push can follow
+/// the removal of a document whose attach was never pushed, and the log still carries the Create, so
+/// the artifact is produced from the staging (ADR 0074 Addendum L); only an attachment with neither
+/// is gone.
+pub(crate) fn crypto_fields_retained(
+    conn: &Connection,
+    id: AttachmentId,
+) -> Result<Option<(CryptoFields, Option<String>)>, DbError> {
+    if let Some(fields) = crypto_fields(conn, id)? {
+        let mime: Option<String> = conn.query_row(
+            "SELECT mime_type FROM attachments WHERE id = ?1",
+            params![id.as_uuid()],
+            |r| r.get(0),
+        )?;
+        return Ok(Some((fields, mime)));
+    }
+    let Some(staged) = read_staging(conn, id)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        CryptoFields {
+            storage_id: staged.storage_id,
+            wrapped: WrappedContentKey {
+                nonce: to_nonce(&staged.content_key_nonce)?,
+                ciphertext: staged.wrapped_content_key,
+            },
+            content_nonce: to_nonce(&staged.content_nonce)?,
+        },
+        staged.mime_type,
+    )))
 }
 
 /// The attachments linked to a given domain entity, newest first.

@@ -3007,6 +3007,46 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         rebuilds_read_models: false,
         foreign_keys_off: false,
     },
+    // Version 79 (personal-cfo-5ymg8.6, slice B; provisional: renumbered if another migration lands
+    // first): `attachment_staging`, the ORIGIN's local copy of an attachment's crypto fields, keyed
+    // by the attachment id. It is class 3: never replicated, exported or snapshotted. The attach
+    // commands make an attachment's row (`attachments`, class 1) a product of `apply`, which reads
+    // the receiver-local fields (storage id, wrapped content key, nonces, algorithm) from a staging
+    // row, the same fields `sync_artifacts.staged_*` holds for a peer's attachment; this table is
+    // where the origin puts them, because an unarmed vault has no epoch and an armed origin's
+    // artifact address is only recorded at its first seal (a `sync_artifacts` row cannot serve it).
+    // `create_applied` records that the attach's `CreateAttachment` has applied: on a vault with a
+    // base image the row is then RETAINED (it keeps the wrapped key and pins the blob) until the
+    // base image passes the Create, so a rebase, a push and a pulled re-apply over a lagging base all
+    // still find the material even after the attachment was removed; a vault without a base image
+    // deletes the row in the transaction that applies the Create. While it exists it is
+    // re-wrapped and re-addressed by a key rotation, like an `attachments` row (ADR 0083).
+    //
+    // The migration creates a table and writes no row, so it is not a class-1 backfill and has no
+    // armed-vault refusal (N5: nothing to refuse; it is deliberately absent from
+    // `CLASS_1_WRITING_MIGRATIONS`).
+    Migration {
+        version: 79,
+        name: "attachment_staging",
+        up: "CREATE TABLE attachment_staging (
+                 attachment_id         BLOB    PRIMARY KEY CHECK (length(attachment_id) = 16),
+                 storage_id            TEXT    NOT NULL,
+                 wrapped_content_key   BLOB    NOT NULL,
+                 content_key_nonce     BLOB    NOT NULL,
+                 content_nonce         BLOB    NOT NULL,
+                 content_alg           TEXT    NOT NULL,
+                 plaintext_size        INTEGER NOT NULL CHECK (plaintext_size >= 0),
+                 mime_type             TEXT,
+                 create_applied        INTEGER NOT NULL DEFAULT 0 CHECK (create_applied IN (0, 1))
+             );
+             CREATE INDEX idx_attachment_staging_storage ON attachment_staging (storage_id);",
+        down: Some(
+            "DROP INDEX idx_attachment_staging_storage;
+             DROP TABLE attachment_staging;",
+        ),
+        rebuilds_read_models: false,
+        foreign_keys_off: false,
+    },
 ];
 
 /// The migrations that write class-1 rows outside a command (a backfill): `(version, what it writes)`.
@@ -4623,10 +4663,11 @@ mod tests {
         );
         assert!(origin.is_ok(), "an unchanged cursor is not a move back");
 
-        // 70 to 78 (`sync_artifacts`, `sync_notices`, the outbox rebuild, the genesis identity, the
+        // 70 to 79 (`sync_artifacts`, `sync_notices`, the outbox rebuild, the genesis identity, the
         // artifact descriptor, the live closure, shared blobs, import identities, the dedupe
-        // decisions' new shape) sit above 69: stepping to 68 reverts all ten.
-        assert_eq!(migrate_down(&mut conn, 68).unwrap(), 10);
+        // decisions' new shape, the attachment staging) sit above 69: stepping to 68 reverts all
+        // eleven.
+        assert_eq!(migrate_down(&mut conn, 68).unwrap(), 11);
         assert!(
             objects(&conn).is_empty(),
             "down drops both tables and every trigger"
@@ -4665,10 +4706,10 @@ mod tests {
                 "sync_artifacts"
             ]
         );
-        // 71 to 78 (`sync_notices`, the outbox rebuild, the genesis identity, the artifact
+        // 71 to 79 (`sync_notices`, the outbox rebuild, the genesis identity, the artifact
         // descriptor, the live closure, shared blobs, import identities, the dedupe decisions' new
-        // shape) sit above 70: stepping to 69 reverts all nine.
-        assert_eq!(migrate_down(&mut conn, 69).unwrap(), 9);
+        // shape, the attachment staging) sit above 70: stepping to 69 reverts all ten.
+        assert_eq!(migrate_down(&mut conn, 69).unwrap(), 10);
         assert!(objects(&conn).is_empty());
         apply(&mut conn, MIGRATIONS).unwrap();
         let rows: i64 = conn
@@ -4794,10 +4835,10 @@ mod tests {
         assert!(insert("something_else", 16, 3).is_err());
         assert!(insert("import_discarded", 15, 3).is_err());
         assert!(insert("import_discarded", 16, -1).is_err());
-        // 72 to 78 (the outbox rebuild, the genesis identity, the artifact descriptor, the live
-        // closure, shared blobs, import identities, the dedupe decisions' new shape) sit above 71:
-        // stepping to 70 reverts all eight.
-        assert_eq!(migrate_down(&mut conn, 70).unwrap(), 8);
+        // 72 to 79 (the outbox rebuild, the genesis identity, the artifact descriptor, the live
+        // closure, shared blobs, import identities, the dedupe decisions' new shape, the attachment
+        // staging) sit above 71: stepping to 70 reverts all nine.
+        assert_eq!(migrate_down(&mut conn, 70).unwrap(), 9);
         let left: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%sync_notices%'",
@@ -4875,9 +4916,10 @@ mod tests {
         outbox_insert(&conn, 1, "Bound", "zeroblob(1)", "6", "zeroblob(2)").unwrap();
         outbox_insert(&conn, 2, "Pending", "NULL", "NULL", "NULL").unwrap();
 
-        // 73 to 78 (the genesis identity, the artifact descriptor, the live closure, shared blobs,
-        // import identities, the dedupe decisions' new shape) sit above 72: step past them first.
-        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 6);
+        // 73 to 79 (the genesis identity, the artifact descriptor, the live closure, shared blobs,
+        // import identities, the dedupe decisions' new shape, the attachment staging) sit above 72:
+        // step past them first.
+        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 7);
         assert_eq!(migrate_down(&mut conn, 71).unwrap(), 1);
 
         let rows: i64 = conn
@@ -4926,7 +4968,7 @@ mod tests {
         outbox_insert(&conn, 1, "Bound", "zeroblob(1)", "6", "NULL").unwrap();
         outbox_insert(&conn, 2, "Pending", "NULL", "NULL", "NULL").unwrap();
 
-        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 6);
+        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 7);
         assert!(migrate_down(&mut conn, 71).is_err());
 
         let applied: i64 = conn
@@ -5028,9 +5070,9 @@ mod tests {
         )
         .is_ok());
 
-        // 75 to 78 (the live closure, shared blobs, import identities, the dedupe decisions' new
-        // shape) sit above 74: stepping to 73 reverts all five.
-        assert_eq!(migrate_down(&mut conn, 73).unwrap(), 5);
+        // 75 to 79 (the live closure, shared blobs, import identities, the dedupe decisions' new
+        // shape, the attachment staging) sit above 74: stepping to 73 reverts all six.
+        assert_eq!(migrate_down(&mut conn, 73).unwrap(), 6);
         let columns: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sync_artifacts')
@@ -5126,7 +5168,7 @@ mod tests {
     fn v76_lets_rows_share_a_blob_and_carries_every_row_over() {
         let mut conn = Connection::open_in_memory().unwrap();
         // Up to 75: the unique constraint is still there.
-        apply(&mut conn, &MIGRATIONS[..MIGRATIONS.len() - 3]).unwrap();
+        apply(&mut conn, &MIGRATIONS[..75]).unwrap();
         let attach = |conn: &Connection, id: u8, sid: &str| {
             conn.execute(
                 "INSERT INTO attachments (id, storage_id, wrapped_content_key, content_key_nonce,
@@ -5246,7 +5288,7 @@ mod tests {
             .unwrap();
         assert_eq!(leftover, 0, "the refusal leaves no temporary table");
         conn.execute("DELETE FROM sync_artifacts", []).unwrap();
-        // The refused attempts stepped 78 and 77 down first, so only 76 is left to revert.
+        // The refused attempts stepped 79, 78 and 77 down first, so only 76 is left to revert.
         assert_eq!(migrate_down(&mut conn, 75).unwrap(), 1);
         assert_eq!(count(&conn), 1);
         let duplicate = conn.execute(
@@ -5357,7 +5399,7 @@ mod tests {
             .unwrap();
         assert_eq!(index, 1);
 
-        assert_eq!(migrate_down(&mut conn, 74).unwrap(), 4);
+        assert_eq!(migrate_down(&mut conn, 74).unwrap(), 5);
         let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'sync_live_closure%'",

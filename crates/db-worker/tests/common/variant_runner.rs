@@ -107,6 +107,11 @@ pub const ORDER: &[&str] = &[
     "dismiss_restore",
     "claim_import_anyway",
     "repoint_import_identities",
+    // The attachment commands (personal-cfo-5ymg8.6): the create reads the staging `before` plants,
+    // the link names the transaction `record_transaction`'s sample made, the unlink removes it.
+    "create_attachment",
+    "link_attachment",
+    "unlink_attachment",
 ];
 
 /// Ids the setup learns at run time (staging mints its own).
@@ -211,6 +216,22 @@ pub fn before(
     rt: &mut Runtime,
 ) -> Vec<(&'static str, WriteCommand)> {
     match name {
+        // The origin's staging an import leaves, matching the sample's size and media type.
+        "create_attachment" => {
+            worker
+                .read_connection()
+                .unwrap()
+                .execute(
+                    "INSERT INTO attachment_staging
+                         (attachment_id, storage_id, wrapped_content_key, content_key_nonce,
+                          content_nonce, content_alg, plaintext_size, mime_type, create_applied)
+                     VALUES (?1, 'sid-a77', x'aa', x'01', x'02', 'AES-256-GCM', 2048,
+                             'application/pdf', 0)",
+                    rusqlite::params![u(0xa77)],
+                )
+                .expect("setup: the attachment's staging");
+            vec![]
+        }
         "create_account" => vec![(
             "setup: a euro account with an opening balance, so the system account for the new \
              currency is created (a map row)",

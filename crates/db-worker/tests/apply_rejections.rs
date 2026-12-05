@@ -122,6 +122,7 @@ fn source_sites() -> std::collections::BTreeSet<(String, u32)> {
     for module in [
         "apply/accounts.rs",
         "apply/assumption_cmds.rs",
+        "apply/attachment_cmds.rs",
         "apply/balance_cmds.rs",
         "apply/categorization_cmds.rs",
         "apply/import_identity.rs",
@@ -156,6 +157,9 @@ fn every_listed_site_is_reached_by_a_scenario() {
     let worker = open(&dir.path().join("v.vault"));
     let mut reached = std::collections::BTreeSet::new();
     for (n, s) in scenarios().into_iter().enumerate() {
+        if let Some(before) = s.before {
+            before(&worker);
+        }
         if let Err(DbError::Rejected { site, .. }) = worker.dispatch(meta(n as u128), s.command) {
             reached.insert((site.file().replace('\\', "/"), site.line()));
         }

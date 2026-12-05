@@ -1567,11 +1567,14 @@ mod old_backup_settings_tests {
             // the applied cursor, 70 the artifact mapping, 71 the Sync notices, 72 lets a bound outbox
             // row have no result, 73 the genesis snapshot's identity, 74 the artifact descriptor
             // columns (which go with the mapping table), 75 the live closure, 76 the shared-blob
-            // index, 77 the import identity tables, 78 the dedupe decisions' new shape).
+            // index, 77 the import identity tables, 78 the dedupe decisions' new shape, 79 the attachment
+            // staging).
             let conn = kernel.worker.read_connection().unwrap();
             conn.execute_batch(
                 "UPDATE settings SET key = substr(key, 6) WHERE key LIKE 'user.%';
-                 DELETE FROM schema_migrations WHERE version IN (64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78);
+                 DELETE FROM schema_migrations WHERE version IN (64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79);
+                 DROP INDEX idx_attachment_staging_storage;
+                 DROP TABLE attachment_staging;
                  DROP INDEX idx_dedupe_decisions_batch;
                  DROP INDEX idx_dedupe_decisions_transaction;
                  DROP INDEX idx_dedupe_decisions_identity;
