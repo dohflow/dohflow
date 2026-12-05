@@ -514,3 +514,76 @@ pub(super) fn read_local_commands_on(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod touch_exempt_tests {
+    use super::*;
+    use crate::SourceRecordId;
+
+    const FINGERPRINT: &str =
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+    /// Each of the five restore-question commands is exempt on its own. Dropping any one arm
+    /// from `is_touch_exempt` must fail here, because a raise or a repoint that is queued as a
+    /// choice leaves the question stale (a raise replays at the next generation; a repoint
+    /// decides from the identity row of the base it lands on).
+    #[test]
+    fn each_of_the_five_restore_commands_is_exempt() {
+        let question_id = Uuid::from_u128(7);
+        let cases: [(&str, WriteCommand); 5] = [
+            (
+                "raise",
+                WriteCommand::RaiseRestoreQuestion {
+                    file_fingerprint: FINGERPRINT.to_owned(),
+                },
+            ),
+            (
+                "confirm",
+                WriteCommand::ConfirmRestore {
+                    question_id,
+                    file_fingerprint: FINGERPRINT.to_owned(),
+                    generation: 1,
+                },
+            ),
+            (
+                "dismiss",
+                WriteCommand::DismissRestore {
+                    question_id,
+                    generation: 1,
+                },
+            ),
+            (
+                "claim",
+                WriteCommand::ClaimImportAnyway {
+                    question_id,
+                    generation: 1,
+                    source_record_id: SourceRecordId::new(),
+                },
+            ),
+            (
+                "repoint",
+                WriteCommand::RepointImportIdentities {
+                    file_fingerprint: FINGERPRINT.to_owned(),
+                },
+            ),
+        ];
+        for (name, cmd) in &cases {
+            assert!(is_touch_exempt(cmd), "{name} must be exempt");
+        }
+    }
+
+    #[test]
+    fn a_command_outside_the_restore_question_is_not_exempt() {
+        let cmd = WriteCommand::RaiseRestoreQuestion {
+            file_fingerprint: FINGERPRINT.to_owned(),
+        };
+        assert!(is_touch_exempt(&cmd));
+        let other = WriteCommand::SetHouseholdTimezone {
+            timezone: "America/Chicago".to_owned(),
+        };
+        assert!(
+            !is_touch_exempt(&other),
+            "a scalar Set keeps the strict predicate"
+        );
+    }
+}
