@@ -19,7 +19,7 @@ use sync_core::status::{ApplyFailureCode, HaltEvidence, InvalidEnvelope, StopRea
 use vault_crypto::sync_counter::{CounterRegister, NonceError, RegisterStore};
 use vault_crypto::sync_envelope::{EpochKey, SealerIdentity};
 use vault_crypto::sync_keys::DeviceKeys;
-use vault_crypto::sync_records::create_genesis;
+use vault_crypto::sync_records::{accept_records, create_genesis, create_key_changing};
 use vault_crypto::sync_snapshot::{
     SavedSnapshotFiles, SnapshotError, SnapshotFields, SnapshotSealer,
 };
@@ -1202,4 +1202,255 @@ fn a_list_beside_a_staged_closure_is_refused_as_a_malformed_request() {
         service.install_epoch(&VAULT, &over),
         Err(ServiceError::MalformedRequest)
     );
+}
+
+// ---- a key-changing epoch (personal-cfo-1cltt.6, C1) ----------------------------------------------
+
+/// A founder alone in its vault, with the genesis installed on a fake service: what a cutover or a
+/// rotation starts from. Every key is installed by accepting records, as a device does.
+struct Founder {
+    _dir: TempDir,
+    store: MemoryRegisterStore,
+    witness: MockWitness,
+    files: SavedSnapshotFiles,
+    keys: DeviceKeys,
+    device_id: [u8; 16],
+    tag: vault_crypto::sync::TagSecret,
+    state: VerifiedState,
+    service: FakeSnapshotService,
+}
+
+impl Founder {
+    fn new(tag_name: &str) -> Self {
+        let dir = TempDir::new(tag_name);
+        let files = SavedSnapshotFiles::new(&dir.0);
+        let keys = DeviceKeys::generate().unwrap();
+        let device_id = [0xa1; 16];
+        let genesis = create_genesis(VAULT, device_id, &keys, 1).unwrap();
+        let accepted = accept_records(
+            &VerifiedState::empty(VAULT),
+            &[genesis.membership.as_slice()],
+            &[genesis.epoch.as_slice()],
+            &keys,
+        )
+        .unwrap();
+        let tag = accepted.tag_secret.unwrap();
+        let key = accepted.installs.into_iter().next().unwrap().epoch_key;
+        let founder = Self {
+            _dir: dir,
+            store: MemoryRegisterStore::new(),
+            witness: MockWitness::new(),
+            files,
+            keys,
+            device_id,
+            tag,
+            state: accepted.state,
+            service: FakeSnapshotService::new(Credential::Account),
+        };
+        let plaintext = pt("genesis");
+        founder
+            .publish_with(
+                &key,
+                &founder.state,
+                &PublishRequest {
+                    kind: PublishKind::Genesis {
+                        membership_record: &genesis.membership,
+                        epoch_record: &genesis.epoch,
+                    },
+                    source: SnapshotSource::LiveVault,
+                    fields: fields(0x01, 0),
+                    plaintext: &plaintext,
+                },
+            )
+            .expect("the genesis publishes");
+        founder.service.set_credential(Credential::Device);
+        founder
+    }
+
+    fn publish_with(
+        &self,
+        key: &EpochKey,
+        state: &VerifiedState,
+        request: &PublishRequest<'_>,
+    ) -> Result<PublishOutcome, PublishError> {
+        let register = CounterRegister::new(&self.store, &self.witness);
+        let identity = SealerIdentity {
+            vault_id: VAULT,
+            device_id: self.device_id,
+            fingerprint: self.keys.public().fingerprint,
+        };
+        let sealer = SnapshotSealer {
+            register: &register,
+            files: &self.files,
+            key,
+            sealer: &identity,
+            chain: state,
+        };
+        publish(&self.service, &sealer, &HEALTHY, request)
+    }
+
+    /// A fresh rotation attempt on the founder's chain: its records, the key a recipient installs
+    /// by accepting them, and the chain after them.
+    fn rotation_attempt(
+        &self,
+    ) -> (
+        vault_crypto::sync_records::KeyChangingRecords,
+        EpochKey,
+        VerifiedState,
+    ) {
+        let made = create_key_changing(&self.state, &self.keys, None, &self.tag, 2).unwrap();
+        let accepted =
+            accept_records(&self.state, &[], &[made.epoch.as_slice()], &self.keys).unwrap();
+        let key = accepted.installs.into_iter().next().unwrap().epoch_key;
+        (made, key, accepted.state)
+    }
+}
+
+fn key_changing<'a>(
+    records: &'a vault_crypto::sync_records::KeyChangingRecords,
+    object_id: u8,
+    head: u64,
+    plaintext: &'a [u8],
+) -> PublishRequest<'a> {
+    PublishRequest {
+        kind: PublishKind::KeyChanging {
+            membership_record: records.membership.as_deref(),
+            epoch_record: &records.epoch,
+        },
+        source: SnapshotSource::StateAtHead { head },
+        fields: fields(object_id, head),
+        plaintext,
+    }
+}
+
+#[test]
+fn a_rotation_is_installed_with_its_snapshot_in_one_compare_and_swap_at_the_head() {
+    let f = Founder::new("rotation");
+    let (made, key, state) = f.rotation_attempt();
+    let plaintext = pt("rotation");
+    let outcome = f
+        .publish_with(&key, &state, &key_changing(&made, 0x02, 0, &plaintext))
+        .unwrap();
+    let PublishOutcome::EpochInstalled(installed) = outcome else {
+        panic!("not an epoch install: {outcome:?}");
+    };
+    assert_eq!(installed.key_epoch, 2);
+    assert_eq!(installed.position, 0);
+    assert!(!installed.already_installed);
+    let published = f.service.published();
+    assert_eq!(published.last().unwrap().key_epoch, 2);
+    assert_eq!(published.last().unwrap().snapshot_id, [0x02; 16]);
+    assert_eq!(
+        f.service.calls().last().copied(),
+        Some("install_epoch"),
+        "a key-changing snapshot is installed, never sent to publishSnapshot"
+    );
+    assert!(!f.service.calls().contains(&"publish_snapshot"));
+}
+
+#[test]
+fn a_key_changing_snapshot_is_never_read_from_the_live_vault_or_from_another_head() {
+    let f = Founder::new("rotation-source");
+    let (made, key, state) = f.rotation_attempt();
+    let plaintext = pt("rotation");
+    let mut request = key_changing(&made, 0x02, 0, &plaintext);
+    request.source = SnapshotSource::LiveVault;
+    assert_eq!(
+        f.publish_with(&key, &state, &request).unwrap_err(),
+        PublishError::LiveVaultSource
+    );
+    request.source = SnapshotSource::StateAtHead { head: 3 };
+    assert_eq!(
+        f.publish_with(&key, &state, &request).unwrap_err(),
+        PublishError::SourceHeadMismatch {
+            source_head: 3,
+            base_seq: 0
+        }
+    );
+    assert_eq!(
+        f.service
+            .calls()
+            .iter()
+            .filter(|c| **c == "install_epoch")
+            .count(),
+        1,
+        "only the genesis was installed; nothing was sent for the refused attempts"
+    );
+}
+
+#[test]
+fn a_head_that_moved_loses_the_compare_and_swap_and_the_retry_uses_a_new_key() {
+    let f = Founder::new("rotation-race");
+    let (first, first_key, first_state) = f.rotation_attempt();
+    let plaintext = pt("first attempt");
+    f.service.advance_head_to(5);
+    let error = f
+        .publish_with(
+            &first_key,
+            &first_state,
+            &key_changing(&first, 0x02, 0, &plaintext),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error,
+        PublishError::Service(ServiceError::HeadMismatch { head: 5 })
+    );
+    // The attempt is abandoned: nothing was installed, and the next attempt commits to a new key.
+    assert_eq!(
+        f.service.published().len(),
+        1,
+        "only the genesis is published"
+    );
+    let (second, second_key, second_state) = f.rotation_attempt();
+    assert_ne!(
+        sync_core::membership::EpochBody::decode(
+            &sync_core::membership::SignedRecord::parse(&first.epoch, 1 << 22)
+                .unwrap()
+                .body
+        )
+        .unwrap()
+        .key_commitment_ke,
+        sync_core::membership::EpochBody::decode(
+            &sync_core::membership::SignedRecord::parse(&second.epoch, 1 << 22)
+                .unwrap()
+                .body
+        )
+        .unwrap()
+        .key_commitment_ke,
+    );
+    let plaintext = pt("second attempt");
+    let outcome = f
+        .publish_with(
+            &second_key,
+            &second_state,
+            &key_changing(&second, 0x03, 5, &plaintext),
+        )
+        .unwrap();
+    let PublishOutcome::EpochInstalled(installed) = outcome else {
+        panic!("not an epoch install: {outcome:?}");
+    };
+    assert_eq!((installed.key_epoch, installed.position), (2, 5));
+}
+
+#[test]
+fn a_lost_install_response_is_answered_again_by_an_exact_retry() {
+    let f = Founder::new("rotation-retry");
+    let (made, key, state) = f.rotation_attempt();
+    let plaintext = pt("rotation");
+    f.service.script(Fault::Pass);
+    f.service.script(Fault::LoseResponse);
+    let request = key_changing(&made, 0x02, 0, &plaintext);
+    let lost = f.publish_with(&key, &state, &request).unwrap_err();
+    assert!(
+        matches!(lost, PublishError::Service(ServiceError::Unavailable)),
+        "{lost:?}"
+    );
+    // The service did install it. The retry sends the saved container and the same records.
+    let outcome = f.publish_with(&key, &state, &request).unwrap();
+    let PublishOutcome::EpochInstalled(installed) = outcome else {
+        panic!("not an epoch install: {outcome:?}");
+    };
+    assert!(installed.already_installed);
+    assert_eq!(installed.key_epoch, 2);
+    assert_eq!(f.service.published().len(), 2, "installed once");
 }
