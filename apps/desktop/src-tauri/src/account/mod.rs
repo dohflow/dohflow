@@ -33,12 +33,17 @@
 //! - A 401 on a read means the stored session is dead: it is signed out locally and the report says
 //!   `SessionEnded`, rather than leaving a dead token to fail every later read.
 //! - THE LOCK AND THE NETWORK. `status` and `devices` make their reads with the lock released, and
-//!   so do the revoke retry that starts them and the sign-out of a dead session. `sign_in_begin`,
-//!   `sign_in_poll` and `sign_out` hold the lock across their own service call (and a poll's
-//!   Keychain write and revoke): they are one-shot, user-started steps, and the lock is what keeps
-//!   a restart, a stop and a poll from interleaving. A `session` or `sign_in_stop` that arrives
-//!   during one waits at most as long as that call, which the transport bounds (a global 60 s
-//!   timeout in `platform-client`; a poll that also has to revoke is two calls).
+//!   so do the revoke retry that starts them and the SERVER call of a sign-out. `sign_in_begin`
+//!   and `sign_in_poll` hold the lock across their own service call (and a poll's Keychain write
+//!   and revoke): they are one-shot, user-started steps, and the lock is what keeps a restart, a
+//!   stop and a poll from interleaving. A `session` or `sign_in_stop` that arrives during one
+//!   waits at most as long as that call, which the transport bounds (a global 60 s timeout in
+//!   `platform-client`; a poll that also has to revoke is two calls).
+//! - SIGN-OUT ORDER (ADR 0066-A AC 11). Every sign-out path (`sign_out`, and the sign-out of a
+//!   dead session) clears the in-memory session AND deletes the Keychain item while holding the
+//!   lock; only the service revoke runs after it is released. The Keychain has one fixed item, so
+//!   a delete that ran after a slow revoke could remove the item of a sign-in made meanwhile and
+//!   leave the person signed out at the next launch with that new server session unrevoked.
 //! - Reads that fail leave their field `None`: an unknown answer is never a remembered or guessed
 //!   one (AC8's "never 'you're on the list' when unknown").
 
@@ -415,22 +420,26 @@ pub(crate) fn sign_in_stop(state: &AccountState) {
     }
 }
 
-/// Signs out: the service call, then the Keychain delete whatever the call returned, then the
-/// in-memory session is dropped. A running sign-in is stopped. With nothing in memory the token
-/// is read from the Keychain.
+/// Signs out. A running sign-in is stopped. UNDER THE LOCK the held session is taken, the Keychain
+/// item is deleted and the in-memory session is gone (with nothing in memory the token is read from
+/// the Keychain first); only then is the lock released and the service told. A sign-in that is
+/// approved and stored while the service call is in flight is therefore never touched by it.
 pub(crate) fn sign_out<T: Transport, S: SecretStore, C: Clock>(
     state: &AccountState,
     env: &Env<T, S, C>,
 ) -> SignOutReport {
-    let mut inner = state.lock();
-    if let Some(mut running) = inner.flow.take() {
-        running.flow.stop();
-    }
-    let held = match std::mem::replace(&mut inner.slot, Slot::SignedOut) {
-        Slot::SignedIn(active) => Some(active),
-        Slot::NotLoaded | Slot::SignedOut | Slot::Unknown(_) => None,
+    let local = {
+        let mut inner = state.lock();
+        if let Some(mut running) = inner.flow.take() {
+            running.flow.stop();
+        }
+        let held = match std::mem::replace(&mut inner.slot, Slot::SignedOut) {
+            Slot::SignedIn(active) => Some(active),
+            Slot::NotLoaded | Slot::SignedOut | Slot::Unknown(_) => None,
+        };
+        env.sessions.sign_out_locally(held)
     };
-    env.sessions.sign_out(&env.client, held)
+    local.revoke(&env.client)
 }
 
 /// What a read of the service found out about whether it could be reached.
@@ -510,21 +519,23 @@ fn end_dead_session<T: Transport, S: SecretStore, C: Clock>(
     env: &Env<T, S, C>,
     token: &Secret,
 ) {
-    let held = {
+    let local = {
         let mut inner = state.lock();
         let same = matches!(&inner.slot, Slot::SignedIn(active) if active.token().expose() == token.expose());
         if same {
             match std::mem::replace(&mut inner.slot, Slot::SignedOut) {
-                Slot::SignedIn(active) => Some(active),
+                // The Keychain delete is made here, under the lock, like the slot change: a
+                // delete after the service call could remove a newer sign-in's item.
+                Slot::SignedIn(active) => Some(env.sessions.sign_out_locally(Some(active))),
                 _ => None,
             }
         } else {
             None
         }
     };
-    // The service call and the Keychain delete are made with the lock released.
-    if held.is_some() {
-        let _ = env.sessions.sign_out(&env.client, held);
+    // Only the service call is made with the lock released.
+    if let Some(local) = local {
+        let _ = local.revoke(&env.client);
     }
 }
 

@@ -485,7 +485,8 @@ pub(crate) fn account_sign_in_stop_impl<T: Transport, S: SecretStore, C: Clock>(
     account_session_impl(state, env)
 }
 
-/// Signs out: the service, then the Keychain, whatever the service answered.
+/// Signs out: the Keychain and the in-memory session first (under the state lock), then the
+/// service, whatever it answers.
 pub(crate) fn account_sign_out_impl<T: Transport, S: SecretStore, C: Clock>(
     state: &AccountState,
     env: &Env<T, S, C>,
