@@ -22,11 +22,11 @@ use crate::{
     SplitLineInput, WriteCommand,
 };
 
-fn fingerprint() -> core_ids::FileFingerprint {
+pub(super) fn fingerprint() -> core_ids::FileFingerprint {
     core_ids::FileFingerprint::parse(FINGERPRINT).unwrap()
 }
 
-fn question_id(worker: &DbWorker) -> Uuid {
+pub(super) fn question_id(worker: &DbWorker) -> Uuid {
     key(worker)
         .content_id(
             "import.restore-question",
@@ -36,20 +36,20 @@ fn question_id(worker: &DbWorker) -> Uuid {
 }
 
 /// One upload of the file: a batch of its own and a record per row.
-struct Upload {
-    batch: SourceBatchId,
-    account: AccountId,
-    rows: Vec<Row>,
+pub(super) struct Upload {
+    pub(super) batch: SourceBatchId,
+    pub(super) account: AccountId,
+    pub(super) rows: Vec<Row>,
 }
 
-struct Row {
-    ordinal: u32,
-    minor: i64,
-    record: SourceRecordId,
+pub(super) struct Row {
+    pub(super) ordinal: u32,
+    pub(super) minor: i64,
+    pub(super) record: SourceRecordId,
 }
 
 impl Upload {
-    fn ledger_id(&self, worker: &DbWorker, ordinal: u32) -> Uuid {
+    pub(super) fn ledger_id(&self, worker: &DbWorker, ordinal: u32) -> Uuid {
         key(worker)
             .content_id(
                 "txn.import",
@@ -70,7 +70,7 @@ impl Upload {
     }
 
     /// The commit of row `ordinal`: claiming its identity unless `identity` is false.
-    fn commit(
+    pub(super) fn commit(
         &self,
         worker: &DbWorker,
         ordinal: u32,
@@ -102,7 +102,7 @@ impl Upload {
 }
 
 /// Create a batch of the file (`FINGERPRINT`) with one record per `(ordinal, minor)`.
-fn upload(worker: &DbWorker, account: AccountId, rows: &[(u32, i64)]) -> Upload {
+pub(super) fn upload(worker: &DbWorker, account: AccountId, rows: &[(u32, i64)]) -> Upload {
     let batch = SourceBatchId::new();
     worker
         .dispatch(
@@ -149,7 +149,7 @@ fn upload(worker: &DbWorker, account: AccountId, rows: &[(u32, i64)]) -> Upload 
 }
 
 /// An upload whose every row is committed with its identity.
-fn imported(worker: &DbWorker, account: AccountId, rows: &[(u32, i64)]) -> Upload {
+pub(super) fn imported(worker: &DbWorker, account: AccountId, rows: &[(u32, i64)]) -> Upload {
     let up = upload(worker, account, rows);
     for (ordinal, _) in rows {
         worker
@@ -159,7 +159,7 @@ fn imported(worker: &DbWorker, account: AccountId, rows: &[(u32, i64)]) -> Uploa
     up
 }
 
-fn void(worker: &DbWorker, transaction: Uuid) {
+pub(super) fn void(worker: &DbWorker, transaction: Uuid) {
     worker
         .dispatch(
             meta(),
@@ -170,7 +170,7 @@ fn void(worker: &DbWorker, transaction: Uuid) {
         .unwrap();
 }
 
-fn raise(worker: &DbWorker) {
+pub(super) fn raise(worker: &DbWorker) {
     worker
         .dispatch(
             meta(),
@@ -181,7 +181,10 @@ fn raise(worker: &DbWorker) {
         .unwrap();
 }
 
-fn confirm(worker: &DbWorker, generation: u32) -> Result<crate::Outcome, crate::DbError> {
+pub(super) fn confirm(
+    worker: &DbWorker,
+    generation: u32,
+) -> Result<crate::Outcome, crate::DbError> {
     worker.dispatch(
         meta(),
         WriteCommand::ConfirmRestore {
@@ -192,7 +195,7 @@ fn confirm(worker: &DbWorker, generation: u32) -> Result<crate::Outcome, crate::
     )
 }
 
-fn dismiss(worker: &DbWorker, generation: u32) {
+pub(super) fn dismiss(worker: &DbWorker, generation: u32) {
     worker
         .dispatch(
             meta(),
@@ -204,7 +207,7 @@ fn dismiss(worker: &DbWorker, generation: u32) {
         .unwrap();
 }
 
-fn claim(worker: &DbWorker, generation: u32, by: &Upload) {
+pub(super) fn claim(worker: &DbWorker, generation: u32, by: &Upload) {
     worker
         .dispatch(
             meta(),
@@ -218,9 +221,9 @@ fn claim(worker: &DbWorker, generation: u32, by: &Upload) {
 }
 
 /// `(status, generation, outcome, claimed batch, decided_at is set)` of the file's question.
-type QuestionState = (String, i64, Option<String>, Option<Uuid>, bool);
+pub(super) type QuestionState = (String, i64, Option<String>, Option<Uuid>, bool);
 
-fn question(worker: &DbWorker) -> Option<QuestionState> {
+pub(super) fn question(worker: &DbWorker) -> Option<QuestionState> {
     worker
         .read_connection()
         .unwrap()
@@ -240,11 +243,11 @@ fn questions(worker: &DbWorker) -> i64 {
     )
 }
 
-fn pending(generation: i64) -> Option<QuestionState> {
+pub(super) fn pending(generation: i64) -> Option<QuestionState> {
     Some(("pending".to_owned(), generation, None, None, false))
 }
 
-fn identity_target(worker: &DbWorker, ordinal: u32) -> Uuid {
+pub(super) fn identity_target(worker: &DbWorker, ordinal: u32) -> Uuid {
     worker
         .read_connection()
         .unwrap()
@@ -257,7 +260,7 @@ fn identity_target(worker: &DbWorker, ordinal: u32) -> Uuid {
         .unwrap()
 }
 
-fn is_voided(worker: &DbWorker, transaction: Uuid) -> bool {
+pub(super) fn is_voided(worker: &DbWorker, transaction: Uuid) -> bool {
     worker
         .read_connection()
         .unwrap()
@@ -285,7 +288,7 @@ fn assert_one_committed_decision_per_identity(worker: &DbWorker) {
     );
 }
 
-fn copy_id(worker: &DbWorker, ordinal: i64, generation: i64) -> Uuid {
+pub(super) fn copy_id(worker: &DbWorker, ordinal: i64, generation: i64) -> Uuid {
     key(worker)
         .content_id(
             "import.restore-copy",
@@ -1930,4 +1933,192 @@ fn a_replica_pulls_the_raise_and_the_restore_and_reaches_the_same_state() {
             "the same copies, by content id"
         );
     }
+}
+
+/// A command another device sequenced, applied as a rebase applies a pulled envelope: not this
+/// device's own (`rebased_from` NULL, no outbox row, an `applied_base_seq`).
+fn pulled(worker: &DbWorker, base: i64, command: WriteCommand) {
+    worker
+        .dispatch_rebase_step(
+            meta(),
+            &command,
+            StepContext {
+                applied_base_seq: Some(base),
+                rebased_from: None,
+                record_outbox: false,
+            },
+        )
+        .unwrap();
+}
+
+fn pulled_dismiss(worker: &DbWorker, base: i64, generation: u32) {
+    pulled(
+        worker,
+        base,
+        WriteCommand::DismissRestore {
+            question_id: question_id(worker),
+            generation,
+        },
+    );
+}
+
+fn pulled_confirm(worker: &DbWorker, base: i64, generation: u32) {
+    pulled(
+        worker,
+        base,
+        WriteCommand::ConfirmRestore {
+            question_id: question_id(worker),
+            file_fingerprint: FINGERPRINT.to_owned(),
+            generation,
+        },
+    );
+}
+
+/// Whether this device's own answer to the file's question lost, as the file layer derives it.
+fn own_answer_lost(worker: &DbWorker) -> bool {
+    let conn = worker.read_connection().unwrap();
+    let ids = crate::file_import::derived_ids(&conn).unwrap();
+    let row = crate::apply::restore_question::question_row(&conn, &ids, &fingerprint())
+        .unwrap()
+        .expect("the question row exists");
+    crate::file_import::own_answer_lost(&conn, &row).unwrap()
+}
+
+/// A vault with a voided file and a pending question, **with Sync on** (a base image at server seq 5),
+/// so a command issued here writes a `sync_outbox` row.
+fn voided_and_raised() -> (tempfile::TempDir, DbWorker) {
+    let (dir, worker) = worker();
+    let account = account(&worker, "Checking");
+    let up = imported(&worker, account, &[(1, -700), (2, -900)]);
+    void(&worker, up.ledger_id(&worker, 1));
+    void(&worker, up.ledger_id(&worker, 2));
+    raise(&worker);
+    worker.initialize_base_image(5).unwrap();
+    (dir, worker)
+}
+
+#[test]
+fn an_answer_another_device_sequenced_and_lost_does_not_read_as_this_devices_own() {
+    let (_dir, worker) = voided_and_raised();
+    // Device B's dismiss wins; device C's confirm, at the same generation, is a pulled no-op: both
+    // arrive with no `rebased_from` and no outbox row.
+    pulled_dismiss(&worker, 5, 1);
+    pulled_confirm(&worker, 6, 1);
+    assert_eq!(
+        question(&worker).and_then(|q| q.2).as_deref(),
+        Some("dismissed")
+    );
+    assert!(
+        !own_answer_lost(&worker),
+        "a loser in the log is another device's: nothing of this device's lost"
+    );
+}
+
+#[test]
+fn this_devices_unpushed_answer_sent_after_the_winner_was_pulled_reads_as_lost() {
+    // Marker (a): the answer has a `sync_outbox` row, the rebase's own test for a local command.
+    let (_dir, worker) = voided_and_raised();
+    pulled_dismiss(&worker, 5, 1);
+    confirm(&worker, 1).unwrap();
+    assert_eq!(
+        count(&worker, "SELECT COUNT(*) FROM sync_outbox"),
+        1,
+        "the local answer is in the outbox"
+    );
+    assert!(own_answer_lost(&worker), "the winner is not this device's");
+}
+
+#[test]
+fn an_answer_a_rebase_re_applied_as_this_devices_own_reads_as_lost() {
+    // Marker (b): a rebase re-applies the device's own command after the pulled base with
+    // `rebased_from` set. (This is the unit-level proof; a real pull and rebase that leaves the loser
+    // in the log needs the rebase plan to stop queueing these commands, which is its own bead.)
+    let (_dir, worker) = voided_and_raised();
+    pulled_dismiss(&worker, 5, 1);
+    worker
+        .dispatch_rebase_step(
+            meta(),
+            &WriteCommand::ConfirmRestore {
+                question_id: question_id(&worker),
+                file_fingerprint: FINGERPRINT.to_owned(),
+                generation: 1,
+            },
+            StepContext {
+                applied_base_seq: Some(6),
+                rebased_from: Some(3),
+                record_outbox: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(count(&worker, "SELECT COUNT(*) FROM sync_outbox"), 0);
+    assert!(own_answer_lost(&worker));
+}
+
+#[test]
+fn a_winner_of_this_device_is_not_a_loss_whatever_follows_it() {
+    let (_dir, worker) = voided_and_raised();
+    dismiss(&worker, 1);
+    confirm(&worker, 1).unwrap();
+    assert!(!own_answer_lost(&worker), "its own answer won");
+}
+
+#[test]
+fn with_sync_off_nothing_reads_as_this_devices_loss() {
+    let (_dir, worker) = worker();
+    let account = account(&worker, "Checking");
+    let up = imported(&worker, account, &[(1, -700)]);
+    void(&worker, up.ledger_id(&worker, 1));
+    raise(&worker);
+    pulled_dismiss(&worker, 5, 1);
+    confirm(&worker, 1).unwrap();
+    assert_eq!(count(&worker, "SELECT COUNT(*) FROM sync_outbox"), 0);
+    assert!(!own_answer_lost(&worker));
+}
+
+#[test]
+fn an_answer_that_lost_at_an_earlier_generation_does_not_count_at_the_next() {
+    let (_dir, worker) = voided_and_raised();
+    pulled_dismiss(&worker, 5, 1);
+    confirm(&worker, 1).unwrap();
+    assert!(own_answer_lost(&worker));
+    // The file is uploaded again: the raise reopens the question at generation 2, and this device's
+    // own dismissal wins it.
+    raise(&worker);
+    assert_eq!(question(&worker).map(|q| q.1), Some(2));
+    dismiss(&worker, 2);
+    assert!(
+        !own_answer_lost(&worker),
+        "generation 1's loser says nothing about generation 2"
+    );
+}
+
+#[test]
+fn a_device_with_no_staging_lists_an_answered_question_only_while_its_own_answer_lost() {
+    use crate::{RestoreOutcome, RestoreQuestionState};
+    // Answered by another device, and nothing of this device's lost: nothing to tell.
+    let (_dir, worker) = voided_and_raised();
+    assert_eq!(
+        worker.restore_questions().unwrap().len(),
+        1,
+        "pending: listed"
+    );
+    pulled_dismiss(&worker, 5, 1);
+    assert!(worker.restore_questions().unwrap().is_empty());
+
+    // This device also answered, and lost: the question is listed with the winning outcome.
+    let (_dir2, worker2) = voided_and_raised();
+    pulled_dismiss(&worker2, 5, 1);
+    confirm(&worker2, 1).unwrap();
+    let listed = worker2.restore_questions().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].held_batches.is_empty());
+    assert_eq!(
+        listed[0].state,
+        RestoreQuestionState::Answered {
+            outcome: RestoreOutcome::Dismissed,
+            claimed_batch: None,
+            own_answer_lost: true,
+        }
+    );
+    assert_eq!(listed[0].voided_rows, 2);
 }

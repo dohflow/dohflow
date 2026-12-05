@@ -421,7 +421,8 @@ fn ingest_batch_parses_stages_commits_and_dedupes() {
 /// Feedback 2026-07-03: deleting (voiding) imported transactions must let the SAME file
 /// re-import cleanly — the ghosts of voided rows can't keep blocking the restore.
 #[test]
-fn voided_transactions_do_not_block_reimporting_the_same_file() {
+fn a_voided_file_uploaded_again_asks_the_restore_question_instead_of_refusing_or_restoring_silently(
+) {
     let dir = tempfile::tempdir().unwrap();
     let kernel = Kernel::create_vault(dir.path().join("vault.db"), PW).unwrap();
 
@@ -458,9 +459,9 @@ fn voided_transactions_do_not_block_reimporting_the_same_file() {
         "everything voided"
     );
 
-    // Re-importing the identical bytes now restores the rows instead of refusing:
-    // neither the file-level fingerprint nor the per-row fingerprints of voided
-    // transactions count as duplicates any more.
+    // Re-importing the identical bytes is no longer refused as a duplicate, and it no longer restores
+    // the rows silently either: the upload is staged and held, and the restore question is asked
+    // (ADR 0074 Addendum J item 5).
     let again = kernel
         .ingest_batch(
             &ThreeRowCsv,
@@ -475,7 +476,30 @@ fn voided_transactions_do_not_block_reimporting_the_same_file() {
         again.status, "already_imported",
         "file-level dedupe released"
     );
-    assert_eq!(again.committed, 2, "the unique rows commit again");
+    assert_eq!(again.status, "restore_question");
+    assert_eq!(
+        again.committed, 0,
+        "nothing is committed until the person answers"
+    );
+    assert_eq!(
+        kernel.account_balance(account_id).unwrap(),
+        Some(Money::new(0, Currency::Usd)),
+        "still voided"
+    );
+
+    // The person's "restore" lands the same balance as the original import.
+    let question = kernel.restore_questions().unwrap().remove(0);
+    assert!(
+        kernel
+            .answer_restore_question(
+                meta(),
+                question.question_id,
+                question.generation,
+                finance_kernel::RestoreAnswer::Restore,
+            )
+            .unwrap()
+            .won
+    );
     assert_eq!(
         kernel.account_balance(account_id).unwrap(),
         Some(Money::new(-5499, Currency::Usd)),

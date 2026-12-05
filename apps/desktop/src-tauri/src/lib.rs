@@ -142,6 +142,8 @@ macro_rules! app_commands {
             ipc::commands::transaction_rows_by_ids,
             ipc::commands::import_staged_anyway,
             ipc::commands::skip_staged_transaction,
+            ipc::commands::answer_restore_question,
+            ipc::commands::settle_answered_restore_question,
             ipc::commands::snooze_inbox_item,
             ipc::commands::dismiss_inbox_item,
             ipc::commands::dismiss_recurring_suggestion,

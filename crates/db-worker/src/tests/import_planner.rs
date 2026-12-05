@@ -573,7 +573,7 @@ fn a_second_upload_of_a_file_row_sends_no_command_and_a_routed_one_records_a_con
 }
 
 #[test]
-fn re_uploading_a_voided_file_keeps_restoring_silently_until_the_restore_question_exists() {
+fn a_re_uploaded_voided_file_is_held_not_restored_and_not_dropped() {
     let (_dir, worker) = worker();
     let account = account(&worker, "Checking");
     let (_, first) = file(&worker, account, 1, -700);
@@ -592,15 +592,26 @@ fn re_uploading_a_voided_file_keeps_restoring_silently_until_the_restore_questio
         None,
         "an all-voided file is not 'already imported'"
     );
+    assert_eq!(
+        worker.file_import_check(FINGERPRINT).unwrap(),
+        crate::FileImportCheck::RestoreQuestion,
+        "an all-voided file asks the restore question"
+    );
     let (_, again) = file(&worker, account, 1, -700);
-    assert!(matches!(
+    assert_eq!(
         worker.commit_staged(meta(), again, false).unwrap(),
-        StagedDecision::Committed(_)
-    ));
+        StagedDecision::Held,
+        "the row waits for the question: nothing is sent"
+    );
     assert_eq!(
         imported(&worker),
-        2,
-        "a fresh copy; the original stays voided"
+        1,
+        "no second copy, and the original stays voided"
+    );
+    assert_eq!(
+        committed_to(&worker, again),
+        None,
+        "the staged row is left staged, not marked committed or skipped"
     );
 }
 
@@ -666,4 +677,362 @@ fn a_fallback_fingerprint_feeds_no_identity() {
         StagedDecision::Committed(_)
     ));
     assert_eq!(count(&worker, "SELECT COUNT(*) FROM import_identities"), 0);
+}
+
+// ---- S3c part 2: the file layer over the restore question (`personal-cfo-0g528.3`) ----
+
+/// One upload of the file with several rows: one batch, a record and a staged row per `(ordinal, minor)`.
+fn file_rows(
+    worker: &DbWorker,
+    account: AccountId,
+    rows: &[(i64, i64)],
+) -> (SourceBatchId, Vec<StagedTransactionId>) {
+    let (first_ordinal, first_minor) = rows[0];
+    let (batch, first) = file(worker, account, first_ordinal, first_minor);
+    let mut staged = vec![first];
+    for (ordinal, minor) in &rows[1..] {
+        let record = SourceRecordId::new();
+        worker
+            .dispatch(
+                meta(),
+                WriteCommand::AttachSourceRecord {
+                    id: record,
+                    batch_id: batch,
+                    external_id: None,
+                    source_hash: format!("sha256:{}", record.as_uuid()),
+                    normalized_json: "{}".to_owned(),
+                    parse_confidence_bps: None,
+                },
+            )
+            .unwrap();
+        let conn = worker.read_connection().unwrap();
+        let id = crate::ingestion::stage_transaction(
+            &conn,
+            &crate::ingestion::NewStagedTransaction {
+                source_record_id: record.as_uuid(),
+                proposed_account_id: Some(account.as_uuid()),
+                posted_at: "2026-03-04",
+                transaction_date: None,
+                amount_minor: *minor,
+                currency: "USD",
+                normalized_merchant: Some("merchant"),
+                description: Some("COFFEE"),
+                imported_category: None,
+                txn_fingerprint: &format!("file|{ordinal}|{}", Uuid::now_v7()),
+                row_ordinal: *ordinal,
+            },
+        )
+        .unwrap();
+        staged.push(StagedTransactionId::from_uuid(id));
+    }
+    (batch, staged)
+}
+
+fn void_committed(worker: &DbWorker, staged: StagedTransactionId) {
+    let held = committed_to(worker, staged).unwrap();
+    worker
+        .dispatch(
+            meta(),
+            WriteCommand::VoidTransaction {
+                transaction_id: core_ledger::TransactionId::from_uuid(held),
+            },
+        )
+        .unwrap();
+}
+
+fn raise_question(worker: &DbWorker) {
+    worker
+        .dispatch(
+            meta(),
+            WriteCommand::RaiseRestoreQuestion {
+                file_fingerprint: FINGERPRINT.to_owned(),
+            },
+        )
+        .unwrap();
+}
+
+fn question_id(worker: &DbWorker) -> Uuid {
+    let parsed = core_ids::FileFingerprint::parse(FINGERPRINT).unwrap();
+    key(worker)
+        .content_id("import.restore-question", &[parsed.as_bytes().as_slice()])
+        .unwrap()
+}
+
+fn identity_target(worker: &DbWorker, ordinal: i64) -> Uuid {
+    worker
+        .read_connection()
+        .unwrap()
+        .query_row(
+            "SELECT transaction_id FROM import_identities WHERE kind = 'file' AND row_ordinal = ?1",
+            [ordinal],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn the_file_check_tells_new_imported_voided_and_interim_files_apart() {
+    use crate::FileImportCheck;
+    let (_dir, worker) = worker();
+    let account = account(&worker, "Checking");
+    assert_eq!(
+        worker.file_import_check(FINGERPRINT).unwrap(),
+        FileImportCheck::New
+    );
+    // A fingerprint with no section-12 form has no identity: the local check alone decides.
+    assert_eq!(
+        worker.file_import_check("fallback:abc").unwrap(),
+        FileImportCheck::New
+    );
+
+    let (first_batch, first) = file(&worker, account, 1, -700);
+    worker.commit_staged(meta(), first, false).unwrap();
+    assert_eq!(
+        worker.file_import_check(FINGERPRINT).unwrap(),
+        FileImportCheck::AlreadyImported(first_batch.as_uuid())
+    );
+
+    void_committed(&worker, first);
+    assert_eq!(
+        worker.file_import_check(FINGERPRINT).unwrap(),
+        FileImportCheck::RestoreQuestion,
+        "every row voided: the question is asked"
+    );
+
+    // The person's "import anyway" of the re-upload leaves an active copy under another batch while the
+    // identity still points at the voided original: the interim to settle first.
+    let (second_batch, second) = file(&worker, account, 1, -700);
+    worker.commit_staged(meta(), second, true).unwrap();
+    assert_eq!(
+        worker.file_import_check(FINGERPRINT).unwrap(),
+        FileImportCheck::SettleInterim
+    );
+    worker
+        .dispatch(
+            meta(),
+            WriteCommand::RepointImportIdentities {
+                file_fingerprint: FINGERPRINT.to_owned(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        worker.file_import_check(FINGERPRINT).unwrap(),
+        FileImportCheck::AlreadyImported(second_batch.as_uuid()),
+        "settled: one set of rows and the identities active"
+    );
+}
+
+#[test]
+fn a_held_batch_commits_only_after_it_wins_the_question_and_a_lost_claim_changes_nothing() {
+    let (_dir, worker) = worker();
+    let account = account(&worker, "Checking");
+    let (_, first) = file_rows(&worker, account, &[(1, -700), (2, -300)]);
+    for staged in &first {
+        worker.commit_staged(meta(), *staged, false).unwrap();
+    }
+    for staged in &first {
+        void_committed(&worker, *staged);
+    }
+    let originals = [identity_target(&worker, 1), identity_target(&worker, 2)];
+    raise_question(&worker);
+
+    // The re-upload of the same two rows.
+    let (second, again) = file_rows(&worker, account, &[(1, -700), (2, -300)]);
+    let (again_one, again_two) = (again[0], again[1]);
+    let before = ops(&worker);
+    for staged in [again_one, again_two] {
+        assert_eq!(
+            worker.commit_staged(meta(), staged, false).unwrap(),
+            StagedDecision::Held
+        );
+    }
+    assert_eq!(ops(&worker), before, "a held row sends nothing");
+    assert_eq!(staged_status(&worker, again_one).0, "staged");
+
+    // The dry run: every row would commit if the batch won, so the issuer rule is met.
+    let candidates = worker.restore_claim_candidates(second.as_uuid()).unwrap();
+    assert_eq!(
+        candidates.iter().map(|c| c.ordinal).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+
+    // A claim for the batch's lowest row: the rows then carry the authorization and replace the
+    // voided ones.
+    worker
+        .dispatch(
+            meta(),
+            WriteCommand::ClaimImportAnyway {
+                question_id: question_id(&worker),
+                generation: 1,
+                source_record_id: candidates[0].source_record_id,
+            },
+        )
+        .unwrap();
+    for staged in [again_one, again_two] {
+        assert!(matches!(
+            worker.commit_staged(meta(), staged, false).unwrap(),
+            StagedDecision::Committed(_)
+        ));
+    }
+    for (ordinal, original) in [(1, originals[0]), (2, originals[1])] {
+        assert_ne!(identity_target(&worker, ordinal), original);
+    }
+    assert_eq!(
+        committed_to(&worker, again_one),
+        Some(identity_target(&worker, 1))
+    );
+
+    // A third upload of the file after the claim won is held: the question names another batch.
+    let (third, held_again) = file(&worker, account, 1, -700);
+    assert_eq!(
+        worker.file_import_check(FINGERPRINT).unwrap(),
+        crate::FileImportCheck::AlreadyImported(second.as_uuid()),
+        "the claimed rows are active now: the file is already imported"
+    );
+    assert_eq!(
+        worker.commit_staged(meta(), held_again, false).unwrap(),
+        StagedDecision::AlreadyCommitted,
+        "the identity is active and equal to the row, so nothing is sent"
+    );
+    let _ = third;
+}
+
+#[test]
+fn a_row_the_planner_never_authorized_is_a_no_op_through_the_row_gate_alone() {
+    // A device that lost the claim (the question names another batch) could still send its rows with
+    // the authorization it computed before the loss: apply drops them, because the stored row says the
+    // claimed batch is not theirs.
+    let (_dir, worker) = worker();
+    let account = account(&worker, "Checking");
+    let (_, one) = file(&worker, account, 1, -700);
+    worker.commit_staged(meta(), one, false).unwrap();
+    void_committed(&worker, one);
+    let original = identity_target(&worker, 1);
+    raise_question(&worker);
+    let (winner, winner_row) = file(&worker, account, 1, -700);
+    let (loser, loser_row) = file(&worker, account, 1, -700);
+    let _ = (winner, loser);
+    let winning = worker
+        .restore_claim_candidates(winner.as_uuid())
+        .unwrap()
+        .remove(0);
+    worker
+        .dispatch(
+            meta(),
+            WriteCommand::ClaimImportAnyway {
+                question_id: question_id(&worker),
+                generation: 1,
+                source_record_id: winning.source_record_id,
+            },
+        )
+        .unwrap();
+    // The losing device's row: the planner holds it (the question names the winner)...
+    assert_eq!(
+        worker.commit_staged(meta(), loser_row, false).unwrap(),
+        StagedDecision::Held
+    );
+    // ... and a command sent anyway with the pre-loss authorization commits nothing.
+    let record: Uuid = worker
+        .read_connection()
+        .unwrap()
+        .query_row(
+            "SELECT source_record_id FROM staged_transactions WHERE id = ?1",
+            [loser_row.as_uuid()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let before = imported(&worker);
+    worker
+        .dispatch(
+            meta(),
+            WriteCommand::CommitImportedTransaction {
+                transaction_id: core_ledger::TransactionId::from_uuid(
+                    crate::apply::ingestion_cmds::import_transaction_id(
+                        &worker.vault_id().unwrap(),
+                        loser.as_uuid(),
+                        1,
+                    )
+                    .unwrap(),
+                ),
+                account_id: account,
+                source_record_id: SourceRecordId::from_uuid(record),
+                occurred_at: chrono::Utc::now(),
+                amount: core_money::Money::new(-700, core_money::Currency::Usd),
+                counterparty: None,
+                memo: None,
+                transaction_date: None,
+                category_id: None,
+                forced: false,
+                identity: Some(crate::ImportIdentityClaim {
+                    identity_id: key(&worker)
+                        .file_row_id(&core_ids::FileFingerprint::parse(FINGERPRINT).unwrap(), 1)
+                        .unwrap(),
+                    components: crate::ImportIdentityComponents::File {
+                        file_fingerprint: FINGERPRINT.to_owned(),
+                        row_ordinal: 1,
+                    },
+                }),
+                authorization: Some(crate::RestoreAuthorization {
+                    question_id: question_id(&worker),
+                    generation: 1,
+                }),
+            },
+        )
+        .unwrap();
+    assert_eq!(imported(&worker), before, "no transaction");
+    assert_eq!(
+        identity_target(&worker, 1),
+        original,
+        "the identity did not move"
+    );
+    let _ = winner_row;
+}
+
+#[test]
+fn a_staged_row_marked_committed_against_a_transaction_that_never_exists_is_reset_to_skipped() {
+    // What a claim that won here and lost on a rebase leaves: rows marked committed, with the id of a
+    // transaction the rebase never creates (the replayed claim and rows no-op through the row gate).
+    let (_dir, worker) = worker();
+    let account = account(&worker, "Checking");
+    let (_, rows) = file_rows(&worker, account, &[(1, -700), (2, -900), (3, -1100)]);
+    let dangling = Uuid::now_v7();
+    worker
+        .lock()
+        .conn
+        .execute(
+            "UPDATE staged_transactions
+                SET commit_status = 'committed', committed_transaction_id = ?2
+              WHERE id = ?1",
+            rusqlite::params![rows[0].as_uuid(), dangling],
+        )
+        .unwrap();
+    // A row that really committed, and one still waiting.
+    worker.commit_staged(meta(), rows[1], false).unwrap();
+    let real = committed_to(&worker, rows[1]).expect("the second row committed to a transaction");
+
+    assert_eq!(worker.skip_dangling_staged_rows(FINGERPRINT).unwrap(), 1);
+    assert_eq!(staged_status(&worker, rows[0]).0, "skipped");
+    assert_eq!(
+        staged_status(&worker, rows[1]).0,
+        "committed",
+        "a committed row whose transaction exists is left alone"
+    );
+    assert_eq!(committed_to(&worker, rows[1]), Some(real));
+    assert_eq!(
+        staged_status(&worker, rows[2]).0,
+        "staged",
+        "a waiting row is not touched"
+    );
+    assert_eq!(
+        worker.skip_dangling_staged_rows(FINGERPRINT).unwrap(),
+        0,
+        "once reset there is nothing left to reset"
+    );
+    assert_eq!(
+        worker
+            .skip_dangling_staged_rows("sha256:other-file")
+            .unwrap(),
+        0,
+        "only the file's own rows"
+    );
 }

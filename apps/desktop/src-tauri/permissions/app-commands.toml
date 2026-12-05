@@ -113,6 +113,8 @@ commands.allow = [
   "transaction_rows_by_ids",
   "import_staged_anyway",
   "skip_staged_transaction",
+  "answer_restore_question",
+  "settle_answered_restore_question",
   "snooze_inbox_item",
   "dismiss_inbox_item",
   "dismiss_recurring_suggestion",

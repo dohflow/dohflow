@@ -668,3 +668,122 @@ pub(crate) fn apply_repoint(
     }
     Ok(question)
 }
+
+/// What a file's identities say about uploading it again (read-only, class 1 and 1b only). The file
+/// layer decides from this which of "already imported", "ask", "settle the interim first" or "new"
+/// applies, so the decision is the one apply itself uses for the raise and the repoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileStanding {
+    /// The file has no identities: it was never imported here, or is under a fallback fingerprint.
+    NoIdentities,
+    /// At least one identity points at an active transaction: the file is already imported.
+    Active,
+    /// Every identity points at a voided transaction, and an active copy of at least one row exists
+    /// in a batch of the same fingerprint (C4): the identities are to be repointed, not asked about.
+    Interim,
+    /// Every identity points at a voided transaction and nothing active stands in for them: the
+    /// restore question is asked.
+    AllVoided,
+}
+
+pub(crate) fn file_standing(
+    conn: &Connection,
+    ids: &DerivedIds,
+    fingerprint: &FileFingerprint,
+) -> Result<FileStanding, DbError> {
+    let identities = file_identities(conn, fingerprint)?;
+    if identities.is_empty() {
+        return Ok(FileStanding::NoIdentities);
+    }
+    if identities.iter().any(|i| !i.voided) {
+        return Ok(FileStanding::Active);
+    }
+    if interim_copies(conn, ids, fingerprint, &identities)?.is_empty() {
+        Ok(FileStanding::AllVoided)
+    } else {
+        Ok(FileStanding::Interim)
+    }
+}
+
+/// A file's question row as stored: what the file layer reads to authorize a claimed batch's rows and
+/// to derive the question's machine state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QuestionRow {
+    pub(crate) question_id: Uuid,
+    pub(crate) generation: u32,
+    pub(crate) pending: bool,
+    pub(crate) outcome: Option<String>,
+    pub(crate) claimed_batch: Option<Uuid>,
+    /// When the question was first raised (the row's `created_at`): a stable surfacing time.
+    pub(crate) raised_at: String,
+}
+
+/// The question row of a file, if one was ever raised.
+pub(crate) fn question_row(
+    conn: &Connection,
+    ids: &DerivedIds,
+    fingerprint: &FileFingerprint,
+) -> Result<Option<QuestionRow>, DbError> {
+    let question_id = question_id(ids, fingerprint)?;
+    let disposition = disposition_id(ids, question_id)?;
+    Ok(conn
+        .query_row(
+            "SELECT status, generation, outcome, claimed_source_batch_id, created_at
+               FROM import_dispositions
+              WHERE disposition_id = ?1 AND kind = 'restore_question'",
+            [disposition],
+            |r| {
+                Ok(QuestionRow {
+                    question_id,
+                    pending: r.get::<_, String>(0)? == "pending",
+                    generation: u32::try_from(r.get::<_, i64>(1)?).unwrap_or(u32::MAX),
+                    outcome: r.get(2)?,
+                    claimed_batch: r.get(3)?,
+                    raised_at: r.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Whether any transaction was made from a record of `batch`: its rows have landed.
+pub(crate) fn claimed_rows_landed(conn: &Connection, batch: Uuid) -> Result<bool, DbError> {
+    Ok(rows_landed_from(conn, batch)?)
+}
+
+/// Every file the vault holds identities of, by its decoded fingerprint: the files a question can
+/// name, read from class 1 only, so every device lists the same ones.
+pub(crate) fn identity_fingerprints(conn: &Connection) -> rusqlite::Result<Vec<FileFingerprint>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT file_fingerprint FROM import_identities
+          WHERE kind = 'file' AND file_fingerprint IS NOT NULL
+          ORDER BY file_fingerprint",
+    )?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .map(FileFingerprint::from_digest)
+        .collect())
+}
+
+/// How many of a file's rows are voided: the identities of it that point at a voided transaction.
+pub(crate) fn voided_identity_count(
+    conn: &Connection,
+    fingerprint: &FileFingerprint,
+) -> rusqlite::Result<u32> {
+    // Summed, not `.count()`: the apply clock ratchet reads a call named `count` as the clock-reading
+    // `forecast_actualize::count`.
+    let voided: usize = file_identities(conn, fingerprint)?
+        .iter()
+        .map(|identity| usize::from(identity.voided))
+        .sum();
+    Ok(u32::try_from(voided).unwrap_or(u32::MAX))
+}
+
+/// A file's fingerprint in the form a batch stores (`sha256:` and 64 lowercase hex digits).
+pub(crate) fn fingerprint_label(fingerprint: &FileFingerprint) -> String {
+    fingerprint_text(fingerprint)
+}
