@@ -30,7 +30,7 @@ use std::time::Duration;
 use chrono::{DateTime, NaiveDate, Utc};
 pub use core_ledger::IssuedAt;
 use core_ledger::{
-    Account, AccountId, AccountKind, AccountSubtype, BillContractId, CashTier, CategoryId,
+    Account, AccountId, AccountKind, AccountSubtype, AttachmentId, BillContractId, CashTier, CategoryId,
     IncomeSourceId, LedgerAccountId, LedgerTransaction, OperationId, Posting, RecurringEventId,
     RecurringTransferId, SourceBatchId, SourceRecordId, SplitLineId, StagedTransactionId, TagId,
     TransactionId,
@@ -1094,6 +1094,55 @@ pub enum WriteCommand {
         /// The file's content fingerprint.
         file_fingerprint: String,
     },
+    /// Create the metadata row of an attachment this device just imported or received
+    /// (`personal-cfo-5ymg8.6`, ADR 0074 Addendum L; vault-format.md C.9). The id is minted by the
+    /// origin and carried here, never minted by apply. The payload carries only the class-1
+    /// logical fields: the file name, the media type and the plaintext length. The storage id and
+    /// every crypto field are receiver-local and come from this device's staging
+    /// (`attachment_staging` for an attachment it imported, `sync_artifacts` for one a peer sent),
+    /// never from the payload, so a replica wraps the content key under its own DEK. `created_at`
+    /// is `issued_at`. A media type or length that disagrees with the staged bytes, or a row with
+    /// this id and other logical fields, is a deterministic refusal; a row with this id and the
+    /// same fields is a redelivery and a no-op. With no staging and no row the command cannot run
+    /// yet: that is an infrastructure fault ([`DbError::ArtifactMissing`]), retried once the
+    /// artifact arrives, never a queued choice. **Engine-version rule:** a new command; every
+    /// earlier command applies as before.
+    CreateAttachment {
+        /// The attachment's id, minted by the origin.
+        attachment_id: AttachmentId,
+        /// The file's original name, if the import supplied one.
+        original_filename: Option<String>,
+        /// The media type, if the import supplied one.
+        mime_type: Option<String>,
+        /// The plaintext length in bytes.
+        plaintext_size: u64,
+    },
+    /// Link an attachment to a domain entity (`personal-cfo-5ymg8.6`): inserts the link and counts
+    /// it in `ref_count`, in one transaction. Set-like: a link that is already there is a no-op. The
+    /// attachment (class 1) and the entity (a transaction, the one attachable kind today) must
+    /// exist, so a link whose target a pulled command removed is `ReferenceMissing` and queues for
+    /// the person. `created_at` is `issued_at`.
+    LinkAttachment {
+        /// The attachment.
+        attachment_id: AttachmentId,
+        /// The kind of entity linked; `"transaction"` is the only registered kind.
+        entity_kind: String,
+        /// The entity's id.
+        entity_id: Uuid,
+    },
+    /// Remove one link between an attachment and an entity (`personal-cfo-5ymg8.6`): deletes the link
+    /// and decrements `ref_count`, and when the last link goes deletes the attachment row, which
+    /// drops its wrapped content key (the crypto-shred). Toggle-like: no such link is a no-op. The
+    /// blob file is not touched here (a file effect is not part of apply): the worker unlinks it
+    /// after the commit once nothing else names it, and the blob sweep reclaims the rest.
+    UnlinkAttachment {
+        /// The attachment.
+        attachment_id: AttachmentId,
+        /// The kind of entity unlinked.
+        entity_kind: String,
+        /// The entity's id.
+        entity_id: Uuid,
+    },
     /// Set the household's IANA timezone (`personal-cfo-g3m.8`, ADR 0021 section 1).
     /// It sets the calendar boundary of the forecast horizon, so it is a class-1 logical
     /// field that changes only through this logged command (`vault-format.md` B.2 rule 6),
@@ -1348,6 +1397,9 @@ impl WriteCommand {
             WriteCommand::DismissRestore { .. } => "dismiss_restore",
             WriteCommand::ClaimImportAnyway { .. } => "claim_import_anyway",
             WriteCommand::RepointImportIdentities { .. } => "repoint_import_identities",
+            WriteCommand::CreateAttachment { .. } => "create_attachment",
+            WriteCommand::LinkAttachment { .. } => "link_attachment",
+            WriteCommand::UnlinkAttachment { .. } => "unlink_attachment",
         }
     }
 }
@@ -1819,6 +1871,13 @@ pub enum DbError {
     /// The referenced attachment id does not exist.
     #[error("attachment not found")]
     AttachmentNotFound,
+    /// A `CreateAttachment` has nothing to create the row from: this device holds no staged crypto
+    /// fields for the attachment (a peer's bytes that have not been materialized yet, or a staging
+    /// a crash left unrecorded) and no row. It is a failure of this device's local state, not a
+    /// verdict on the command: a replica stops at the envelope and retries once the artifact
+    /// arrives, and a rebase aborts and retries. It is never queued as a choice (vault-format.md C.9).
+    #[error("the attachment's bytes have not arrived on this device yet")]
+    ArtifactMissing,
     /// A key rotation was refused because Sync is being enabled on this vault: the genesis is
     /// persisted and not yet published, and a rotation re-addresses every attachment. Finish the
     /// enable (or let it end) first; nothing was changed.
@@ -3453,51 +3512,163 @@ impl DbWorker {
         Ok(Some(run_id))
     }
 
-    /// Import `bytes` as an encrypted attachment (ADR 0023): derive the keyed
-    /// storage id, encrypt under a fresh per-blob key wrapped by the DEK, write
-    /// the ciphertext to `<vault>/blobs/` (never the OS temp dir), and record the
-    /// metadata. Identical bytes dedup to the existing attachment. The bytes are
-    /// not linked to any entity yet — call [`link_attachment`](Self::link_attachment).
+    /// Import `bytes` as an encrypted attachment (ADR 0023; `personal-cfo-5ymg8.6`): derive the keyed
+    /// storage id, encrypt under a fresh per-blob key wrapped by the DEK, write the ciphertext to
+    /// `<vault>/blobs/` (never the OS temp dir), stage the crypto fields in `attachment_staging`, and
+    /// create the metadata row by issuing `CreateAttachment` (class 1: it replicates). Identical
+    /// bytes dedup to the existing attachment, and a blob this device already keeps for these bytes
+    /// (a retained staging, a staged peer artifact, or only the base image) is reused under its own
+    /// key, never overwritten. The bytes are not linked to any entity yet: call
+    /// [`link_attachment`](Self::link_attachment), or use
+    /// [`attach_document`](Self::attach_document), which does both in one correlation group.
     ///
     /// # Errors
     /// [`DbError::KeyUnavailable`] in passphrase mode; [`DbError::Crypto`] /
-    /// [`DbError::Io`] / [`DbError::Sqlite`] on encrypt / write / insert.
+    /// [`DbError::Io`] / [`DbError::Sqlite`] on encrypt / write / insert; whatever the command
+    /// refuses with.
     pub fn import_attachment(
         &self,
         bytes: &[u8],
         mime_type: Option<&str>,
         original_filename: Option<&str>,
     ) -> Result<core_ledger::AttachmentId, DbError> {
+        Ok(self
+            .import_attachment_as(
+                bytes,
+                mime_type,
+                original_filename,
+                connectors::local_meta(ActorType::User, "user"),
+            )?
+            .0)
+    }
+
+    /// Import `bytes` as an attachment and link it to the entity in one user action: the
+    /// `CreateAttachment` and the `LinkAttachment` share one correlation id and the link is caused by
+    /// the create, so a rebase queues or replays them together. Bytes this device already stores
+    /// (live) need no Create and are only linked.
+    ///
+    /// # Errors
+    /// As [`import_attachment`](Self::import_attachment) and [`link_attachment`](Self::link_attachment).
+    pub fn attach_document(
+        &self,
+        bytes: &[u8],
+        mime_type: Option<&str>,
+        original_filename: Option<&str>,
+        entity_kind: &str,
+        entity_id: uuid::Uuid,
+    ) -> Result<core_ledger::AttachmentId, DbError> {
+        let create_meta = connectors::local_meta(ActorType::User, "user");
+        let correlation_id = create_meta.correlation_id;
+        let (id, created_by) =
+            self.import_attachment_as(bytes, mime_type, original_filename, create_meta)?;
+        let mut link_meta = connectors::local_meta(ActorType::User, "user");
+        link_meta.correlation_id = correlation_id;
+        link_meta.causation_id = created_by;
+        self.dispatch(
+            link_meta,
+            WriteCommand::LinkAttachment {
+                attachment_id: id,
+                entity_kind: entity_kind.to_owned(),
+                entity_id,
+            },
+        )?;
+        Ok(id)
+    }
+
+    /// [`import_attachment`](Self::import_attachment) with the metadata of the Create supplied.
+    /// Returns the attachment id and, when a Create was issued, its command id (`None` for bytes
+    /// already stored by a live attachment).
+    fn import_attachment_as(
+        &self,
+        bytes: &[u8],
+        mime_type: Option<&str>,
+        original_filename: Option<&str>,
+        meta: CommandMeta,
+    ) -> Result<(core_ledger::AttachmentId, Option<Uuid>), DbError> {
         let dek = self.dek()?;
         let storage_id = vault_crypto::storage_id(dek, bytes);
         let dir = attachments::blobs_dir(&self.path);
-        let guard = self.lock();
-        if guard.state != WorkerState::Healthy {
-            return Err(DbError::WorkerUnavailable(guard.state));
-        }
-        // Live dedup is decided on metadata (not file existence) under the writer
-        // lock, so the check and the insert cannot race.
-        if let Some(existing) =
-            attachments::find_id_by_storage_id(&guard.conn, storage_id.as_str())?
-        {
-            return Ok(existing);
-        }
-        let content_key = vault_crypto::generate_content_key()?;
-        let blob = vault_crypto::encrypt_blob(&content_key, bytes)?;
-        let wrapped = vault_crypto::wrap_content_key(dek, &content_key)?;
-        attachments::write_blob(&dir, &storage_id, &blob.ciphertext)?;
         let id = core_ledger::AttachmentId::new();
-        attachments::insert_attachment(
-            &guard.conn,
-            id,
-            &storage_id,
-            &wrapped,
-            &blob.nonce,
-            bytes.len() as u64,
-            mime_type,
-            original_filename,
-        )?;
-        Ok(id)
+        let to_db = |error: sync_materialize::MaterializeError| match error {
+            sync_materialize::MaterializeError::Local(error) => error,
+            _ => DbError::SelfTestFailed(
+                "the blob this device stores for these bytes does not match them".to_owned(),
+            ),
+        };
+        {
+            let guard = self.lock();
+            if guard.state != WorkerState::Healthy {
+                return Err(DbError::WorkerUnavailable(guard.state));
+            }
+            // Live dedup is decided on metadata (not file existence) under the writer lock, so the
+            // check and the staging insert cannot race.
+            if let Some(existing) =
+                attachments::find_id_by_storage_id(&guard.conn, storage_id.as_str())?
+            {
+                return Ok((existing, None));
+            }
+            let sid = storage_id.as_str();
+            // A file under this name that a staging or the base image still names is the same bytes
+            // under another key: reuse it, never overwrite it (a rebase rolls back to rows that
+            // hold that key).
+            let holder = if dir.join(sid).exists() {
+                match sync_materialize::holder_of(&guard.conn, sid, 0, &[0; 32]).map_err(to_db)? {
+                    Some(holder) => Some(holder),
+                    None => self.image_holder(sid).map_err(to_db)?,
+                }
+            } else {
+                None
+            };
+            let fields = if let Some(holder) = holder {
+                holder.check_blob(dek, &dir, sid, bytes).map_err(to_db)?;
+                holder.staged_copy(sid, bytes.len() as u64, mime_type.map(str::to_owned))
+            } else {
+                let content_key = vault_crypto::generate_content_key()?;
+                let blob = vault_crypto::encrypt_blob(&content_key, bytes)?;
+                let wrapped = vault_crypto::wrap_content_key(dek, &content_key)?;
+                attachments::write_blob(&dir, &storage_id, &blob.ciphertext)?;
+                sync_artifacts::StagedAttachment {
+                    storage_id: sid.to_owned(),
+                    wrapped_content_key: wrapped.ciphertext,
+                    content_key_nonce: wrapped.nonce.to_vec(),
+                    content_nonce: blob.nonce.to_vec(),
+                    content_alg: attachments::CONTENT_ALG.to_owned(),
+                    plaintext_size: bytes.len() as u64,
+                    mime_type: mime_type.map(str::to_owned),
+                }
+            };
+            if let Err(error) = attachments::insert_staging(&guard.conn, id, &fields) {
+                self.discard_unnamed_blob(&dir, &guard.conn, sid);
+                return Err(error);
+            }
+        }
+        let command_id = meta.command_id;
+        let issued = self.dispatch(
+            meta,
+            WriteCommand::CreateAttachment {
+                attachment_id: id,
+                original_filename: original_filename.map(str::to_owned),
+                mime_type: mime_type.map(str::to_owned),
+                plaintext_size: bytes.len() as u64,
+            },
+        );
+        if let Err(error) = issued {
+            // The command did not apply, so nothing names the staging: drop it and the blob it
+            // pinned (best effort: the unlock sweeps reclaim what a crash leaves).
+            let guard = self.lock();
+            let _ = attachments::delete_staging(&guard.conn, id);
+            self.discard_unnamed_blob(&dir, &guard.conn, storage_id.as_str());
+            return Err(error);
+        }
+        Ok((id, Some(command_id)))
+    }
+
+    /// Remove the blob `name` if nothing names it (best effort, after a failed import). The caller
+    /// holds the writer lock.
+    fn discard_unnamed_blob(&self, dir: &Path, conn: &rusqlite::Connection, name: &str) {
+        if let Ok(keep) = self.blob_keep() {
+            let _ = attachments::remove_if_unnamed(dir, conn, &keep, name);
+        }
     }
 
     /// Remove the blob files that nothing names (D7): no `attachments` row and no staged mapping.
@@ -3520,6 +3691,11 @@ impl DbWorker {
             return Err(DbError::WorkerUnavailable(guard.state));
         }
         let keep = self.blob_keep()?;
+        if !keep.hold_all {
+            // No import is in flight at unlock: a staging whose Create was never issued (a crash
+            // between the import's two steps) names a blob no row will ever claim.
+            attachments::clear_orphan_staging(&guard.conn)?;
+        }
         attachments::sweep_orphans(&dir, &guard.conn, &keep)
     }
 
@@ -3550,25 +3726,45 @@ impl DbWorker {
         })
     }
 
-    /// Link an imported attachment to a domain entity (many-to-many), bumping its
-    /// reference count.
+    /// The holder of the blob `storage_id` in the base image, if the image exists and names it: the
+    /// crypto fields of its row or staging, read-only, for a reuse of a blob only the image keeps.
+    /// If the image exists and cannot be read this fails (it never answers "no holder" for an image
+    /// it could not read, which would let a caller overwrite the blob under a new key). The caller
+    /// holds the writer lock.
+    pub(crate) fn image_holder(
+        &self,
+        storage_id: &str,
+    ) -> Result<Option<sync_materialize::Holder>, sync_materialize::MaterializeError> {
+        let base = base_image::base_image_path(&self.path);
+        if !base.exists() {
+            return Ok(None);
+        }
+        let image = self
+            .key
+            .open_image(&base, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        sync_materialize::image_holder_of(&image, storage_id)
+    }
+
+    /// Link an imported attachment to a domain entity (many-to-many), bumping its reference count,
+    /// by issuing `LinkAttachment` (class 1).
     ///
     /// # Errors
-    /// [`DbError`] if the worker is unavailable or the write fails.
+    /// [`DbError`] if the worker is unavailable or the write fails; the command's refusal when the
+    /// attachment or the entity does not exist or the entity kind cannot carry one.
     pub fn link_attachment(
         &self,
         attachment_id: core_ledger::AttachmentId,
         entity_kind: &str,
         entity_id: uuid::Uuid,
     ) -> Result<(), DbError> {
-        let mut guard = self.lock();
-        if guard.state != WorkerState::Healthy {
-            return Err(DbError::WorkerUnavailable(guard.state));
-        }
-        let tx = guard.conn.transaction()?;
-        attachments::insert_link(&tx, attachment_id, entity_kind, entity_id)?;
-        attachments::adjust_ref_count(&tx, attachment_id, 1)?;
-        tx.commit()?;
+        self.dispatch(
+            connectors::local_meta(ActorType::User, "user"),
+            WriteCommand::LinkAttachment {
+                attachment_id,
+                entity_kind: entity_kind.to_owned(),
+                entity_id,
+            },
+        )?;
         Ok(())
     }
 
@@ -3645,10 +3841,27 @@ impl DbWorker {
         Ok(vault_crypto::decrypt_blob(&content_key, &blob)?)
     }
 
-    /// Remove one link from a domain entity to an attachment. When the **last**
-    /// link is removed the attachment is crypto-shredded: the metadata row (its
-    /// wrapped content key) is deleted, and the file is unlinked once no other row or
-    /// staging, no base image and no swap or rebase still names it (two attachments
+    /// The plaintext of attachment `attachment_id` for a producer sealing its artifact: from the live
+    /// row, or from the retained `attachment_staging` row when the row is gone
+    /// ([`attachments::crypto_fields_retained`]). In memory only, like
+    /// [`read_attachment_bytes`](Self::read_attachment_bytes).
+    pub(crate) fn read_attachment_bytes_retained(
+        &self,
+        attachment_id: core_ledger::AttachmentId,
+    ) -> Result<Vec<u8>, DbError> {
+        let dek = self.dek()?;
+        let dir = attachments::blobs_dir(&self.path);
+        let (fields, _) = attachments::crypto_fields_retained(&self.read_connection()?, attachment_id)?
+            .ok_or(DbError::AttachmentNotFound)?;
+        let content_key = vault_crypto::unwrap_content_key(dek, &fields.wrapped)?;
+        let blob = attachments::read_blob(&dir, &fields.storage_id, fields.content_nonce)?;
+        Ok(vault_crypto::decrypt_blob(&content_key, &blob)?)
+    }
+
+    /// Remove one link from a domain entity to an attachment, by issuing `UnlinkAttachment`. When
+    /// the **last** link is removed the attachment is crypto-shredded: the metadata row (its wrapped
+    /// content key) is deleted by the command, and the file is unlinked after the commit once no
+    /// other row or staging, no base image and no swap or rebase still names it (two attachments
     /// may share one blob, AC9: it is unreadable only when the last name is gone).
     ///
     /// # Errors
@@ -3660,26 +3873,37 @@ impl DbWorker {
         entity_id: uuid::Uuid,
     ) -> Result<(), DbError> {
         let dir = attachments::blobs_dir(&self.path);
-        let mut guard = self.lock();
-        if guard.state != WorkerState::Healthy {
-            return Err(DbError::WorkerUnavailable(guard.state));
-        }
-        let tx = guard.conn.transaction()?;
-        let removed = attachments::delete_link(&tx, attachment_id, entity_kind, entity_id)?;
-        let shredded_storage_id =
-            if removed > 0 && attachments::adjust_ref_count(&tx, attachment_id, -1)? == 0 {
-                attachments::take_storage_id_and_delete(&tx, attachment_id)?
-            } else {
-                None
-            };
-        tx.commit()?;
-        // After the row (and its wrapped key) is gone the blob is already
-        // undecryptable; unlink the ciphertext best-effort.
-        // The blob goes with the last row or staging that names it (and only if no swap, rebase or
-        // base image keeps it): checked after the commit, under the writer lock.
-        if let Some(storage_id) = shredded_storage_id {
-            let keep = self.blob_keep()?;
-            attachments::remove_if_unnamed(&dir, &guard.conn, &keep, &storage_id)?;
+        let storage_id: Option<String> = {
+            let guard = self.lock();
+            if guard.state != WorkerState::Healthy {
+                return Err(DbError::WorkerUnavailable(guard.state));
+            }
+            guard
+                .conn
+                .query_row(
+                    "SELECT storage_id FROM attachments WHERE id = ?1",
+                    params![attachment_id.as_uuid()],
+                    |r| r.get(0),
+                )
+                .optional()?
+        };
+        self.dispatch(
+            connectors::local_meta(ActorType::User, "user"),
+            WriteCommand::UnlinkAttachment {
+                attachment_id,
+                entity_kind: entity_kind.to_owned(),
+                entity_id,
+            },
+        )?;
+        // After the row (and its wrapped key) is gone the blob is already undecryptable; unlink the
+        // ciphertext once no other row, staging or base image names it, checked after the commit and
+        // under the writer lock.
+        if let Some(storage_id) = storage_id {
+            let guard = self.lock();
+            if !attachments::row_exists(&guard.conn, attachment_id)? {
+                let keep = self.blob_keep()?;
+                attachments::remove_if_unnamed(&dir, &guard.conn, &keep, &storage_id)?;
+            }
         }
         Ok(())
     }
@@ -8713,6 +8937,29 @@ fn apply_command(
         WriteCommand::SetUserSetting { key, value } => {
             apply::settings_cmds::apply_set_user_setting(&tx, meta, key, value)?
         }
+        WriteCommand::CreateAttachment {
+            attachment_id,
+            original_filename,
+            mime_type,
+            plaintext_size,
+        } => apply::attachment_cmds::apply_create(
+            &tx,
+            meta,
+            *attachment_id,
+            original_filename.as_deref(),
+            mime_type.as_deref(),
+            *plaintext_size,
+        )?,
+        WriteCommand::LinkAttachment {
+            attachment_id,
+            entity_kind,
+            entity_id,
+        } => apply::attachment_cmds::apply_link(&tx, meta, *attachment_id, entity_kind, *entity_id)?,
+        WriteCommand::UnlinkAttachment {
+            attachment_id,
+            entity_kind,
+            entity_id,
+        } => apply::attachment_cmds::apply_unlink(&tx, *attachment_id, entity_kind, *entity_id)?,
         WriteCommand::RaiseRestoreQuestion { file_fingerprint } => {
             apply::restore_question::apply_raise(&tx, meta, &ids, file_fingerprint)?
         }
@@ -8816,6 +9063,10 @@ fn apply_command(
         | WriteCommand::DismissRestore { .. }
         | WriteCommand::ClaimImportAnyway { .. } => "import_dispositions",
         WriteCommand::RepointImportIdentities { .. } => "import_identities",
+        WriteCommand::CreateAttachment { .. } => "attachments",
+        WriteCommand::LinkAttachment { .. } | WriteCommand::UnlinkAttachment { .. } => {
+            "attachment_links"
+        }
         WriteCommand::CreateRecurringTransfer { .. }
         | WriteCommand::DeleteRecurringTransfer(_)
         | WriteCommand::ReinstateRecurringTransfer(_) => "recurring_transfers",

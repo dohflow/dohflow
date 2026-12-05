@@ -783,6 +783,118 @@ impl OverlayReport {
 }
 
 impl Scratch<'_> {
+    /// Carry the live vault's attachment staging into the scratch vault, **before**
+    /// [`Scratch::apply_pulled`] (`personal-cfo-5ymg8.6`, B2): the `attachment_staging` rows, and the
+    /// staged crypto fields of `sync_artifacts`, taken from `image`, the capture the plan was read
+    /// from. A scratch vault is the base image, so a CreateAttachment that applies on it, a pulled
+    /// one whose artifact was materialized after the base was taken, or this device's own replayed
+    /// one, would otherwise find no fields and stop with `ArtifactMissing`. Rows are carried byte for
+    /// byte and keyed: a row the scratch vault holds is left, a staged field it lacks is set. Each
+    /// carried key then counts as base-inherited, so the overlay drops it and puts the live vault's
+    /// row back, and the pulled-effect registry settles it again.
+    ///
+    /// Returns how many rows were inserted or had staged fields set.
+    ///
+    /// # Errors
+    /// [`RebaseError::Db`].
+    pub fn carry_attachment_staging(&mut self, image: &Preservation) -> Result<usize, RebaseError> {
+        let mut carried: Vec<(&'static str, Vec<Value>)> = Vec::new();
+        {
+            let guard = self.worker.lock();
+            let tx = guard.conn.unchecked_transaction()?;
+            for (spec, table) in OVERLAID.iter().zip(&image.tables) {
+                if spec.table != "attachment_staging" && spec.table != "sync_artifacts" {
+                    continue;
+                }
+                let staged_columns: Vec<usize> = table
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.starts_with("staged_"))
+                    .map(|(i, _)| i)
+                    .collect();
+                let staged_marker = table.column("staged_storage_id");
+                let insert = format!(
+                    "INSERT INTO {} ({}) VALUES ({})",
+                    quote(spec.table),
+                    table
+                        .columns
+                        .iter()
+                        .map(|c| quote(c))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    (1..=table.columns.len())
+                        .map(|i| format!("?{i}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                for row in &table.rows {
+                    // A sync_artifacts row is carried only for the staging it holds.
+                    if spec.table == "sync_artifacts"
+                        && staged_marker.is_none_or(|i| matches!(row[i], Value::Null))
+                    {
+                        continue;
+                    }
+                    let key = table.key_of(row);
+                    match row_by_key(&tx, table, &key)? {
+                        None => {
+                            tx.execute(&insert, params_from_iter(row.iter()))?;
+                            carried.push((spec.table, key));
+                        }
+                        Some(existing) if spec.table == "sync_artifacts" => {
+                            // The scratch row is the base's: the staged fields are what it lacks.
+                            let lacks = staged_marker
+                                .is_some_and(|i| matches!(existing[i], Value::Null));
+                            if lacks {
+                                let set = staged_columns
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(n, &i)| format!("{} = ?{}", quote(&table.columns[i]), n + 1))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let predicate = table
+                                    .pk
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(n, &i)| {
+                                        format!(
+                                            "{} = ?{}",
+                                            quote(&table.columns[i]),
+                                            staged_columns.len() + n + 1
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(" AND ");
+                                let values = staged_columns
+                                    .iter()
+                                    .map(|&i| row[i].clone())
+                                    .chain(key.iter().cloned());
+                                tx.execute(
+                                    &format!(
+                                        "UPDATE {} SET {set} WHERE {predicate}",
+                                        quote(spec.table)
+                                    ),
+                                    params_from_iter(values),
+                                )?;
+                                carried.push((spec.table, key));
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            tx.commit()?;
+        }
+        let count = carried.len();
+        for (table, key) in carried {
+            let keys = self.inherited.entry(table).or_default();
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        Ok(count)
+    }
+
     /// Carry the live vault's stable class-3 state onto the rebuilt scratch vault, once, after
     /// [`Scratch::rebase_local`]. The whole overlay is one transaction: if any reference does not
     /// hold, nothing is written and the typed [`RebaseError::BlockedLocalState`] names why.

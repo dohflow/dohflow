@@ -4217,11 +4217,15 @@ impl Kernel {
         mime_type: Option<&str>,
         original_filename: Option<&str>,
     ) -> Result<AttachmentMeta, KernelError> {
-        let id = self
-            .worker
-            .import_attachment(bytes, mime_type, original_filename)?;
-        self.worker
-            .link_attachment(id, "transaction", transaction_id.as_uuid())?;
+        // One user action: the Create and the Link share a correlation group, so a rebase replays
+        // or queues them together (ADR 0074 Addendum L).
+        let id = self.worker.attach_document(
+            bytes,
+            mime_type,
+            original_filename,
+            "transaction",
+            transaction_id.as_uuid(),
+        )?;
         self.worker
             .attachments_for("transaction", transaction_id.as_uuid())?
             .into_iter()

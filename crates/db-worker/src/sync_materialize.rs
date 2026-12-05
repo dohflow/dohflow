@@ -46,12 +46,6 @@ pub enum MaterializeError {
     /// staging are left as they are.
     #[error("the blob this device already stores for these bytes does not match them")]
     BlobConflict,
-    /// A file with the name these bytes get is named only by the base image (the rollback target of a
-    /// rebase): a row deleted here since the base was taken. It is not an orphan to overwrite under a
-    /// new content key, which would leave the base's row unreadable after a rollback. A local fault,
-    /// nothing is written; reusing it under the base's own crypto fields is 5ymg8.6's to build.
-    #[error("the blob for these bytes is kept for the base image")]
-    BlobInBaseImage,
     /// A row or staging names the blob these bytes get, and the file is not there. A local fault;
     /// nothing is written (a blob is written once, under its holder's key, and never re-encrypted).
     #[error("the blob this device already stores for these bytes is missing")]
@@ -94,9 +88,10 @@ impl From<rusqlite::Error> for MaterializeError {
     }
 }
 
-/// The crypto fields of the blob another holder (an `attachments` row, lowest id first, else another
-/// artifact's staging) already stores under a storage id.
-struct Holder {
+/// The crypto fields of the blob another holder already stores under a storage id: an `attachments`
+/// row (lowest id first), else an `attachment_staging` row, else another artifact's staging, else a
+/// row or staging of the base image (the rollback target of a rebase), read-only.
+pub(crate) struct Holder {
     wrapped_content_key: Vec<u8>,
     content_key_nonce: Vec<u8>,
     content_nonce: Vec<u8>,
@@ -105,7 +100,7 @@ struct Holder {
 
 type HolderRow = (Vec<u8>, Vec<u8>, Vec<u8>, String);
 
-fn holder_of(
+pub(crate) fn holder_of(
     conn: &rusqlite::Connection,
     storage_id: &str,
     key_epoch: u64,
@@ -122,6 +117,18 @@ fn holder_of(
             row,
         )
         .optional()?;
+    let found = match found {
+        Some(found) => Some(found),
+        None => conn
+            .query_row(
+                "SELECT wrapped_content_key, content_key_nonce, content_nonce, content_alg
+                   FROM attachment_staging WHERE storage_id = ?1
+                  ORDER BY attachment_id LIMIT 1",
+                params![storage_id],
+                row,
+            )
+            .optional()?,
+    };
     let found = match found {
         Some(found) => Some(found),
         None => conn
@@ -150,9 +157,89 @@ fn holder_of(
     ))
 }
 
+/// The holder of `storage_id` in the base image `image`, opened read-only: the crypto fields of the
+/// row (lowest id first) or staging that names it, so a blob only the image names can be reused under
+/// the image's own key and a rollback to the image still reads it. A table the image predates is
+/// absent.
+pub(crate) fn image_holder_of(
+    image: &rusqlite::Connection,
+    storage_id: &str,
+) -> Result<Option<Holder>, MaterializeError> {
+    let has = |table: &str| -> rusqlite::Result<bool> {
+        image.query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |r| r.get(0),
+        )
+    };
+    let row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<HolderRow> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    };
+    let mut found: Option<HolderRow> = None;
+    if has("attachments")? {
+        found = image
+            .query_row(
+                "SELECT wrapped_content_key, content_key_nonce, content_nonce, content_alg
+                   FROM attachments WHERE storage_id = ?1 ORDER BY id LIMIT 1",
+                params![storage_id],
+                row,
+            )
+            .optional()?;
+    }
+    if found.is_none() && has("attachment_staging")? {
+        found = image
+            .query_row(
+                "SELECT wrapped_content_key, content_key_nonce, content_nonce, content_alg
+                   FROM attachment_staging WHERE storage_id = ?1
+                  ORDER BY attachment_id LIMIT 1",
+                params![storage_id],
+                row,
+            )
+            .optional()?;
+    }
+    if found.is_none() && has("sync_artifacts")? {
+        found = image
+            .query_row(
+                "SELECT staged_wrapped_content_key, staged_content_key_nonce, staged_content_nonce,
+                        staged_content_alg
+                   FROM sync_artifacts WHERE staged_storage_id = ?1
+                  ORDER BY key_epoch, sync_artifact_id LIMIT 1",
+                params![storage_id],
+                row,
+            )
+            .optional()?;
+    }
+    Ok(found.map(
+        |(wrapped_content_key, content_key_nonce, content_nonce, content_alg)| Holder {
+            wrapped_content_key,
+            content_key_nonce,
+            content_nonce,
+            content_alg,
+        },
+    ))
+}
+
 impl Holder {
+    /// The staged fields of a copy of this holder's blob.
+    pub(crate) fn staged_copy(
+        self,
+        storage_id: &str,
+        plaintext_size: u64,
+        mime_type: Option<String>,
+    ) -> StagedAttachment {
+        StagedAttachment {
+            storage_id: storage_id.to_owned(),
+            wrapped_content_key: self.wrapped_content_key,
+            content_key_nonce: self.content_key_nonce,
+            content_nonce: self.content_nonce,
+            content_alg: self.content_alg,
+            plaintext_size,
+            mime_type,
+        }
+    }
+
     /// The blob under `storage_id` exists and decrypts, under this holder's key, to `plaintext`.
-    fn check_blob(
+    pub(crate) fn check_blob(
         &self,
         dek: &vault_crypto::Dek,
         dir: &std::path::Path,
@@ -269,33 +356,27 @@ impl DbWorker {
         // the same bytes. Reuse it, never overwrite it: check it, then stage a copy of its crypto
         // fields (the one blob is encrypted under the holder's key), all under this one hold of the
         // writer lock so an unlink cannot remove the holder between the check and the staging.
-        if let Some(holder) = holder_of(&guard.conn, storage_id.as_str(), key_epoch, &artifact_id)?
-        {
+        let holder = match holder_of(&guard.conn, storage_id.as_str(), key_epoch, &artifact_id)? {
+            Some(holder) => Some(holder),
+            // A file named only by the base image (a row deleted here since the base was taken, and
+            // no staging kept for it) is reused under the base row's own key, never overwritten
+            // under a new one: a rollback to the base must still read it (AC9, R3).
+            None if dir.join(storage_id.as_str()).exists() => self.image_holder(storage_id.as_str())?,
+            None => None,
+        };
+        if let Some(holder) = holder {
             holder.check_blob(dek, &dir, storage_id.as_str(), plaintext.blob)?;
-            let staged = StagedAttachment {
-                storage_id: storage_id.as_str().to_owned(),
-                wrapped_content_key: holder.wrapped_content_key,
-                content_key_nonce: holder.content_key_nonce,
-                content_nonce: holder.content_nonce,
-                content_alg: holder.content_alg,
-                plaintext_size: plaintext.blob.len() as u64,
-                mime_type,
-            };
+            let staged =
+                holder.staged_copy(storage_id.as_str(), plaintext.blob.len() as u64, mime_type);
             let tx = guard.conn.transaction()?;
             record(&tx, &mapping, Some(&staged))?;
             tx.commit()?;
             return Ok(());
         }
 
-        // Nothing references a blob under this name (a row or another artifact's staging was reused
-        // above, and this artifact's own was handled), so a file here is an orphan of an attempt
-        // that died before its mapping was recorded: it is replaced. (A file only the base image
-        // names is not told apart here: that is unreachable until a rebase can restore a row, 5ymg8.6.)
-        if dir.join(storage_id.as_str()).exists()
-            && self.blob_keep()?.image.contains(storage_id.as_str())
-        {
-            return Err(MaterializeError::BlobInBaseImage);
-        }
+        // Nothing references a blob under this name (a row, a staging or the base image was reused
+        // above, and this artifact's own was handled), so a file here is an orphan of an attempt that
+        // died before its mapping was recorded: it is replaced.
         attachments::write_blob(&dir, &storage_id, &local.blob.ciphertext)?;
         let staged = StagedAttachment {
             storage_id: storage_id.as_str().to_owned(),
