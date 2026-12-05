@@ -15,9 +15,10 @@
 //!   "signed out", so a locked Keychain is not mistaken for a sign-out.
 //! - An unsigned or development build (no keychain entitlement) is refused BEFORE a link is begun:
 //!   [`SessionStore::ready_for_sign_in`].
-//! - Sign-out order is fixed: the service call, then the local delete whatever the call returned,
-//!   then the in-memory session is dropped (its bytes zeroed). An offline sign-out still signs out
-//!   locally.
+//! - Sign-out order is fixed (personal-cfo-2bxkg.6, sign-out order): the local half first (the Keychain delete and the
+//!   in-memory session dropped, its bytes zeroed: [`SessionStore::sign_out_locally`]), then the
+//!   service call ([`LocalSignOut::revoke`]), so a caller can hold a lock for the first and not
+//!   the second. An offline sign-out still signs out locally.
 //! - Nothing here logs, and no error, `Debug` or report carries a token: problems are a fixed
 //!   vocabulary ([`StorageProblem`]) and a platform status number.
 
@@ -25,7 +26,7 @@ use platform_traits::{
     AccessPolicy, AuthPrompt, SecretError, SecretKey, SecretStore, SecretValue, UnavailableReason,
 };
 
-use crate::client::PlatformClient;
+use crate::client::{CallError, PlatformClient};
 use crate::secret::Secret;
 use crate::transport::Transport;
 use crate::wire::Collected;
@@ -126,12 +127,16 @@ pub struct PendingRevoke {
 impl PendingRevoke {
     /// Sends the sign-out again (`POST /v1/auth/sign-out`, this token as the Bearer, no body).
     ///
+    /// A 401 is a success here: the service no longer honors this token, so there is nothing left
+    /// to revoke and a retry loop must not run forever on it.
+    ///
     /// # Errors
     /// Gives the handle back when the call fails again (offline, a server error), so the caller
-    /// can keep it and try later. On success the handle is consumed and its token zeroed.
+    /// can keep it and try later. On success, or on a 401, the handle is consumed and its token
+    /// zeroed.
     pub fn retry<T: Transport>(self, client: &PlatformClient<T>) -> Result<(), Self> {
         match client.sign_out(&self.token) {
-            Ok(()) => Ok(()),
+            Ok(()) | Err(CallError::Unauthorized) => Ok(()),
             Err(_) => Err(self),
         }
     }
@@ -290,19 +295,52 @@ impl<S: SecretStore> SessionStore<S> {
         }
     }
 
-    /// Signs out, in this order: the service call (when a token is known), the Keychain delete
-    /// whatever that call returned, then the in-memory session is dropped. With no `session` in
-    /// memory the token is read from the Keychain.
+    /// The LOCAL half of a sign-out: with no `session` in memory the token is read from the
+    /// Keychain, then the Keychain item is deleted whatever happened, and the in-memory session is
+    /// dropped. Nothing is sent. The returned [`LocalSignOut`] carries the token for the service
+    /// call ([`LocalSignOut::revoke`]), which a caller can make later and without holding a lock.
+    ///
+    /// The delete comes FIRST on purpose. The Keychain has one fixed item, so a delete that ran
+    /// after a slow service call could remove the item of a newer sign-in made meanwhile. Done
+    /// before the call, the local state is settled while the caller still holds its lock, and the
+    /// call that follows touches nothing local.
+    pub fn sign_out_locally(&self, session: Option<ActiveSession>) -> LocalSignOut {
+        let token = match &session {
+            Some(active) => Some(Secret::new(active.token().expose().to_owned())),
+            None => self.read().ok().flatten(),
+        };
+        let local_deleted = self.store.delete_secret(&self.key).is_ok();
+        drop(session);
+        LocalSignOut {
+            token,
+            local_deleted,
+        }
+    }
+
+    /// Signs out in one go: [`SessionStore::sign_out_locally`], then the service call. A caller
+    /// that holds a lock should use the two halves and release the lock between them.
     pub fn sign_out<T: Transport>(
         &self,
         client: &PlatformClient<T>,
         session: Option<ActiveSession>,
     ) -> SignOutReport {
-        let token = match &session {
-            Some(active) => Some(Secret::new(active.token().expose().to_owned())),
-            None => self.read().ok().flatten(),
-        };
-        let server = match &token {
+        self.sign_out_locally(session).revoke(client)
+    }
+}
+
+/// A sign-out whose local half is done: the Keychain item is deleted and the in-memory session is
+/// gone. What is left is telling the service, which needs the token and nothing local.
+#[must_use = "dropping this skips telling the service to revoke the session"]
+pub struct LocalSignOut {
+    token: Option<Secret>,
+    local_deleted: bool,
+}
+
+impl LocalSignOut {
+    /// Sends the sign-out (`POST /v1/auth/sign-out`, the token as the Bearer, no body) when a token
+    /// is known, and reports both halves. The token is zeroed when this returns.
+    pub fn revoke<T: Transport>(self, client: &PlatformClient<T>) -> SignOutReport {
+        let server = match &self.token {
             Some(token) => {
                 if client.sign_out(token).is_ok() {
                     ServerSignOut::Revoked
@@ -312,13 +350,16 @@ impl<S: SecretStore> SessionStore<S> {
             }
             None => ServerSignOut::NoToken,
         };
-        let local_deleted = self.store.delete_secret(&self.key).is_ok();
-        drop(token);
-        drop(session);
         SignOutReport {
             server,
-            local_deleted,
+            local_deleted: self.local_deleted,
         }
+    }
+}
+
+impl std::fmt::Debug for LocalSignOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LocalSignOut { .. }")
     }
 }
 

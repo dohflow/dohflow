@@ -477,6 +477,26 @@ fn a_retry_sends_the_same_bearer_with_no_body_and_a_success_consumes_the_handle(
 }
 
 #[test]
+fn a_retry_answered_401_is_done_the_service_no_longer_honors_the_token() {
+    let unauthorized = Ok(Response {
+        status: 401,
+        retry_after_secs: None,
+        body: br#"{"error":{"code":"Unauthorized","message":"m"}}"#.to_vec(),
+    });
+    let r = rig(vec![Err(TransportError("connect")), unauthorized]);
+    r.faults.lock().unwrap().store = Some(SecretError::Platform { code: -1 });
+    let failure = r
+        .sessions
+        .finish_sign_in(&r.client, collected(TOKEN))
+        .unwrap_err();
+    let pending = failure.pending_revoke.unwrap();
+    pending
+        .retry(&r.client)
+        .expect("a dead token needs no revoke, so the handle is consumed");
+    assert_eq!(r.seen.borrow().len(), 2, "one failed revoke and one retry");
+}
+
+#[test]
 fn a_retry_that_fails_gives_the_handle_back_and_the_keychain_is_never_written() {
     let r = rig(vec![
         Err(TransportError("connect")),
@@ -576,7 +596,7 @@ fn signed_in(r: &Rig) -> ActiveSession {
 }
 
 #[test]
-fn signout_online_posts_then_deletes_then_the_session_is_gone() {
+fn signout_online_deletes_then_posts_and_the_session_is_gone() {
     let r = rig(vec![signed_out_ok()]);
     let active = signed_in(&r);
     let report = r.sessions.sign_out(&r.client, Some(active));
@@ -585,10 +605,10 @@ fn signout_online_posts_then_deletes_then_the_session_is_gone() {
     assert_eq!(
         r.log.lock().unwrap().clone(),
         vec![
-            "service: POST sign-out".to_owned(),
-            "keychain: delete".to_owned()
+            "keychain: delete".to_owned(),
+            "service: POST sign-out".to_owned()
         ],
-        "the service call comes first, then the Keychain delete"
+        "the Keychain delete comes first (sign-out order), then the service call"
     );
     let seen = r.seen.borrow().clone();
     assert_eq!(
@@ -596,6 +616,44 @@ fn signout_online_posts_then_deletes_then_the_session_is_gone() {
         Some(&*format!("Bearer {TOKEN}"))
     );
     assert!(matches!(r.sessions.load(), Loaded::SignedOut));
+}
+
+#[test]
+fn the_local_half_sends_nothing_and_the_revoke_after_it_uses_the_old_token_and_touches_nothing_local(
+) {
+    let r = rig(vec![signed_out_ok()]);
+    let active = signed_in(&r);
+    let local = r.sessions.sign_out_locally(Some(active));
+    assert!(
+        r.seen.borrow().is_empty(),
+        "the local half sends nothing to the service"
+    );
+    assert_eq!(
+        r.log.lock().unwrap().clone(),
+        vec!["keychain: delete".to_owned()]
+    );
+    assert!(matches!(r.sessions.load(), Loaded::SignedOut));
+    // A sign-in stored while the revoke is still to be made...
+    r.sessions
+        .save(&Secret::new("a-newer-session".to_owned()))
+        .unwrap();
+    r.log.lock().unwrap().clear();
+    let report = local.revoke(&r.client);
+    // ...is left alone by it: the revoke is the old token's, and it touches no Keychain item.
+    assert_eq!(report.server, ServerSignOut::Revoked);
+    assert!(report.local_deleted);
+    assert_eq!(
+        r.seen.borrow()[0].authorization.as_deref(),
+        Some(&*format!("Bearer {TOKEN}"))
+    );
+    assert_eq!(
+        r.log.lock().unwrap().clone(),
+        vec!["service: POST sign-out".to_owned()]
+    );
+    match r.sessions.load() {
+        Loaded::Session(token) => assert_eq!(token.expose(), "a-newer-session"),
+        other => panic!("the newer session must survive the old revoke: {other:?}"),
+    }
 }
 
 #[test]
@@ -612,8 +670,8 @@ fn signout_offline_still_signs_out_locally() {
         assert_eq!(
             r.log.lock().unwrap().clone(),
             vec![
-                "service: POST sign-out".to_owned(),
-                "keychain: delete".to_owned()
+                "keychain: delete".to_owned(),
+                "service: POST sign-out".to_owned()
             ]
         );
         assert!(matches!(r.sessions.load(), Loaded::SignedOut));
@@ -621,7 +679,7 @@ fn signout_offline_still_signs_out_locally() {
 }
 
 #[test]
-fn a_failed_delete_is_reported_and_the_service_was_still_told_first() {
+fn a_failed_delete_is_reported_and_the_service_was_still_told() {
     let r = rig(vec![signed_out_ok()]);
     let active = signed_in(&r);
     r.faults.lock().unwrap().delete = Some(SecretError::Platform { code: -25244 });
