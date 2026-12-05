@@ -116,6 +116,11 @@ connector-core = { path = "../../../crates/connector-core" }
 # until its release flips the registry flag.
 lunchflow-adapter = { path = "../../../crates/connectors/lunchflow-adapter" }
 simplefin-adapter = { path = "../../../crates/connectors/simplefin-adapter" }
+# The DohFlow account-service client (personal-cfo-2bxkg.6, ADR 0066-A): the one place the app builds a
+# request to the account service. Used only by the named account modules (`src/account`,
+# `src/ipc/account_commands.rs`); no unlock path may name it (scripts/check-unlock-path-independence.py).
+# Its ureq/rustls stack is the one the connector adapters above already bring.
+platform-client = { path = "../../../crates/platform-client" }
 # Redacting tracing subscriber (personal-cfo-2vs): scrubs logs before any sink.
 observability = { path = "../../../crates/observability" }
 # App-layer log events (e.g. the best-effort daily forecast persist on open,

@@ -6,6 +6,7 @@
 //! binding exporter ([`export_bindings`] / the `export_bindings` binary).
 
 mod abandonable;
+mod account;
 pub mod backup_job;
 pub mod connector_attention;
 pub mod connector_refresh;
@@ -53,6 +54,13 @@ macro_rules! app_commands {
             ipc::commands::lock_vault,
             ipc::commands::change_password,
             ipc::commands::rotate_vault_key,
+            ipc::account_commands::dohflow_account_session,
+            ipc::account_commands::dohflow_account_status,
+            ipc::account_commands::dohflow_account_sign_in_begin,
+            ipc::account_commands::dohflow_account_sign_in_poll,
+            ipc::account_commands::dohflow_account_sign_in_stop,
+            ipc::account_commands::dohflow_account_sign_out,
+            ipc::account_commands::dohflow_account_devices,
             ipc::commands::touch_id_status,
             ipc::commands::touch_id_enable,
             ipc::commands::touch_id_disable,

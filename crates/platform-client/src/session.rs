@@ -25,7 +25,7 @@ use platform_traits::{
     AccessPolicy, AuthPrompt, SecretError, SecretKey, SecretStore, SecretValue, UnavailableReason,
 };
 
-use crate::client::PlatformClient;
+use crate::client::{CallError, PlatformClient};
 use crate::secret::Secret;
 use crate::transport::Transport;
 use crate::wire::Collected;
@@ -126,12 +126,16 @@ pub struct PendingRevoke {
 impl PendingRevoke {
     /// Sends the sign-out again (`POST /v1/auth/sign-out`, this token as the Bearer, no body).
     ///
+    /// A 401 is a success here: the service no longer honors this token, so there is nothing left
+    /// to revoke and a retry loop must not run forever on it.
+    ///
     /// # Errors
     /// Gives the handle back when the call fails again (offline, a server error), so the caller
-    /// can keep it and try later. On success the handle is consumed and its token zeroed.
+    /// can keep it and try later. On success, or on a 401, the handle is consumed and its token
+    /// zeroed.
     pub fn retry<T: Transport>(self, client: &PlatformClient<T>) -> Result<(), Self> {
         match client.sign_out(&self.token) {
-            Ok(()) => Ok(()),
+            Ok(()) | Err(CallError::Unauthorized) => Ok(()),
             Err(_) => Err(self),
         }
     }
