@@ -162,6 +162,13 @@ impl SignInFlow {
         self.poll_token.is_some() || self.code.is_some()
     }
 
+    /// The wait before the next poll, as the service last set it (clamped). It is the wait before
+    /// the FIRST poll right after [`SignInFlow::begin`].
+    #[must_use]
+    pub fn interval(&self) -> Duration {
+        Duration::from_millis(self.interval_ms)
+    }
+
     /// When the link expires, in Unix milliseconds.
     #[must_use]
     pub fn expires_at_ms(&self) -> u64 {
