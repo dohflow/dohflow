@@ -448,13 +448,42 @@ impl DbWorker {
                     .as_ref()
                     .map(|descriptor| (held, descriptor))
             });
-        let (id, metadata, fixity) = match earlier {
-            Some((held, descriptor)) => (
+        // A first seal at an address where a RECEIVED row already holds a digest is judged against
+        // that digest, from the row's STORED metadata and never the live rows': a different
+        // plaintext there would be published keystream reuse under a zero nonce (C.9). Only the batch
+        // path can reach this (an attachment mapped to a received row is refused earlier), so this is
+        // defense in depth.
+        let received = match earlier {
+            Some(_) => None,
+            None => {
+                let first = item.first_id.ok_or(ProduceError::AttachmentNotFound)?;
+                let conn = self
+                    .read_connection()
+                    .map_err(|e| ProduceError::Rows(e.into()))?;
+                sync_artifacts::lookup(&conn, key.key_epoch(), first.as_bytes())?
+                    .filter(|held| held.origin == Origin::Received)
+            }
+        };
+        let (id, metadata, fixity) = match (earlier, received.as_ref()) {
+            (Some((held, descriptor)), _) => (
                 ArtifactId::from_derived(held.mapping.artifact_id),
                 descriptor.logical_metadata.as_slice(),
                 Fixity::Expected(descriptor.transport_plaintext_sha256),
             ),
-            None => (
+            (None, Some(held)) => {
+                let id = ArtifactId::from_derived(held.mapping.artifact_id);
+                // A received row with no digest cannot prove it holds this plaintext: refuse.
+                let descriptor = held
+                    .descriptor
+                    .as_ref()
+                    .ok_or(ProduceError::ArtifactDescriptorChanged(id))?;
+                (
+                    id,
+                    descriptor.logical_metadata.as_slice(),
+                    Fixity::Expected(descriptor.transport_plaintext_sha256),
+                )
+            }
+            (None, None) => (
                 item.first_id.ok_or(ProduceError::AttachmentNotFound)?,
                 item.metadata.ok_or(ProduceError::AttachmentNotFound)?,
                 Fixity::First,

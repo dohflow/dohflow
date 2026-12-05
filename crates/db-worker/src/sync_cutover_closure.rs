@@ -387,11 +387,10 @@ impl DbWorker {
     /// This device's copy of an epoch-`e` artifact, **only if** it is the published plaintext (see the
     /// module comment). Any failure to build or judge a copy is "no local copy", never an error: the
     /// service's object is then the source. Nothing is sealed here.
-    fn local_copy(&self, old_key: &EpochKey, entry: &LiveEntry) -> Option<LocalCopy> {
+    fn local_copy(&self, old_epoch: u64, entry: &LiveEntry) -> Option<LocalCopy> {
         let conn = self.read_connection().ok()?;
         // (a) a row at (e, id) with the plaintext's descriptor; (b) it binds the closure's hash.
-        let stored =
-            sync_artifacts::lookup(&conn, old_key.key_epoch(), entry.id.as_bytes()).ok()??;
+        let stored = sync_artifacts::lookup(&conn, old_epoch, entry.id.as_bytes()).ok()??;
         let descriptor = stored.descriptor?;
         if stored.mapping.ciphertext_sha256 != entry.ciphertext_sha256 {
             return None;
@@ -479,7 +478,7 @@ impl DbWorker {
         // service. The device never fetches to learn this; it asks the service which it holds.
         let mut without_copy: Vec<&LiveEntry> = Vec::new();
         for entry in &entries {
-            if self.local_copy(old_key, entry).is_none() {
+            if self.local_copy(old_key.key_epoch(), entry).is_none() {
                 without_copy.push(entry);
             }
         }
@@ -534,7 +533,7 @@ impl DbWorker {
         let fetched;
         let local;
         let (kind, metadata, blob): (ArtifactKind, &[u8], &[u8]) =
-            if let Some(copy) = self.local_copy(old_key, entry) {
+            if let Some(copy) = self.local_copy(old_key.key_epoch(), entry) {
                 local = copy;
                 (local.kind, &local.metadata, &local.blob)
             } else {
