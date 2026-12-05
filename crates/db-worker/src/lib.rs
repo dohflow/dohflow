@@ -30,10 +30,10 @@ use std::time::Duration;
 use chrono::{DateTime, NaiveDate, Utc};
 pub use core_ledger::IssuedAt;
 use core_ledger::{
-    Account, AccountId, AccountKind, AccountSubtype, AttachmentId, BillContractId, CashTier, CategoryId,
-    IncomeSourceId, LedgerAccountId, LedgerTransaction, OperationId, Posting, RecurringEventId,
-    RecurringTransferId, SourceBatchId, SourceRecordId, SplitLineId, StagedTransactionId, TagId,
-    TransactionId,
+    Account, AccountId, AccountKind, AccountSubtype, AttachmentId, BillContractId, CashTier,
+    CategoryId, IncomeSourceId, LedgerAccountId, LedgerTransaction, OperationId, Posting,
+    RecurringEventId, RecurringTransferId, SourceBatchId, SourceRecordId, SplitLineId,
+    StagedTransactionId, TagId, TransactionId,
 };
 use core_money::{Currency, Money, MoneyError};
 use fs2::FileExt;
@@ -140,7 +140,7 @@ pub const CURRENT_SCHEMA_VERSION: i64 = migrations::CURRENT_VERSION;
 /// same write-set hash from the same command, which is what lets a replica verify a write set.
 /// It is bumped by hand, in the same change, whenever a change makes `apply` write something
 /// different for an unchanged payload; a mismatch tells a client to update before it continues.
-pub const ENGINE_VERSION: &str = "dohflow-engine-7";
+pub const ENGINE_VERSION: &str = "dohflow-engine-8";
 pub use forecast::{
     AccountAvailability, AccountHistoryView, AccountSeriesView, CapabilityUnlock, CardCycleView,
     CardStatementForecastView, CardStatementHistoryView, CashAvailability, CashFlowHistory,
@@ -1115,7 +1115,7 @@ pub enum WriteCommand {
         /// The media type, if the import supplied one.
         mime_type: Option<String>,
         /// The plaintext length in bytes.
-        plaintext_size: u64,
+        size_bytes: u64,
     },
     /// Link an attachment to a domain entity (`personal-cfo-5ymg8.6`): inserts the link and counts
     /// it in `ref_count`, in one transaction. Set-like: a link that is already there is a no-op. The
@@ -3649,7 +3649,7 @@ impl DbWorker {
                 attachment_id: id,
                 original_filename: original_filename.map(str::to_owned),
                 mime_type: mime_type.map(str::to_owned),
-                plaintext_size: bytes.len() as u64,
+                size_bytes: bytes.len() as u64,
             },
         );
         if let Err(error) = issued {
@@ -3851,8 +3851,9 @@ impl DbWorker {
     ) -> Result<Vec<u8>, DbError> {
         let dek = self.dek()?;
         let dir = attachments::blobs_dir(&self.path);
-        let (fields, _) = attachments::crypto_fields_retained(&self.read_connection()?, attachment_id)?
-            .ok_or(DbError::AttachmentNotFound)?;
+        let (fields, _) =
+            attachments::crypto_fields_retained(&self.read_connection()?, attachment_id)?
+                .ok_or(DbError::AttachmentNotFound)?;
         let content_key = vault_crypto::unwrap_content_key(dek, &fields.wrapped)?;
         let blob = attachments::read_blob(&dir, &fields.storage_id, fields.content_nonce)?;
         Ok(vault_crypto::decrypt_blob(&content_key, &blob)?)
@@ -8941,20 +8942,22 @@ fn apply_command(
             attachment_id,
             original_filename,
             mime_type,
-            plaintext_size,
+            size_bytes,
         } => apply::attachment_cmds::apply_create(
             &tx,
             meta,
             *attachment_id,
             original_filename.as_deref(),
             mime_type.as_deref(),
-            *plaintext_size,
+            *size_bytes,
         )?,
         WriteCommand::LinkAttachment {
             attachment_id,
             entity_kind,
             entity_id,
-        } => apply::attachment_cmds::apply_link(&tx, meta, *attachment_id, entity_kind, *entity_id)?,
+        } => {
+            apply::attachment_cmds::apply_link(&tx, meta, *attachment_id, entity_kind, *entity_id)?
+        }
         WriteCommand::UnlinkAttachment {
             attachment_id,
             entity_kind,

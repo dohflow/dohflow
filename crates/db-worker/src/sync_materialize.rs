@@ -361,7 +361,9 @@ impl DbWorker {
             // A file named only by the base image (a row deleted here since the base was taken, and
             // no staging kept for it) is reused under the base row's own key, never overwritten
             // under a new one: a rollback to the base must still read it (AC9, R3).
-            None if dir.join(storage_id.as_str()).exists() => self.image_holder(storage_id.as_str())?,
+            None if dir.join(storage_id.as_str()).exists() => {
+                self.image_holder(storage_id.as_str())?
+            }
             None => None,
         };
         if let Some(holder) = holder {

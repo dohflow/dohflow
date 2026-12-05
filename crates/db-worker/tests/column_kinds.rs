@@ -959,7 +959,7 @@ mod all_variants {
             nonempty += usize::from(run_checked(&worker, name, command, &mut exercised));
             checked += 1;
         }
-        assert_eq!(checked, 89, "every variant ran");
+        assert_eq!(checked, 92, "every variant ran");
         assert!(by_name.is_empty());
         assert!(
             nonempty >= 40,

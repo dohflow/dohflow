@@ -180,9 +180,9 @@ reference_validation = "none: item_id names a staged row that may no longer exis
 
 [[table]]
 table = "attachments"
-class = "4"
-owner_bead = "personal-cfo-bcj"
-note = "Current metadata writer is outside the command bus, so this is a class-4 candidate; ADR 0074 and SYNC-2 decide the promotion to class 1 while preserving the logical row. storage_id is not unique (spec 48): two rows may share one blob, which is owned by the set of rows and stagings naming it."
+class = "1"
+owner_bead = "personal-cfo-5ymg8.6"
+note = "Replicated through the command bus: CreateAttachment inserts the row, LinkAttachment and UnlinkAttachment count its links in ref_count, and the last unlink deletes it (the crypto-shred). The bytes are class 1b and travel as an artifact; the row's storage_id and key material are receiver-local, read at apply from this device's staging (attachment_staging for an attachment it imported, sync_artifacts for a peer's), so each device wraps the content key under its own DEK (ADR 0074 Addendum L). storage_id is not unique (spec 48): two rows may share one blob, which is owned by the set of rows and stagings naming it. created_at is the command's issued_at."
 canonical_fields = "id,plaintext_size,mime_type,original_filename,created_at"
 derived_fields = "content_alg,ref_count"
 receiver_local_fields = "storage_id,wrapped_content_key,content_key_nonce,content_nonce"
@@ -191,9 +191,9 @@ materialization_failure = "ArtifactMaterializationFailed before the link becomes
 
 [[table]]
 table = "attachment_links"
-class = "4"
-owner_bead = "personal-cfo-bcj"
-note = "Current link writer is outside the command bus, so this is a class-4 candidate; ADR 0074 and SYNC-2 decide the logical link routing."
+class = "1"
+owner_bead = "personal-cfo-5ymg8.6"
+note = "Replicated through the command bus: LinkAttachment inserts a link (set-like: a link already there is a no-op) and UnlinkAttachment removes it. A link names an attachment and one attachable entity, today a transaction; both must exist when the link applies. created_at is the command's issued_at."
 canonical_fields = "attachment_id,entity_kind,entity_id,created_at"
 derived_fields = ""
 receiver_local_fields = ""

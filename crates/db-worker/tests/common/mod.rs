@@ -69,6 +69,36 @@ pub fn sample_account() -> Account {
     )
 }
 
+/// A real, committed transaction (on a fresh account) and its id: `LinkAttachment` is refused for
+/// an id with no `ledger_transactions` row (`personal-cfo-5ymg8.6`), so a test that links an
+/// attachment plants one first.
+pub fn plant_transaction(worker: &DbWorker) -> Uuid {
+    let account = sample_account();
+    let account_id = account.id();
+    worker
+        .dispatch(
+            meta(),
+            WriteCommand::CreateAccount {
+                account: Box::new(account),
+                opening_balance: None,
+            },
+        )
+        .unwrap();
+    let transaction_id = TransactionId::new();
+    worker
+        .dispatch(
+            meta(),
+            WriteCommand::RecordTransaction {
+                transaction_id,
+                account_id,
+                amount: Money::new(-1_000, Currency::Usd),
+                occurred_at: chrono::DateTime::from_timestamp(1_760_000_000, 0).unwrap(),
+            },
+        )
+        .unwrap();
+    transaction_id.as_uuid()
+}
+
 pub fn create_account_cmd() -> WriteCommand {
     WriteCommand::CreateAccount {
         account: Box::new(sample_account()),

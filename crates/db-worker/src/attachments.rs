@@ -443,7 +443,10 @@ pub(crate) fn take_applied_staging(
         })?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
-    tx.execute("DELETE FROM attachment_staging WHERE create_applied = 1", [])?;
+    tx.execute(
+        "DELETE FROM attachment_staging WHERE create_applied = 1",
+        [],
+    )?;
     tx.commit()?;
     Ok(rows)
 }

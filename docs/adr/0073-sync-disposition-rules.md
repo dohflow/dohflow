@@ -311,6 +311,9 @@ receives semantic auto-merge treatment.
 | `DismissRestore` | Base-dependent | auto iff the question is pending at the carried generation, else an auto no-op; ADR 0074 Addendum J item 9 settles every race by the generation rule (Addendum M) |
 | `ClaimImportAnyway` | Base-dependent | auto iff the question is pending at the carried generation, else an auto no-op; ADR 0074 Addendum J item 9 settles every race by the generation rule (Addendum M) |
 | `RepointImportIdentities` | Base-dependent | auto after re-evaluation; apply checks every condition against the base and an identity on an active transaction is not touched (Addendum M) |
+| `CreateAttachment` | Create | auto: a row with this id and the same fields is a redelivery and a no-op, other fields are `PayloadInvalid`, and bytes this device has not received yet are an infrastructure retry that never queues (Addendum P) |
+| `LinkAttachment` | Set | auto; set-like, a link already there is a no-op; `ReferenceMissing` (queue-edit) when the attachment or the entity is gone (Addendum P) |
+| `UnlinkAttachment` | Toggle | auto; removes the link and the attachment with its last link, and a link that is not there is a no-op (Addendum P) |
 
 ## Consequences
 
@@ -808,3 +811,32 @@ history would evaluate it against a read model that does not hold the item and r
 **Engine-version rule.** The retired variants' write set no longer contains a journal row, which changes what
 a logged payload does to the captured write set, so the engine moves to `dohflow-engine-7`
 (vault-format C.13).
+
+## Addendum P — The attachment commands (2026-12-05, `personal-cfo-5ymg8.6`, slice B)
+
+Three commands are added at version 1: `CreateAttachment`, `LinkAttachment` and `UnlinkAttachment`
+(`attachments` and `attachment_links` become class 1, ADR 0074 Addendum L). That makes **Create 16**,
+**Set 32** and **Toggle 24**, and 92 appendix rows (**Base-dependent 13**, **Reshape first 3** and
+**Never ships 4** unchanged). The counts of the original text above are not edited: this addendum carries
+the current ones.
+
+**Disposition: Create, Set, Toggle, never queue-choose except on a lost reference.**
+`CreateAttachment` carries the attachment id (minted by the origin), the file name, the media type and the
+plaintext length; the storage id and key material are receiver-local and never in the payload. A row with
+the command's id and the same canonical fields is a redelivery and a no-op (never compared on the storage
+id, which a rekey or another device's wrap changes without changing the row); a row with the id and other
+fields, and staged bytes whose size or media type are not the payload's, are `PayloadInvalid`. Bytes this
+device has not received yet are `ArtifactMissing`, an infrastructure-side failure: a replica stops at the
+envelope and retries once the artifact arrives, and a rebase aborts and retries. It is never a verdict and
+never queued. `LinkAttachment` is **Set-like**: it inserts the link and counts it in `ref_count`, a link
+already there is a no-op, and an attachment or entity that a pulled command removed is `ReferenceMissing`
+and queues for the person to edit. The only attachable kind today is a transaction; a new kind is a
+deliberate addition to the engine's list and bumps the engine version. `UnlinkAttachment` is **Toggle**: the
+last link going removes the `attachments` row, which drops the wrapped key (the crypto-shred), and an
+unlink of a link that is not there is an applied no-op.
+
+**Rebase grouping.** The origin gives a create and its link one `correlation_id` and the link's
+`causation_id` is the create's, so a rebase queues or replays them together.
+
+**Engine-version rule.** The three commands are new variants, so the engine moves to `dohflow-engine-8`:
+every earlier command applies as before and the pin gains lines and moves none (vault-format C.13).

@@ -139,7 +139,11 @@ pub(crate) fn settle_after_overlay(tx: &Connection, id: AttachmentId) -> Result<
 /// Whether Sync is enabled on this vault: a `sync_base` row exists (`sync_state::applied_base_seq`).
 pub(crate) fn is_armed(conn: &Connection) -> Result<bool, DbError> {
     Ok(conn
-        .query_row("SELECT 1 FROM sync_base WHERE singleton = 1", [], |_| Ok(()))
+        .query_row(
+            "SELECT 1 FROM sync_base WHERE singleton = 1",
+            [],
+            |_| Ok(()),
+        )
         .optional()?
         .is_some())
 }

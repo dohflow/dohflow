@@ -2966,6 +2966,12 @@ impl From<DbError> for KernelError {
                 KernelError::Persistence("operation requires an unlocked raw vault key".into())
             }
             DbError::AttachmentNotFound => KernelError::Validation("attachment not found".into()),
+            // The attachment's bytes are not on this device yet (a peer's file still arriving).
+            // Infrastructure-side: the sync pipeline retries it; a person's own attach never
+            // reaches it because the bytes are staged first. Generic text, no key or path.
+            DbError::ArtifactMissing => KernelError::Persistence(
+                "an attachment's file has not arrived on this device yet".into(),
+            ),
             DbError::RekeyRefusedGenesisInFlight => KernelError::Validation(
                 "a key rotation cannot start while Sync is being enabled".into(),
             ),

@@ -2564,7 +2564,22 @@ mod overlay {
     /// [`world`], with `before_base` run on the live vault just before the base image is taken, so
     /// a test can put device-local state in the base's copy.
     fn world_with(before_base: impl FnOnce(&DbWorker)) -> World {
-        let (dir, live) = worker();
+        world_in(worker(), before_base)
+    }
+
+    /// [`world_with`] over a vault opened with a raw key, the mode an attachment needs (its blobs
+    /// are encrypted under the DEK, which a passphrase-mode test worker does not hold).
+    fn raw_key_worker() -> (TempDir, DbWorker) {
+        let dir = TempDir::new().unwrap();
+        let live = DbWorker::open_with_raw_key(
+            dir.path().join("test.vault"),
+            vault_crypto::generate_dek().unwrap(),
+        )
+        .unwrap();
+        (dir, live)
+    }
+
+    fn world_in((dir, live): (TempDir, DbWorker), before_base: impl FnOnce(&DbWorker)) -> World {
         let account = AccountId::new();
         live.dispatch(meta(), liquid_account_cmd(account, Currency::Usd, 50_000))
             .unwrap();
@@ -4554,5 +4569,105 @@ mod overlay {
             scratch.into_swap(),
             Err(RebaseError::NotReadyToSwap)
         ));
+    }
+
+    /// A world whose base carries a recorded transaction; the id of that transaction.
+    fn world_with_a_transaction() -> (World, Uuid) {
+        let transaction = std::cell::Cell::new(None);
+        let w = world_in(raw_key_worker(), |live| {
+            let account = AccountId::new();
+            live.dispatch(meta(), liquid_account_cmd(account, Currency::Usd, 0))
+                .unwrap();
+            let id = TransactionId::new();
+            live.dispatch(
+                meta(),
+                WriteCommand::RecordTransaction {
+                    transaction_id: id,
+                    account_id: account,
+                    amount: Money::new(-500, Currency::Usd),
+                    occurred_at: chrono::DateTime::from_timestamp(1_760_000_000, 0).unwrap(),
+                },
+            )
+            .unwrap();
+            transaction.set(Some(id.as_uuid()));
+        });
+        let id = transaction.get().expect("planted");
+        (w, id)
+    }
+
+    /// B2: an attachment attached on an armed device before a pull is replayed on the scratch vault,
+    /// which is the base image and holds no staging of its own: the carry puts the fields there
+    /// first, so the Create (and the Link it caused) apply, the staging is kept for the next replay,
+    /// and the live rows come back through the overlay. Without the carry the replay cannot run.
+    #[test]
+    fn a_rebase_replays_a_local_attach_from_the_carried_staging() {
+        let (w, transaction) = world_with_a_transaction();
+        let id = w
+            .live
+            .attach_document(
+                b"%PDF-1.4 rebased attachment",
+                None,
+                None,
+                "transaction",
+                transaction,
+            )
+            .unwrap();
+        let device_b = other_device(&w.live, &w.dir);
+        let sealed = seal(
+            device_b.worker(),
+            &meta(),
+            &rename(w.account, "From device B"),
+        );
+        let image = w.live.capture_preservation().unwrap();
+        assert_eq!(image.local().len(), 2, "a Create and a Link are unpushed");
+
+        // Without the carry the scratch vault has nothing to create the row from.
+        let mut bare = w
+            .live
+            .rollback_to(5, &w.dir.path().join("rebase").join("bare.db"))
+            .unwrap();
+        bare.apply_pulled(&[sealed.pulled(6)]).unwrap();
+        assert!(
+            bare.rebase_local(image.local()).is_err(),
+            "no staged fields: the replay stops"
+        );
+
+        let mut scratch = w.live.rollback_to(5, &w.scratch).unwrap();
+        assert_eq!(scratch.carry_attachment_staging(&image).unwrap(), 1);
+        scratch.apply_pulled(&[sealed.pulled(6)]).unwrap();
+        let executed = scratch.rebase_local(image.local()).unwrap();
+        assert_eq!(
+            executed.replayed.len(),
+            2,
+            "the Create and the Link replayed"
+        );
+        scratch.overlay_class3(&image).unwrap();
+        scratch.apply_pulled_class3_effects().unwrap();
+
+        let s = scratch.worker();
+        assert_eq!(count(s, "SELECT COUNT(*) FROM attachments"), 1);
+        assert_eq!(count(s, "SELECT COUNT(*) FROM attachment_links"), 1);
+        assert_eq!(count(s, "SELECT ref_count FROM attachments"), 1);
+        assert_eq!(
+            count(
+                s,
+                "SELECT COUNT(*) FROM attachment_staging WHERE create_applied = 1"
+            ),
+            1,
+            "kept for the next replay, never doubled by the overlay"
+        );
+        // The row carries the live vault's key material (a scratch vault holds no blob files).
+        let storage = |worker: &DbWorker| -> String {
+            worker
+                .lock()
+                .conn
+                .query_row("SELECT storage_id FROM attachments", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(storage(s), storage(&w.live));
+        assert_eq!(
+            w.live.read_attachment_bytes(id).unwrap(),
+            b"%PDF-1.4 rebased attachment"
+        );
     }
 }

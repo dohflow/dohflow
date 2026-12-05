@@ -799,12 +799,11 @@ fn every_class4_row_records_the_pending_disposition() {
         .iter()
         .filter(|row| row.get("class") == Some("4"))
         .collect();
-    // Shrinks as SYNC-2 routes each class-4 table to class 1: two remain after the scenario and
-    // assumption-event commands (personal-cfo-5ymg8.4), the merchant tables and categorizations
-    // (personal-cfo-5ymg8.5), the household settings marker (personal-cfo-5ymg8.7), the dedupe
-    // decisions (personal-cfo-0g528.3) and the manual-entry links, which are class 2 (personal-cfo-
-    // 5ymg8.6 slice A). The attachment pair is slice B's.
-    assert!(class4.len() >= 2);
+    // Shrank as SYNC-2 routed each class-4 table: after the scenario and assumption-event commands
+    // (personal-cfo-5ymg8.4), the merchant tables and categorizations (personal-cfo-5ymg8.5), the
+    // household settings marker (personal-cfo-5ymg8.7), the dedupe decisions (personal-cfo-0g528.3),
+    // the manual-entry links (class 2, personal-cfo-5ymg8.6 slice A) and the attachment pair (class 1,
+    // slice B), none remains. A table added unassigned must still name its pending route.
     for row in class4 {
         let note = row.required("note").unwrap();
         assert!(

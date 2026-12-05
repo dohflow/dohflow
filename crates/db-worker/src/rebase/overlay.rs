@@ -843,13 +843,15 @@ impl Scratch<'_> {
                         }
                         Some(existing) if spec.table == "sync_artifacts" => {
                             // The scratch row is the base's: the staged fields are what it lacks.
-                            let lacks = staged_marker
-                                .is_some_and(|i| matches!(existing[i], Value::Null));
+                            let lacks =
+                                staged_marker.is_some_and(|i| matches!(existing[i], Value::Null));
                             if lacks {
                                 let set = staged_columns
                                     .iter()
                                     .enumerate()
-                                    .map(|(n, &i)| format!("{} = ?{}", quote(&table.columns[i]), n + 1))
+                                    .map(|(n, &i)| {
+                                        format!("{} = ?{}", quote(&table.columns[i]), n + 1)
+                                    })
                                     .collect::<Vec<_>>()
                                     .join(", ");
                                 let predicate = table

@@ -346,8 +346,8 @@ impl DbWorker {
             let conn = self.read_connection()?;
             // The live row's fields, or the retained staging's when the row is gone (a document
             // removed before its attach was pushed is still uploaded: the log carries the Create).
-            let (fields, mime) = crypto_fields_retained(&conn, id)?
-                .ok_or(ProduceError::AttachmentNotFound)?;
+            let (fields, mime) =
+                crypto_fields_retained(&conn, id)?.ok_or(ProduceError::AttachmentNotFound)?;
             let stored = sealed_by_this_device(&conn, key, true, attachment_id)?;
             // A row with a mapping that is not one this device produced in this epoch is not
             // first-published from its blob: it arrived from a peer (its address is its origin's),

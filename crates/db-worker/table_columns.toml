@@ -16,7 +16,7 @@ columns = ["id:uuid", "ledger_account_id:uuid", "name:text", "cashflow_role:text
 
 [[table]]
 name = "attachment_links"
-class = "4"
+class = "1"
 write_set = "folded"
 primary_key = []
 parent = "attachments"
@@ -32,7 +32,7 @@ columns = ["attachment_id:uuid", "storage_id:text", "wrapped_content_key:bytes",
 
 [[table]]
 name = "attachments"
-class = "4"
+class = "1"
 write_set = "projection"
 primary_key = ["id"]
 children = ["attachment_links"]
