@@ -4766,6 +4766,100 @@ mod cutover_source {
         assert!(!scratch_left(&live));
     }
 
+    /// The crash leftover is removed when the worker opens, with its side files, and the orphan
+    /// sweep that stood down while it existed runs again.
+    #[test]
+    fn a_scratch_left_by_a_crash_is_removed_when_the_worker_opens_and_the_sweep_runs() {
+        let (_dir, live, _account, _scratch) = live_with_base();
+        let path = live.path.clone();
+        let scratch = cutover_scratch_path(&path);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut name = scratch.clone().into_os_string();
+            name.push(suffix);
+            std::fs::write(name, b"left by a crash").unwrap();
+        }
+        let blobs = crate::attachments::blobs_dir(&path);
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::write(blobs.join("orphan.bin"), b"named by nothing").unwrap();
+        assert!(crate::base_image::swap_or_rebase_in_progress(&path));
+        assert_eq!(
+            live.sweep_orphan_blobs().unwrap(),
+            0,
+            "the sweep stands down while the scratch exists"
+        );
+        drop(live);
+
+        let reopened = DbWorker::open(&path, KEY).unwrap();
+
+        assert!(
+            !scratch_left(&reopened),
+            "the scratch and its side files are gone"
+        );
+        assert!(!crate::base_image::swap_or_rebase_in_progress(&path));
+        assert_eq!(reopened.sweep_orphan_blobs().unwrap(), 1, "the sweep runs");
+        assert!(
+            matches!(
+                reopened.base_image_status().unwrap(),
+                BaseImageStatus::Ready { base_seq: 5 }
+            ),
+            "nothing resumes from the scratch and the base is untouched"
+        );
+    }
+
+    /// A rotation removes a present scratch before it re-encrypts the Sync images, so no copy of
+    /// the vault survives under the retired key.
+    #[test]
+    fn a_rotation_removes_a_present_scratch_before_it_rekeys_the_images() {
+        let dir = TempDir::new().unwrap();
+        let live = DbWorker::open_with_raw_key(
+            dir.path().join("vault.db"),
+            vault_crypto::generate_dek().unwrap(),
+        )
+        .unwrap();
+        live.dispatch(
+            meta(),
+            liquid_account_cmd(AccountId::new(), Currency::Usd, 50_000),
+        )
+        .unwrap();
+        live.initialize_base_image(5).unwrap();
+        let scratch = cutover_scratch_path(&live.path);
+        std::fs::write(&scratch, b"a copy of the vault under the old key").unwrap();
+        let new_dek = vault_crypto::generate_dek().unwrap();
+        let new_db = dir.path().join("vault.db.rekey-new");
+        live.prepare_rekeyed_copy(&new_dek, &new_db).unwrap();
+
+        let images = live.prepare_rekeyed_images(&new_dek, &new_db).unwrap();
+
+        assert!(!scratch_left(&live), "the scratch is removed first");
+        assert_eq!(images.len(), 1, "only the base image is re-encrypted");
+    }
+
+    /// An export that starts once a rotation has begun is refused: a scratch built then would sit
+    /// under the key the rotation retires.
+    #[test]
+    fn an_export_is_refused_while_a_rotation_is_in_flight() {
+        let dir = TempDir::new().unwrap();
+        let live = DbWorker::open_with_raw_key(
+            dir.path().join("vault.db"),
+            vault_crypto::generate_dek().unwrap(),
+        )
+        .unwrap();
+        live.initialize_base_image(5).unwrap();
+        let new_db = dir.path().join("vault.db.rekey-new");
+        live.prepare_rekeyed_copy(&vault_crypto::generate_dek().unwrap(), &new_db)
+            .unwrap();
+
+        let error = live
+            .export_at_head(5, &[], &ExportInput::default())
+            .unwrap_err();
+
+        assert!(
+            matches!(error, CutoverSourceError::RotationInFlight),
+            "{error:?}"
+        );
+        assert!(!scratch_left(&live));
+    }
+
     #[test]
     fn the_scratch_carries_the_reserved_name_so_a_sweep_stands_down_while_it_exists() {
         let (_dir, live, _account, _scratch) = live_with_base();

@@ -17,7 +17,13 @@
 //!    hashes verified. **No outbox command is replayed**: a stuck or pending local entry therefore
 //!    never reaches the snapshot, and never blocks a revocation;
 //! 4. the scratch is exported, and **deleted whatever the outcome** (including a compare-and-swap
-//!    the caller loses and a crash on the next start), with its journal files.
+//!    the caller loses), with its journal files. A crash mid-export leaves it, so the worker
+//!    removes it when it opens (`reconcile_base_image`); nothing resumes from it.
+//!
+//! One export runs at a time (`cutover_gate`). A key rotation waits for an export in flight, then
+//! removes a present scratch before it re-encrypts the Sync images; an export that starts once a
+//! rotation has begun is refused ([`CutoverSourceError::RotationInFlight`]), so no scratch is built
+//! under the key being retired.
 //!
 //! The scratch lives beside the base image under a name with the reserved `rebase` prefix
 //! ([`crate::base_image::REBASE_ARTIFACT_PREFIXES`]), so the orphan-blob sweep stands down while it
@@ -60,6 +66,10 @@ pub enum CutoverSourceError {
         /// The head asked for.
         head: u64,
     },
+    /// A key rotation is in flight beside the vault. The export is refused until it commits or is
+    /// abandoned: a scratch built now would sit under the key the rotation retires.
+    #[error("a key rotation is in flight, so no cutover snapshot is exported now")]
+    RotationInFlight,
     /// The pulled envelopes handed over are not exactly `base_seq + 1` through the head, in order.
     /// A tail with a hole would export a state the log never had.
     #[error("the pulled tail is not exactly the envelopes after {base_seq} up to {head}")]
@@ -136,6 +146,13 @@ impl DbWorker {
         tail: &[PulledEnvelope<'_>],
         input: &ExportInput<'_>,
     ) -> Result<CutoverExport, CutoverSourceError> {
+        let _one_export = self
+            .cutover_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if crate::base_image::rotation_in_flight(&self.path) {
+            return Err(CutoverSourceError::RotationInFlight);
+        }
         let base_seq = match self.base_image_status()? {
             BaseImageStatus::Ready { base_seq } => base_seq,
             other => return Err(CutoverSourceError::NoValidBase(other)),
