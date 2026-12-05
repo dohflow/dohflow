@@ -282,8 +282,8 @@ receives semantic auto-merge treatment.
 | `CloneScenario` | Create | auto; queue-edit if the new scenario id is already in use or the source was deleted |
 | `DeleteScenario` | Toggle | auto iff strict predicate and end state is equal; queue-choose if touched or opposed |
 | `ReinstateScenario` | Toggle | auto iff strict predicate and end state is equal; queue-choose if touched or opposed |
-| `SnoozeInboxItem` | Toggle | auto iff strict predicate and end state is equal; queue-choose if touched or opposed |
-| `DismissInboxItem` | Toggle | auto iff strict predicate and end state is equal; queue-choose if touched or opposed |
+| `SnoozeInboxItem` | Never ships | retired; a device-local soft action on a staging-backed item, decodable and never produced (Addendum O) |
+| `DismissInboxItem` | Never ships | retired; a device-local soft action on a staging-backed item, decodable and never produced (Addendum O) |
 | `ArchiveCategory` | Toggle | auto iff strict predicate and end state is equal; queue-choose if touched or opposed |
 | `ReinstateCategory` | Toggle | auto iff strict predicate and end state is equal; queue-choose if touched or opposed |
 | `VoidTransaction` | Toggle | auto iff strict predicate and end state is equal; queue-choose if touched or opposed |
@@ -826,3 +826,33 @@ drop"). Nothing is queued for it and no transaction is created by a no-op.
   planned and is never persisted, so there is no outbox column and no schema change.
 - **Fail safe.** A command whose payload the plan cannot decode, or whose variant it cannot read, is not
   exempt: the strict predicate applies to it, as it does to every command outside the exception.
+
+## Addendum O — Snooze and dismiss are device-local and retired (2026-12-05, `personal-cfo-5ymg8.6`, slice A)
+
+`SnoozeInboxItem` and `DismissInboxItem` move from Toggle to **Never ships**, retired the way `SkipStaged`
+was. That makes **Toggle 23** and **Never ships 4**; the 89 appendix rows and the other counts
+(**Create 15**, **Set 31**, **Base-dependent 13**, **Reshape first 3**) are unchanged. The counts of the
+original text above are not edited: this addendum carries the current ones.
+
+**Why they never ship.** The Money Inbox stores exactly one item kind, the imported item built from a
+flagged staging row, and its id is that staged row's id (class 3). Every other kind is computed on read and a
+snooze or dismiss of one matches nothing stored. So the only thing a snooze or dismiss ever hides is an item
+that exists on one device: no other device has the staging row, and no class-1 or class-1b logical reference
+for it exists (a flagged row has no transaction and no import identity yet). A replicated snooze would hide
+nothing anywhere else.
+
+**What changes.** The two variants stay in the enum so a log written before decodes and replays as it did, and
+nothing produces them. The soft actions are `DbWorker::snooze_inbox_item` and `dismiss_inbox_item`, which
+write the device-local `change_journal_entries` row (class 3, ADR 0074 Addendum K) and rebuild the inbox;
+they write no operation-log entry and nothing replicates. A retired command replayed from an old log (on the
+issuing device after a rebase, or on a replica applying history) writes the same journal row, which on a
+replica matches no item and is inert; the pulled-effect registry classes both as `SurvivesOverlay`. Their
+ids stay derived in apply (`change-journal`), so a replay is byte for byte what it was.
+
+**The refusal of an unstored item** (`personal-cfo-g3m.32` AC4) belongs in the worker methods, which read the
+class-2 read model on the device that stored the item. It cannot live in apply: a replica applying the same
+history would evaluate it against a read model that does not hold the item and refuse an honest envelope.
+
+**Engine-version rule.** The retired variants' write set no longer contains a journal row, which changes what
+a logged payload does to the captured write set, so the engine moves to `dohflow-engine-7`
+(vault-format C.13).

@@ -41,6 +41,8 @@ A new mint is therefore a deliberate row here, in the same change.
 | `lib.rs` | `stage_file_batch` | 1 | keep-class-3 | Device-local import staging. |
 | `lib.rs` | `stage_sync_batch` | 1 | keep-class-3 | Device-local import staging. |
 | `lib.rs` | `ensure_node_id` | 1 | keep-class-3 | The device's own node id. |
+| `lib.rs` | `snooze_inbox_item` | 1 | keep-class-3 | The id of a device-local `change_journal_entries` row (class 3); the soft action is a worker method, not a command (personal-cfo-5ymg8.6). A retired command's replay derives its own id in apply. |
+| `lib.rs` | `dismiss_inbox_item` | 1 | keep-class-3 | The same, for a dismiss. |
 | `lib.rs` | `ensure_vault_metadata` | 1 | keep-seeder | The vault id, minted once at creation (genesis). |
 
 ## Mints reachable from apply (exceptions)
