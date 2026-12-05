@@ -227,6 +227,23 @@ fn sealed_by_this_device(
     )
 }
 
+/// An attachment's logical metadata as canonical JSON, keys ascending (C.9): its id, and its media
+/// type if it has one. The one place that writes it: a first seal and a cutover's local-copy check
+/// both build it here.
+pub(crate) fn attachment_logical_metadata(
+    attachment_id: &[u8; 16],
+    mime_type: Option<&str>,
+) -> Result<String, ProduceError> {
+    let id = uuid::Uuid::from_bytes(*attachment_id).hyphenated();
+    Ok(match mime_type {
+        Some(mime) => format!(
+            r#"{{"attachment_id":"{id}","mime_type":{}}}"#,
+            serde_json::to_string(mime).map_err(|_| ProduceError::BadMetadata)?
+        ),
+        None => format!(r#"{{"attachment_id":"{id}"}}"#),
+    })
+}
+
 impl DbWorker {
     /// Publish every part of the source batch `batch_id` as a class-1b artifact under `key`'s epoch,
     /// and record each mapping and receipt. Returns the parts in order (part 0 first). Idempotent
@@ -391,19 +408,7 @@ impl DbWorker {
             (None, None)
         } else {
             let raw = vault_crypto::raw_of_hex(&storage_id).ok_or(ProduceError::BadStorageId)?;
-            // Canonical JSON, keys ascending (C.9): the attachment's id, and its media type if it
-            // has one.
-            let metadata = match &mime_type {
-                Some(mime) => format!(
-                    r#"{{"attachment_id":"{}","mime_type":{}}}"#,
-                    uuid::Uuid::from_bytes(*attachment_id).hyphenated(),
-                    serde_json::to_string(mime).map_err(|_| ProduceError::BadMetadata)?
-                ),
-                None => format!(
-                    r#"{{"attachment_id":"{}"}}"#,
-                    uuid::Uuid::from_bytes(*attachment_id).hyphenated()
-                ),
-            };
+            let metadata = attachment_logical_metadata(attachment_id, mime_type.as_deref())?;
             (
                 Some(first_attachment_artifact_id(key, &raw, attachment_id)),
                 Some(metadata),
