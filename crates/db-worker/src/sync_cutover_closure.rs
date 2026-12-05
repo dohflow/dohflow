@@ -9,11 +9,18 @@
 //!
 //! # Where each artifact's bytes come from
 //!
-//! 1. **The local copy, when it is what was published.** The device rebuilds the artifact's epoch-`e`
-//!    plaintext from its own rows and seals it under `K_e`; encryption is deterministic, so the
-//!    result is the published object if and only if its ciphertext hash is the one the live closure
-//!    binds. A copy that differs (a blob damaged or replaced, a part that is no longer the same
-//!    rows) is not used. Nothing is fetched, and the plaintext lives in memory only, zeroized.
+//! 1. **The local copy, when it is the published plaintext.** The device recorded, for every
+//!    address, the SHA-256 of the complete transport plaintext at it and the `logical_metadata`
+//!    bytes that plaintext carried: a producer at its first seal, a receiver at materialization
+//!    (`sync_artifacts`, C.9). A local copy is used only when (a) the row at `(e, id)` carries that
+//!    descriptor, (b) the row's ciphertext hash is the live closure's bound hash (a producer's
+//!    digest proves only its own seal), (c) the bytes are found by the row's logical id **and part
+//!    index**, never by scanning, and (d) the plaintext rebuilt from the STORED metadata and those
+//!    bytes has the stored digest, compared in constant time. A copy that fails any of this is "no
+//!    local copy", never an error. **Nothing is ever sealed under `K_e` to test a copy**: the
+//!    fixed-plaintext rule permits one plaintext per address, and the zero nonce makes a second,
+//!    different seal under it a keystream reuse. The plaintext lives in memory only, zeroized, and
+//!    is sealed under `K_{e+1}` alone.
 //! 2. **The epoch-`e` object from the service**, otherwise: fetched, checked against the bound hash
 //!    and opened under `K_e` at its expected address.
 //!
@@ -47,16 +54,17 @@ use sync_core::artifact::{ArtifactId, ArtifactKind, LogicalBinding, TransportPla
 use sync_core::artifact_closure::LogicalRef;
 use sync_core::artifact_transport::ArtifactTransport;
 use thiserror::Error;
-use vault_crypto::sync_artifact::{readdress_id, readdress_plaintext, seal_artifact, Fixity};
+use vault_crypto::sync_artifact::{
+    plaintext_has_digest, readdress_id, readdress_plaintext, Fixity,
+};
 use vault_crypto::sync_artifact_flow::{
     fetch_container, open_fetched, put_sealed, FetchError, PublishError,
 };
 use vault_crypto::sync_envelope::EpochKey;
 
-use crate::sync_artifacts::{ArtifactKind as MappedKind, Descriptor, MappingError, StoredMapping};
+use crate::sync_artifacts::{ArtifactKind as MappedKind, Descriptor, MappingError};
 use crate::sync_live_closure::{self, LiveClosureError, LiveEntry};
 use crate::sync_materialize::{load_batch, load_records, load_runs};
-use crate::sync_produce::attachment_logical_metadata;
 use crate::{sync_artifacts, DbError, DbWorker, WorkerState};
 use sync_core::source_batch::SourceBatch;
 
@@ -336,9 +344,9 @@ pub fn promote_in(conn: &Connection, commitment: &[u8; 32]) -> Result<usize, Map
     let moved = conn.execute(
         "INSERT INTO sync_artifacts
              (key_epoch, sync_artifact_id, ciphertext_sha256, kind, logical_id, part_index,
-              part_count, receipt_at, transport_plaintext_sha256, logical_metadata)
+              part_count, receipt_at, transport_plaintext_sha256, logical_metadata, origin)
          SELECT key_epoch, sync_artifact_id, ciphertext_sha256, kind, logical_id, part_index,
-                part_count, receipt_at, transport_plaintext_sha256, logical_metadata
+                part_count, receipt_at, transport_plaintext_sha256, logical_metadata, 'produced'
            FROM sync_cutover_artifacts WHERE attempt_commitment = ?1",
         [commitment.as_slice()],
     )?;
@@ -375,86 +383,67 @@ fn healthy(worker: &DbWorker) -> Result<(), CutoverClosureError> {
     }
 }
 
-/// Whether `plaintext`, sealed under `key` as it is, is the object whose ciphertext hash is `bound`.
-fn is_the_published_object(
-    key: &EpochKey,
-    plaintext: &TransportPlaintext<'_>,
-    bound: &[u8; 32],
-) -> bool {
-    seal_artifact(key, plaintext, Fixity::First)
-        .is_ok_and(|sealed| &sealed.receipt.ciphertext_sha256 == bound)
-}
-
 impl DbWorker {
-    /// This device's copy of an epoch-`e` artifact, **only if** it is the published object (see the
-    /// module comment). Any failure to build a copy is "no local copy", never an error: the
-    /// service's object is then the source.
+    /// This device's copy of an epoch-`e` artifact, **only if** it is the published plaintext (see the
+    /// module comment). Any failure to build or judge a copy is "no local copy", never an error: the
+    /// service's object is then the source. Nothing is sealed here.
     fn local_copy(&self, old_key: &EpochKey, entry: &LiveEntry) -> Option<LocalCopy> {
-        match entry.logical {
-            LogicalRef::Attachment(attachment_id) => {
+        let conn = self.read_connection().ok()?;
+        // (a) a row at (e, id) with the plaintext's descriptor; (b) it binds the closure's hash.
+        let stored =
+            sync_artifacts::lookup(&conn, old_key.key_epoch(), entry.id.as_bytes()).ok()??;
+        let descriptor = stored.descriptor?;
+        if stored.mapping.ciphertext_sha256 != entry.ciphertext_sha256 {
+            return None;
+        }
+        // (c) the bytes, by the row's own logical id and part index.
+        let (kind, blob) = match (entry.logical, stored.mapping.kind) {
+            (LogicalRef::Attachment(attachment_id), MappedKind::Attachment)
+                if stored.mapping.logical_id == attachment_id =>
+            {
                 let id = AttachmentId::from_uuid(uuid::Uuid::from_bytes(attachment_id));
                 let blob = zeroize::Zeroizing::new(self.read_attachment_bytes(id).ok()?);
-                let conn = self.read_connection().ok()?;
-                let stored =
-                    sync_artifacts::lookup(&conn, old_key.key_epoch(), entry.id.as_bytes()).ok()?;
-                // The metadata this artifact was sealed with, when this device sealed it; otherwise
-                // the canonical metadata of the row (a receiver's own materialization of it).
-                let metadata = match stored.and_then(|s: StoredMapping| s.descriptor) {
-                    Some(descriptor) => descriptor.logical_metadata,
-                    None => {
-                        let mime: Option<String> = conn
-                            .query_row(
-                                "SELECT mime_type FROM attachments WHERE id = ?1",
-                                [attachment_id.as_slice()],
-                                |r| r.get(0),
-                            )
-                            .ok()?;
-                        attachment_logical_metadata(&attachment_id, mime.as_deref())
-                            .ok()?
-                            .into_bytes()
-                    }
-                };
-                let candidate = TransportPlaintext {
-                    artifact_id: entry.id,
-                    kind: ArtifactKind::Attachment,
-                    logical_metadata: &metadata,
-                    blob: &blob,
-                };
-                is_the_published_object(old_key, &candidate, &entry.ciphertext_sha256).then_some(
-                    LocalCopy {
-                        kind: ArtifactKind::Attachment,
-                        metadata,
-                        blob,
-                    },
-                )
+                (ArtifactKind::Attachment, blob)
             }
-            LogicalRef::Batch(batch_id) => {
-                let conn = self.read_connection().ok()?;
+            (LogicalRef::Batch(batch_id), MappedKind::BatchPart { index, count })
+                if stored.mapping.logical_id == batch_id =>
+            {
                 let tx = conn.unchecked_transaction().ok()?;
-                let row = load_batch(&tx, &batch_id).ok()??;
                 let batch = SourceBatch {
-                    batch: row,
+                    batch: load_batch(&tx, &batch_id).ok()??,
                     runs: load_runs(&tx, &batch_id).ok()?,
                     records: load_records(&tx, &batch_id).ok()?,
                 };
                 drop(tx);
-                batch.split().ok()?.into_iter().find_map(|part| {
-                    let candidate = TransportPlaintext {
-                        artifact_id: entry.id,
-                        kind: ArtifactKind::SourceBatchPart,
-                        logical_metadata: &part.logical_metadata,
-                        blob: &part.blob,
-                    };
-                    is_the_published_object(old_key, &candidate, &entry.ciphertext_sha256).then(
-                        || LocalCopy {
-                            kind: ArtifactKind::SourceBatchPart,
-                            metadata: part.logical_metadata.clone(),
-                            blob: zeroize::Zeroizing::new(part.blob.clone()),
-                        },
-                    )
-                })
+                let mut parts = batch.split().ok()?;
+                if parts.len() != usize::try_from(count).ok()? {
+                    return None;
+                }
+                let part = parts.swap_remove(usize::try_from(index).ok()?);
+                if part.index != index {
+                    return None;
+                }
+                (
+                    ArtifactKind::SourceBatchPart,
+                    zeroize::Zeroizing::new(part.blob),
+                )
             }
-        }
+            _ => return None,
+        };
+        // (d) the plaintext rebuilt from the STORED metadata has the stored digest.
+        let candidate = TransportPlaintext {
+            artifact_id: entry.id,
+            kind,
+            logical_metadata: &descriptor.logical_metadata,
+            blob: &blob,
+        };
+        plaintext_has_digest(&candidate, &descriptor.transport_plaintext_sha256).then_some(
+            LocalCopy {
+                kind,
+                metadata: descriptor.logical_metadata,
+                blob,
+            },
+        )
     }
 
     /// Re-address and re-seal every artifact of the epoch-`e` live closure under `new_key`

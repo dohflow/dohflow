@@ -11,15 +11,18 @@
 mod artifacts;
 mod common;
 
-use artifacts::{key_of, publish_attachment, publish_batch, FakeService};
-use db_worker::sync_artifacts::{lookup, ArtifactKind as MappedKind};
+use artifacts::{key_of, opened, publish_attachment, publish_batch, FakeService};
+use db_worker::sync_artifacts::{
+    create_attachment_from_staged, lookup, ArtifactKind as MappedKind, Origin,
+};
 use db_worker::sync_cutover_closure::{
     attempt_rows, lookup_attempt_row, CutoverClosureError, LostArtifact,
 };
 use db_worker::sync_live_closure::{entries, LiveEntry};
+use db_worker::sync_materialize::BatchPartRef;
 use db_worker::DbWorker;
 use sync_core::artifact::{ArtifactId, MAX_ARTIFACT_CONTAINER};
-use sync_core::artifact_closure::LogicalRef;
+use sync_core::artifact_closure::{LiveClosure, LogicalRef};
 use sync_core::artifact_transport::ArtifactTransport;
 use sync_core::source_batch::{BatchRow, RecordRow, RunRow, SourceBatch};
 use vault_crypto::sync_artifact::{open_artifact, readdress_id};
@@ -659,4 +662,321 @@ fn keys_that_are_not_consecutive_epochs_are_refused() {
         .readdress_closure(&service, &key_of(1, 1), &key_of(3, 0x40))
         .unwrap_err();
     assert!(matches!(error, CutoverClosureError::NotTheNextEpoch));
+}
+
+// ---- the local copy is judged by digest, never by sealing it under K_e (H1, C.9) ------------------------
+
+/// The metadata the epoch-2 object carries, opened under `K_{e+1}`.
+fn metadata_at_two(
+    service: &FakeService,
+    key: &vault_crypto::sync_envelope::EpochKey,
+    id: &ArtifactId,
+) -> String {
+    let container = service.get(&artifacts::VAULT, 2, id).unwrap();
+    String::from_utf8(
+        open_artifact(key, id, &container, MAX_ARTIFACT_CONTAINER)
+            .unwrap()
+            .plaintext()
+            .logical_metadata
+            .to_vec(),
+    )
+    .unwrap()
+}
+
+/// Receive a peer's attachment at epoch 1 as a receiver does: fetch, open, materialize, and let the
+/// attach command's apply create the row. Returns the live entry for it.
+fn received_attachment(
+    vault: &Vault,
+    service: &FakeService,
+    address: u8,
+    attachment: [u8; 16],
+    bytes: &[u8],
+) -> LiveEntry {
+    let old = key_of(1, 1);
+    let published =
+        publish_attachment(service, &old, address, attachment, bytes, "application/pdf");
+    vault
+        .worker
+        .materialize_attachment(1, &published.hash, &opened(service, &old, &published))
+        .unwrap();
+    create_attachment_from_staged(
+        &vault.worker.read_connection().unwrap(),
+        1,
+        published.id.as_bytes(),
+        core_ledger::AttachmentId::from_uuid(uuid::Uuid::from_bytes(attachment)),
+        Some("one.pdf"),
+        "2026-11-08T00:00:00Z",
+    )
+    .unwrap();
+    LiveEntry {
+        id: published.id,
+        ciphertext_sha256: published.hash,
+        logical: LogicalRef::Attachment(attachment),
+    }
+}
+
+/// A batch of more than one part: eight records of about 600 KB each pass the 4 MiB part bound.
+fn two_part_batch() -> SourceBatch {
+    let mut batch = small_batch();
+    batch.records = (1..=8_u8)
+        .map(|n| RecordRow {
+            id: [n; 16],
+            source_batch_id: BATCH,
+            external_id: Some(format!("ext-{n}")),
+            source_hash: format!("hash-{n}"),
+            normalized_json: format!("{{\"pad\":\"{}\"}}", "x".repeat(600_000)),
+            parse_confidence_bps: Some(9000),
+            created_at: "2026-11-01T00:00:00Z".to_owned(),
+        })
+        .collect();
+    batch
+}
+
+/// R5 (a): a receiver's attachment whose MIME type was later edited (a replicated update) and whose
+/// epoch-e object the service no longer holds is NOT offered as lost, and its re-sealed object carries
+/// the metadata it was published with, not the edit.
+#[test]
+fn a_received_attachment_with_an_edited_mime_type_is_not_lost_and_keeps_its_published_metadata() {
+    let vault = Vault::new();
+    let service = FakeService::default();
+    let attachment = [0x71; 16];
+    let entry = received_attachment(&vault, &service, 0x35, attachment, PDF);
+    vault
+        .worker
+        .read_connection()
+        .unwrap()
+        .execute(
+            "UPDATE attachments SET mime_type = 'image/png' WHERE id = ?1",
+            [attachment.as_slice()],
+        )
+        .unwrap();
+    service.lose(1, &entry.id);
+    vault.seed(&[entry]);
+    let new = key_of(2, 0x40);
+    let fetches = service.gets.get();
+
+    let closure = vault
+        .worker
+        .readdress_closure(&service, &key_of(1, 1), &new)
+        .unwrap();
+
+    assert_eq!(service.gets.get(), fetches, "the local copy was used");
+    assert_eq!(open_at_two(&service, &new, &closure[0].id), PDF);
+    let metadata = metadata_at_two(&service, &new, &closure[0].id);
+    assert!(
+        metadata.contains("application/pdf") && !metadata.contains("image/png"),
+        "the published metadata, never the edit: {metadata}"
+    );
+}
+
+/// R5 (b): a multi-part batch held locally, with the service holding none of its parts, offers no
+/// part as lost, and nothing is sealed or put under `K_e` while the copies are judged. The module
+/// never names the seal function, which is the structural half of that guarantee: a seal under `K_e`
+/// to test a copy is the keystream reuse the fixed-plaintext rule forbids.
+#[test]
+fn a_multi_part_batch_held_locally_is_matched_part_by_part_and_nothing_is_sealed_under_the_old_key()
+{
+    let vault = Vault::new();
+    let service = FakeService::default();
+    let old = key_of(1, 1);
+    let batch = two_part_batch();
+    let published = publish_batch(&service, &old, 0x50, &batch);
+    assert!(published.len() >= 2, "the fixture is a multi-part batch");
+    let opened_parts: Vec<_> = published
+        .iter()
+        .map(|p| opened(&service, &old, p))
+        .collect();
+    let refs: Vec<BatchPartRef> = published
+        .iter()
+        .zip(&opened_parts)
+        .zip(batch.split().unwrap())
+        .map(|((p, artifact), part)| BatchPartRef {
+            artifact_id: *p.id.as_bytes(),
+            ciphertext_sha256: p.hash,
+            index: part.index,
+            count: part.count,
+            plaintext_sha256: artifact.plaintext_digest(),
+            logical_metadata: artifact.plaintext().logical_metadata.to_vec(),
+        })
+        .collect();
+    vault
+        .worker
+        .materialize_batch(1, &refs, &batch, &LiveClosure::new())
+        .unwrap();
+    for p in &published {
+        service.lose(1, &p.id);
+    }
+    vault.seed(
+        &published
+            .iter()
+            .map(|p| LiveEntry {
+                id: p.id,
+                ciphertext_sha256: p.hash,
+                logical: LogicalRef::Batch(BATCH),
+            })
+            .collect::<Vec<_>>(),
+    );
+    let new = key_of(2, 0x40);
+    let (fetches, puts) = (service.gets.get(), service.put_epochs.borrow().len());
+
+    let closure = vault
+        .worker
+        .readdress_closure(&service, &old, &new)
+        .unwrap();
+
+    assert_eq!(closure.len(), published.len(), "no part is offered as lost");
+    assert_eq!(service.gets.get(), fetches, "every part came from the rows");
+    let new_puts = service.put_epochs.borrow()[puts..].to_vec();
+    assert_eq!(new_puts, vec![2; published.len()], "only epoch-2 puts");
+    let rows = attempt_rows(&vault.worker.read_connection().unwrap(), &new.commitment()).unwrap();
+    let mut indexes: Vec<u32> = rows
+        .iter()
+        .map(|row| match row.kind {
+            MappedKind::BatchPart { index, .. } => index,
+            MappedKind::Attachment => panic!("a part"),
+        })
+        .collect();
+    indexes.sort_unstable();
+    assert_eq!(indexes, (0..published.len() as u32).collect::<Vec<_>>());
+    assert!(
+        !include_str!("../src/sync_cutover_closure.rs").contains("seal_artifact"),
+        "the module never seals under K_e to test a copy"
+    );
+}
+
+/// A produced attachment whose local bytes cannot be read: the key that wraps its content key is
+/// overwritten, so reading fails and the copy is damaged.
+fn damage_local_copy(vault: &Vault, attachment: [u8; 16]) {
+    vault
+        .worker
+        .read_connection()
+        .unwrap()
+        .execute(
+            "UPDATE attachments SET wrapped_content_key = zeroblob(length(wrapped_content_key))
+              WHERE id = ?1",
+            [attachment.as_slice()],
+        )
+        .unwrap();
+}
+
+/// R5 (c): a damaged local blob with the object still on the service is fetched, and the epoch-2
+/// object is the published plaintext.
+#[test]
+fn a_damaged_local_blob_with_the_object_on_the_service_is_fetched() {
+    let vault = Vault::new();
+    let service = FakeService::default();
+    let (id, entry) = produced_attachment(&vault, &service, PDF);
+    damage_local_copy(&vault, id);
+    vault.seed(&[entry]);
+    let new = key_of(2, 0x40);
+    let fetches = service.gets.get();
+
+    let closure = vault
+        .worker
+        .readdress_closure(&service, &key_of(1, 1), &new)
+        .unwrap();
+
+    assert!(
+        service.gets.get() > fetches,
+        "the service's object was used"
+    );
+    assert_eq!(open_at_two(&service, &new, &closure[0].id), PDF);
+}
+
+/// R5 (d): a damaged local blob with the object gone from the service is offered as lost, which is
+/// correct: the local copy is not the artifact.
+#[test]
+fn a_damaged_local_blob_with_the_object_gone_is_offered_as_lost() {
+    let vault = Vault::new();
+    let service = FakeService::default();
+    let (id, entry) = produced_attachment(&vault, &service, PDF);
+    damage_local_copy(&vault, id);
+    service.lose(1, &entry.id);
+    vault.seed(&[entry]);
+
+    let error = vault
+        .worker
+        .readdress_closure(&service, &key_of(1, 1), &key_of(2, 0x40))
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, CutoverClosureError::CutoverArtifactsLost(named)
+            if named.iter().map(|l| l.artifact_id).collect::<Vec<_>>() == vec![entry.id]),
+        "{error:?}"
+    );
+}
+
+/// R5 (e): a producer's row whose ciphertext hash is not the one the live closure binds (an id
+/// someone else squatted) is no local copy, so the service's object is used and, if it is gone, the
+/// artifact is offered as lost.
+#[test]
+fn a_producer_row_that_does_not_bind_the_published_hash_is_no_local_copy() {
+    let vault = Vault::new();
+    let service = FakeService::default();
+    let (_, mut entry) = produced_attachment(&vault, &service, PDF);
+    entry.ciphertext_sha256 = [0xee; 32];
+    vault.seed(&[entry]);
+
+    let error = vault
+        .worker
+        .readdress_closure(&service, &key_of(1, 1), &key_of(2, 0x40))
+        .unwrap_err();
+
+    // The service's object at the address is the producer's own, not the bound one: it does not
+    // match the bound hash, so it is a fault to retry, never a local copy.
+    assert!(
+        matches!(error, CutoverClosureError::ArtifactMissing(id) if id == entry.id),
+        "{error:?}"
+    );
+    service.lose(1, &entry.id);
+    let error = vault
+        .worker
+        .readdress_closure(&service, &key_of(1, 1), &key_of(2, 0x41))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        CutoverClosureError::CutoverArtifactsLost(_)
+    ));
+}
+
+/// R5 (f): materializing writes the digest, the metadata and origin `received` in the mapping's own
+/// transaction, for an attachment and for the parts of a batch; a producer's row is `produced`.
+#[test]
+fn materialization_records_the_digest_the_metadata_and_a_received_origin() {
+    let vault = Vault::new();
+    let service = FakeService::default();
+    let old = key_of(1, 1);
+    let published = publish_attachment(&service, &old, 0x36, [0x72; 16], PDF, "application/pdf");
+    let artifact = opened(&service, &old, &published);
+    vault
+        .worker
+        .materialize_attachment(1, &published.hash, &artifact)
+        .unwrap();
+    let stored = lookup(
+        &vault.worker.read_connection().unwrap(),
+        1,
+        published.id.as_bytes(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(stored.origin, Origin::Received);
+    let descriptor = stored.descriptor.expect("stored at materialization");
+    assert_eq!(
+        descriptor.transport_plaintext_sha256,
+        artifact.plaintext_digest()
+    );
+    assert_eq!(
+        descriptor.logical_metadata,
+        artifact.plaintext().logical_metadata
+    );
+
+    let (_, produced) = produced_attachment(&vault, &service, PNG);
+    let mine = lookup(
+        &vault.worker.read_connection().unwrap(),
+        1,
+        produced.id.as_bytes(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(mine.origin, Origin::Produced);
 }
