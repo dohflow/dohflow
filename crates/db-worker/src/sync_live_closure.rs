@@ -22,7 +22,8 @@
 //! **Nothing local ever writes it**: no local command and no local-command replay. A prune evaluated
 //! in a vault that holds an unpushed delete would drop an object the accepted log still holds live,
 //! and a later rebinding would pass on this device and fail on a replica that tailed the log. So
-//! each writer refuses ([`LiveClosureError::LocalChangesPending`]) while the outbox is not empty.
+//! each writer refuses ([`LiveClosureError::LocalChangesPending`]) while the outbox is not empty, with one
+//! exception: [`replace_for_cutover`], a cutover's install, which evaluates no prune.
 //!
 //! The functions take the **caller's transaction**: the engine (`personal-cfo-elciw`) calls
 //! [`apply_delta`] in the transaction that applies the envelope (the direct apply, each pulled
