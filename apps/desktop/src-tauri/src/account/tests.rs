@@ -5,7 +5,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use platform_client::{
@@ -83,6 +84,15 @@ fn complete(created: bool) -> Answer {
     )
 }
 
+fn complete_session(session: &str) -> Answer {
+    answer(
+        200,
+        &format!(
+            r#"{{"status":"complete","account_id":"acct-1","session":"{session}","expires_at":"2027-01-02T10:00:00.000Z","created":false}}"#
+        ),
+    )
+}
+
 fn account_in_household(role: &str) -> Answer {
     answer(
         200,
@@ -145,7 +155,12 @@ struct Service {
     routes: Arc<Mutex<BTreeMap<String, VecDeque<Answer>>>>,
     /// The state the calls are made for, so the transport can look at its lock.
     state: Arc<Mutex<Option<Arc<AccountState>>>>,
+    /// When set, the NEXT sign-out call tells the test it has arrived and then waits for the
+    /// test's release before it answers (a slow revoke).
+    hold: Arc<Mutex<Option<Hold>>>,
 }
+
+type Hold = (Sender<()>, Receiver<()>);
 
 impl Service {
     /// Queues an answer for a route such as `POST /v1/auth/poll`. The LAST answer of a route
@@ -219,6 +234,13 @@ impl Transport for FakeTransport {
                 .as_ref()
                 .is_some_and(|state| state.inner.try_lock().is_ok()),
         });
+        if route == "POST /v1/auth/sign-out" {
+            let hold = self.0.hold.lock().unwrap().take();
+            if let Some((arrived, release)) = hold {
+                let _ = arrived.send(());
+                let _ = release.recv();
+            }
+        }
         let mut routes = self.0.routes.lock().unwrap();
         let Some(queue) = routes.get_mut(&route) else {
             return Err(TransportError("no scripted route"));
@@ -253,6 +275,10 @@ struct Store {
     faults: Arc<Mutex<Faults>>,
     loads: Arc<AtomicUsize>,
     touched: Arc<AtomicUsize>,
+    /// The state the deletes are made for, so a delete can look at its lock (like the transport).
+    state: Arc<Mutex<Option<Arc<AccountState>>>>,
+    /// One entry per delete: the account state's lock was HELD while it ran.
+    deletes_under_lock: Arc<Mutex<Vec<bool>>>,
 }
 
 impl SecretStore for Store {
@@ -299,6 +325,13 @@ impl SecretStore for Store {
 
     fn delete_secret(&self, key: &SecretKey) -> Result<(), SecretError> {
         self.touched.fetch_add(1, Ordering::SeqCst);
+        let held = self
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|state| state.inner.try_lock().is_err());
+        self.deletes_under_lock.lock().unwrap().push(held);
         if let Some(error) = self.faults.lock().unwrap().delete.clone() {
             return Err(error);
         }
@@ -326,6 +359,8 @@ struct Rig {
     faults: Arc<Mutex<Faults>>,
     loads: Arc<AtomicUsize>,
     touched: Arc<AtomicUsize>,
+    /// For each Keychain delete, whether the state lock was held while it ran (sign-out order).
+    deletes_under_lock: Arc<Mutex<Vec<bool>>>,
     clock: Arc<AtomicU64>,
 }
 
@@ -382,11 +417,14 @@ fn rig() -> Rig {
     let loads = Arc::new(AtomicUsize::new(0));
     let touched = Arc::new(AtomicUsize::new(0));
     let clock = Arc::new(AtomicU64::new(parse_iso_utc_ms(T0_TEXT).unwrap()));
+    let deletes_under_lock = Arc::new(Mutex::new(Vec::new()));
     let store = Store {
         inner: Arc::clone(&mock),
         faults: Arc::clone(&faults),
         loads: Arc::clone(&loads),
         touched: Arc::clone(&touched),
+        state: Arc::clone(&service.state),
+        deletes_under_lock: Arc::clone(&deletes_under_lock),
     };
     let state = Arc::new(AccountState::new());
     *service.state.lock().unwrap() = Some(Arc::clone(&state));
@@ -402,6 +440,7 @@ fn rig() -> Rig {
         faults,
         loads,
         touched,
+        deletes_under_lock,
         clock,
     }
 }
@@ -930,7 +969,7 @@ fn a_revoke_that_did_not_land_is_retried_while_the_process_lives_and_dropped_on_
 // ---- sign-out -----------------------------------------------------------------------------------
 
 #[test]
-fn sign_out_tells_the_service_then_clears_the_keychain() {
+fn sign_out_clears_the_keychain_and_tells_the_service() {
     let r = signed_in("active");
     assert!(r.stored());
     let out = r.sign_out();
@@ -940,6 +979,11 @@ fn sign_out_tells_the_service_then_clears_the_keychain() {
     );
     assert!(out.local_deleted);
     assert!(!r.stored());
+    assert_eq!(
+        *r.deletes_under_lock.lock().unwrap(),
+        vec![true],
+        "the Keychain delete was made with the state lock released"
+    );
     assert_eq!(r.session().state, DohflowAccountSessionState::SignedOut);
     let sign_outs: Vec<_> = r
         .service
@@ -1202,6 +1246,11 @@ fn a_dead_session_is_signed_out_locally_and_said_so() {
     assert_eq!(status.reach, DohflowAccountReach::SessionEnded);
     assert_eq!(status.session, DohflowAccountSessionState::SignedOut);
     assert!(!r.stored(), "the dead token is gone");
+    assert_eq!(
+        *r.deletes_under_lock.lock().unwrap(),
+        vec![true],
+        "the dead session's Keychain delete was made with the state lock released"
+    );
     assert_eq!(r.session().state, DohflowAccountSessionState::SignedOut);
     // The next read asks nothing.
     let before = r.service.calls().len();
@@ -1267,6 +1316,83 @@ fn the_reads_and_what_they_trigger_are_made_with_the_lock_released() {
     for call in after {
         assert!(call.lock_free, "{} held the state lock", call.route);
     }
+}
+
+/// Sign-out order (personal-cfo-2bxkg.6, the bead's sign-out-order criterion): the old session's revoke is held in flight (the transport waits for the
+/// test), and meanwhile a NEW sign-in is begun, approved and stored. Releasing the revoke must not
+/// touch the new session: it stays in the Keychain and in memory, and the revoke that was attempted
+/// was the old token's. `start` is the sign-out path under test, run on its own thread.
+fn a_new_sign_in_survives_a_slow_revoke(r: &Rig, start: impl FnOnce(&Rig) + Send) {
+    const NEWER: &str = "newer-session-token-MMMM4444";
+    let (arrived_tx, arrived_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *r.service.hold.lock().unwrap() = Some((arrived_tx, release_rx));
+    r.service.set("POST /v1/auth/poll", complete_session(NEWER));
+    std::thread::scope(|scope| {
+        let old = scope.spawn(|| start(r));
+        arrived_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the old session's revoke never reached the service");
+        // The revoke is in flight. The new sign-in runs on its own thread so a lock held across the
+        // revoke shows as a failure here, not as a hang.
+        let (done_tx, done_rx) = mpsc::channel();
+        let new = scope.spawn(move || {
+            let begun = r.begin();
+            r.advance(2000);
+            let polled = r.poll();
+            let _ = done_tx.send((begun.outcome, polled.outcome));
+        });
+        let finished = done_rx.recv_timeout(Duration::from_secs(10));
+        release_tx.send(()).unwrap();
+        old.join().unwrap();
+        new.join().unwrap();
+        let (begun, polled) = finished
+            .expect("a new sign-in could not run while the old revoke was in flight (lock held)");
+        assert_eq!(begun, DohflowAccountSignInBeginOutcome::Started);
+        assert_eq!(polled, DohflowAccountSignInPollOutcome::SignedIn);
+    });
+    // The old token's revoke was attempted, once; nothing was sent for the new one.
+    let sign_outs: Vec<_> = r
+        .service
+        .calls()
+        .into_iter()
+        .filter(|c| c.route == "POST /v1/auth/sign-out")
+        .collect();
+    assert_eq!(sign_outs.len(), 1, "{sign_outs:?}");
+    assert_eq!(sign_outs[0].bearer.as_deref(), Some(SESSION));
+    // The old session's delete was made under the lock, and it was the only delete.
+    assert_eq!(*r.deletes_under_lock.lock().unwrap(), vec![true]);
+    // The new session is still in the Keychain...
+    assert!(r.stored(), "the old revoke deleted the new session's item");
+    match r.env.sessions.load() {
+        Loaded::Session(token) => assert_eq!(token.expose(), NEWER),
+        other => panic!("the Keychain does not hold the new session: {other:?}"),
+    }
+    // ...and in memory.
+    assert_eq!(r.session().state, DohflowAccountSessionState::SignedIn);
+    let inner = r.state.lock();
+    assert!(
+        matches!(&inner.slot, Slot::SignedIn(active) if active.token().expose() == NEWER),
+        "the new session is not the one held in memory"
+    );
+}
+
+#[test]
+fn a_sign_in_made_during_a_slow_sign_out_keeps_its_keychain_item() {
+    let r = signed_in("active");
+    a_new_sign_in_survives_a_slow_revoke(&r, |r| {
+        r.sign_out();
+    });
+}
+
+#[test]
+fn a_sign_in_made_during_a_dead_sessions_slow_sign_out_keeps_its_keychain_item() {
+    let r = signed_in("active");
+    r.service
+        .set("GET /v1/account", error_body(401, "Unauthorized"));
+    a_new_sign_in_survives_a_slow_revoke(&r, |r| {
+        assert_eq!(r.status().reach, DohflowAccountReach::SessionEnded);
+    });
 }
 
 #[test]

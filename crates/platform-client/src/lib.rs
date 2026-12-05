@@ -37,7 +37,7 @@ pub use client::{CallError, PlatformClient};
 pub use endpoint::{InvalidPlatformId, PlatformHouseholdId, PINNED_BASE};
 pub use secret::Secret;
 pub use session::{
-    ActiveSession, Loaded, PendingRevoke, ServerSignOut, SessionStore, SignOutReport,
+    ActiveSession, Loaded, LocalSignOut, PendingRevoke, ServerSignOut, SessionStore, SignOutReport,
     StorageFailure, StorageProblem, SESSION_ACCOUNT, SESSION_SERVICE,
 };
 pub use signin::{
