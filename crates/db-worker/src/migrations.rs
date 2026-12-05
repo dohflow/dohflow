@@ -3016,6 +3016,18 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     // are promoted into `sync_artifacts` on install and deleted when the attempt is discarded. A
     // row is written, descriptor included, BEFORE its put (the descriptor is what makes a retry in
     // the same attempt an exact retry). Class 3, device-local, no key material of any kind.
+    // * `sync_artifacts.origin` (`produced` or `received`, NOT NULL) says who sealed the artifact at
+    //   an address. Descriptor presence used to say it (migration 74 left both descriptor columns
+    //   NULL on a receiver's row), and it must not: a RECEIVER now stores the descriptor too, from
+    //   the plaintext it opened at materialization, so the cutover can judge a local copy by its
+    //   transport plaintext digest and never by sealing it under K_e (C.9, the fixed-plaintext rule).
+    //   The three readers that meant "this device sealed it" (the producer's lookup, its re-seal, and
+    //   `record_produced`'s upsert) key on `origin`. The backfill is exact: a row with a descriptor
+    //   was produced here (migration 74 wrote the pair only at a producer's first seal), a row
+    //   without one was received. The column's default is `received`, the safe side (a row that never
+    //   names its origin is never re-sealed from), and every insert in the code names it. A received
+    //   row from before this migration has no digest and falls back to a fetch (a development or test
+    //   vault only: no release has Sync). Migration 74's comment stays as history.
     Migration {
         version: 79,
         name: "sync_cutover_artifacts",
@@ -3041,9 +3053,15 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                  )
              );
              CREATE INDEX sync_cutover_artifacts_logical
-                 ON sync_cutover_artifacts (attempt_commitment, kind, logical_id);",
+                 ON sync_cutover_artifacts (attempt_commitment, kind, logical_id);
+             ALTER TABLE sync_artifacts ADD COLUMN origin TEXT NOT NULL DEFAULT 'received'
+                 CHECK (origin IN ('produced', 'received')
+                        AND (origin = 'received' OR transport_plaintext_sha256 IS NOT NULL));
+             UPDATE sync_artifacts SET origin = 'produced'
+              WHERE transport_plaintext_sha256 IS NOT NULL;",
         down: Some(
-            "DROP INDEX sync_cutover_artifacts_logical;
+            "ALTER TABLE sync_artifacts DROP COLUMN origin;
+             DROP INDEX sync_cutover_artifacts_logical;
              DROP TABLE sync_cutover_artifacts;",
         ),
         rebuilds_read_models: false,

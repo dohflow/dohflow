@@ -54,7 +54,7 @@ use vault_crypto::sync_envelope::EpochKey;
 
 use crate::attachments::crypto_fields;
 use crate::sync_artifacts::{
-    self, ArtifactKind as MappedKind, Descriptor, Mapping, MappingError, StoredMapping,
+    self, ArtifactKind as MappedKind, Descriptor, Mapping, MappingError, Origin, StoredMapping,
 };
 use crate::sync_materialize::{load_batch, load_records, load_runs, MaterializeError};
 use crate::{DbError, DbWorker, WorkerState};
@@ -211,8 +211,8 @@ pub(crate) fn closure_sources_in(
     })
 }
 
-/// The descriptor-bearing mappings of one logical object: what this device itself sealed (a
-/// receiver's row has no descriptor and is never re-sealed from).
+/// The mappings of one logical object that THIS device sealed (origin `produced`): the only rows it
+/// ever re-seals from. A received row carries a descriptor too, so presence of one says nothing.
 fn sealed_by_this_device(
     conn: &rusqlite::Connection,
     key: &EpochKey,
@@ -222,7 +222,7 @@ fn sealed_by_this_device(
     Ok(
         sync_artifacts::lookup_logical(conn, key.key_epoch(), attachment, logical_id)?
             .into_iter()
-            .filter(|stored| stored.descriptor.is_some())
+            .filter(|stored| stored.origin == Origin::Produced)
             .collect(),
     )
 }
@@ -440,11 +440,14 @@ impl DbWorker {
         item: &ToSeal<'_>,
         put: PutSealed<'_>,
     ) -> Result<ProducedArtifact, ProduceError> {
-        let earlier = item.stored.and_then(|held| {
-            held.descriptor
-                .as_ref()
-                .map(|descriptor| (held, descriptor))
-        });
+        let earlier = item
+            .stored
+            .filter(|held| held.origin == Origin::Produced)
+            .and_then(|held| {
+                held.descriptor
+                    .as_ref()
+                    .map(|descriptor| (held, descriptor))
+            });
         let (id, metadata, fixity) = match earlier {
             Some((held, descriptor)) => (
                 ArtifactId::from_derived(held.mapping.artifact_id),

@@ -3,6 +3,11 @@
 //! the local identity that carries it, the ciphertext hash this device verified for it, and, for an
 //! attachment received from a peer, the pre-apply staging of the receiver-local crypto fields.
 //!
+//! Every row says who sealed it ([`Origin`]) and carries the [`Descriptor`] of the plaintext at its
+//! address: a producer writes it at its first seal, a receiver at materialization, from the plaintext
+//! it opened. The descriptor of a received row is what the cutover judges a local copy by (C.9); only
+//! a produced row is ever re-sealed from.
+//!
 //! The hash is a **cache** for the no-refetch rule and the only hash a producer binds. It never
 //! decides a verdict: the live closure at the preceding position does (C.9). The staged fields are
 //! consumed by the attach command's `apply` ([`take_staged`]), which clears them in the same
@@ -69,10 +74,23 @@ impl core::fmt::Debug for StagedAttachment {
     }
 }
 
-/// What a producer sealed an artifact from (C.9): the SHA-256 of the complete transport plaintext
-/// and the `logical_metadata` bytes it carried. Written at the artifact's first seal and before its
-/// put; every later seal rebuilds the plaintext from `logical_metadata` and the blob and passes the
-/// digest back as the fixity, so a changed plaintext is refused before any encryption.
+/// Who sealed the artifact at an address (C.9, B.2 `sync_artifacts`). Descriptor presence no longer
+/// says it: a received row carries a descriptor too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// This device sealed it (first at its own first seal); it may seal it again, from its
+    /// descriptor, with [`vault_crypto::sync_artifact::Fixity::Expected`].
+    Produced,
+    /// This device fetched and opened it; it never seals from it.
+    Received,
+}
+
+/// What an artifact was sealed from (C.9): the SHA-256 of the complete transport plaintext and the
+/// `logical_metadata` bytes it carried. A producer writes it at the artifact's first seal and before
+/// its put; every later seal rebuilds the plaintext from `logical_metadata` and the blob and passes
+/// the digest back as the fixity, so a changed plaintext is refused before any encryption. A receiver
+/// writes the same pair at materialization, from the plaintext it opened, so a cutover can tell a
+/// local copy is the published plaintext without sealing it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Descriptor {
     /// SHA-256 of the complete transport plaintext first sealed.
@@ -86,8 +104,11 @@ pub struct Descriptor {
 pub struct StoredMapping {
     /// The row.
     pub mapping: Mapping,
-    /// What the producer sealed it from, for an artifact this device produced (`None` for a
-    /// receiver's row, which never re-seals).
+    /// Who sealed it.
+    pub origin: Origin,
+    /// What the plaintext at the address is: written by a producer at its first seal and by a
+    /// receiver at materialization. `None` only for a received row written before the descriptor
+    /// was stored (a development or test vault; its copy is judged "no local copy").
     pub descriptor: Option<Descriptor>,
     /// When a durable receipt matching what the client computed was recorded, if one was.
     pub receipt_at: Option<String>,
@@ -116,16 +137,19 @@ fn kind_columns(kind: ArtifactKind) -> (i64, Option<i64>, Option<i64>) {
     }
 }
 
-/// Record that this device verified `mapping`'s ciphertext hash (it published the artifact, or
-/// fetched it and the bytes hashed to the bound value), with `staged` when it is a received
-/// attachment awaiting its `apply`. An existing row for the address keeps its receipt, takes the new
-/// hash, and keeps its staging unless `staged` replaces it.
+/// Record that this device fetched and opened an artifact: `mapping`'s ciphertext hash (which the
+/// bytes hashed to), the [`Descriptor`] of the plaintext it opened, origin `received`, and `staged`
+/// when it is an attachment awaiting its `apply`, all in the caller's transaction. An existing row
+/// for the address keeps its receipt, origin and descriptor (a produced row stays produced, and the
+/// first descriptor is the one that counts), takes the new hash, fills a descriptor that is missing,
+/// and keeps its staging unless `staged` replaces it.
 ///
 /// # Errors
 /// [`MappingError`].
 pub fn record(
     conn: &Connection,
     mapping: &Mapping,
+    descriptor: &Descriptor,
     staged: Option<&StagedAttachment>,
 ) -> Result<(), MappingError> {
     let (kind, part_index, part_count) = kind_columns(mapping.kind);
@@ -137,10 +161,14 @@ pub fn record(
         "INSERT INTO sync_artifacts
              (key_epoch, sync_artifact_id, ciphertext_sha256, kind, logical_id, part_index,
               part_count, staged_storage_id, staged_wrapped_content_key, staged_content_key_nonce,
-              staged_content_nonce, staged_content_alg, staged_plaintext_size, staged_mime_type)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+              staged_content_nonce, staged_content_alg, staged_plaintext_size, staged_mime_type,
+              transport_plaintext_sha256, logical_metadata, origin)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'received')
          ON CONFLICT (key_epoch, sync_artifact_id) DO UPDATE SET
              ciphertext_sha256 = excluded.ciphertext_sha256,
+             transport_plaintext_sha256 =
+                 COALESCE(transport_plaintext_sha256, excluded.transport_plaintext_sha256),
+             logical_metadata = COALESCE(logical_metadata, excluded.logical_metadata),
              staged_storage_id = COALESCE(excluded.staged_storage_id, staged_storage_id),
              staged_wrapped_content_key =
                  COALESCE(excluded.staged_wrapped_content_key, staged_wrapped_content_key),
@@ -166,6 +194,8 @@ pub fn record(
             staged.map(|s| s.content_alg.as_str()),
             size,
             staged.and_then(|s| s.mime_type.as_deref()),
+            descriptor.transport_plaintext_sha256.as_slice(),
+            descriptor.logical_metadata.as_slice(),
         ],
     )?;
     Ok(())
@@ -175,8 +205,8 @@ pub fn record(
 /// from the sealed bytes, and the [`Descriptor`] it sealed them from. Called at the artifact's FIRST
 /// seal, **before** the put, in the transaction that records the mapping: a crash between the put
 /// and the receipt must still leave the digest (C.9). A row that already carries a descriptor keeps
-/// it (the first seal's is the one every later seal is checked against); a row that has none (a
-/// receiver's) takes this one.
+/// it (the first seal's is the one every later seal is checked against). A row that was received
+/// takes this one and becomes produced: this device is now the one that seals the address.
 ///
 /// # Errors
 /// [`MappingError`].
@@ -190,14 +220,16 @@ pub fn record_produced(
     conn.execute(
         "INSERT INTO sync_artifacts
              (key_epoch, sync_artifact_id, ciphertext_sha256, kind, logical_id, part_index,
-              part_count, transport_plaintext_sha256, logical_metadata)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+              part_count, transport_plaintext_sha256, logical_metadata, origin)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'produced')
          ON CONFLICT (key_epoch, sync_artifact_id) DO UPDATE SET
-             ciphertext_sha256 = CASE WHEN transport_plaintext_sha256 IS NULL
-                                      THEN excluded.ciphertext_sha256 ELSE ciphertext_sha256 END,
-             transport_plaintext_sha256 =
-                 COALESCE(transport_plaintext_sha256, excluded.transport_plaintext_sha256),
-             logical_metadata = COALESCE(logical_metadata, excluded.logical_metadata)",
+             ciphertext_sha256 = CASE WHEN origin = 'produced'
+                                      THEN ciphertext_sha256 ELSE excluded.ciphertext_sha256 END,
+             transport_plaintext_sha256 = CASE WHEN origin = 'produced'
+                 THEN transport_plaintext_sha256 ELSE excluded.transport_plaintext_sha256 END,
+             logical_metadata = CASE WHEN origin = 'produced'
+                 THEN logical_metadata ELSE excluded.logical_metadata END,
+             origin = 'produced'",
         params![
             epoch,
             mapping.artifact_id.as_slice(),
@@ -282,6 +314,7 @@ type Row = (
     Option<String>,
     Option<Vec<u8>>,
     Option<Vec<u8>>,
+    String,
 );
 
 fn fixed<const N: usize>(bytes: &[u8]) -> Result<[u8; N], MappingError> {
@@ -303,7 +336,7 @@ pub fn lookup(
             "SELECT ciphertext_sha256, kind, logical_id, part_index, part_count, receipt_at,
                     staged_storage_id, staged_wrapped_content_key, staged_content_key_nonce,
                     staged_content_nonce, staged_content_alg, staged_plaintext_size,
-                    staged_mime_type, transport_plaintext_sha256, logical_metadata
+                    staged_mime_type, transport_plaintext_sha256, logical_metadata, origin
                FROM sync_artifacts WHERE key_epoch = ?1 AND sync_artifact_id = ?2",
             params![epoch, artifact_id.as_slice()],
             |r| {
@@ -323,6 +356,7 @@ pub fn lookup(
                     r.get(12)?,
                     r.get(13)?,
                     r.get(14)?,
+                    r.get(15)?,
                 ))
             },
         )
@@ -361,7 +395,16 @@ pub fn lookup(
             (None, None) => None,
             _ => return Err(MappingError::Corrupt),
         };
+        let origin = match row.15.as_str() {
+            "produced" => Origin::Produced,
+            "received" => Origin::Received,
+            _ => return Err(MappingError::Corrupt),
+        };
+        if origin == Origin::Produced && descriptor.is_none() {
+            return Err(MappingError::Corrupt);
+        }
         Ok(StoredMapping {
+            origin,
             descriptor,
             mapping: Mapping {
                 key_epoch,
