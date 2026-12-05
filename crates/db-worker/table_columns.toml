@@ -24,6 +24,13 @@ parent_column = "attachment_id"
 columns = ["attachment_id:uuid", "entity_kind:text", "entity_id:uuid", "created_at:text"]
 
 [[table]]
+name = "attachment_staging"
+class = "3"
+write_set = "none"
+primary_key = ["attachment_id"]
+columns = ["attachment_id:uuid", "storage_id:text", "wrapped_content_key:bytes", "content_key_nonce:bytes", "content_nonce:bytes", "content_alg:text", "plaintext_size:int", "mime_type:text", "create_applied:int"]
+
+[[table]]
 name = "attachments"
 class = "4"
 write_set = "projection"

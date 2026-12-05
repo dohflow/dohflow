@@ -235,6 +235,16 @@ const OVERLAID: &[Spec] = &[
         kind: Kind::Keyed,
         refs: &[],
     },
+    // The origin's retained attachment staging (personal-cfo-5ymg8.6, B2 and B3). The rows are also
+    // carried into the scratch vault BEFORE the pulled envelopes apply, so a pulled or replayed
+    // CreateAttachment finds its fields; this rule then only adds a row the live vault gained since.
+    // It has no reference to validate: a retained row outlives the attachment it staged.
+    Spec {
+        table: "attachment_staging",
+        filter: None,
+        kind: Kind::Keyed,
+        refs: &[],
+    },
     Spec {
         table: "sync_notices",
         filter: None,

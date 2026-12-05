@@ -3007,6 +3007,46 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         rebuilds_read_models: false,
         foreign_keys_off: false,
     },
+    // Version 79 (personal-cfo-5ymg8.6, slice B; provisional: renumbered if another migration lands
+    // first): `attachment_staging`, the ORIGIN's local copy of an attachment's crypto fields, keyed
+    // by the attachment id. It is class 3: never replicated, exported or snapshotted. The attach
+    // commands make an attachment's row (`attachments`, class 1) a product of `apply`, which reads
+    // the receiver-local fields (storage id, wrapped content key, nonces, algorithm) from a staging
+    // row, the same fields `sync_artifacts.staged_*` holds for a peer's attachment; this table is
+    // where the origin puts them, because an unarmed vault has no epoch and an armed origin's
+    // artifact address is only recorded at its first seal (a `sync_artifacts` row cannot serve it).
+    // `create_applied` records that the attach's `CreateAttachment` has applied: on a vault with a
+    // base image the row is then RETAINED (it keeps the wrapped key and pins the blob) until the
+    // base image passes the Create, so a rebase, a push and a pulled re-apply over a lagging base all
+    // still find the material even after the attachment was removed; a vault without a base image
+    // deletes the row in the transaction that applies the Create. While it exists it is
+    // re-wrapped and re-addressed by a key rotation, like an `attachments` row (ADR 0083).
+    //
+    // The migration creates a table and writes no row, so it is not a class-1 backfill and has no
+    // armed-vault refusal (N5: nothing to refuse; it is deliberately absent from
+    // `CLASS_1_WRITING_MIGRATIONS`).
+    Migration {
+        version: 79,
+        name: "attachment_staging",
+        up: "CREATE TABLE attachment_staging (
+                 attachment_id         BLOB    PRIMARY KEY CHECK (length(attachment_id) = 16),
+                 storage_id            TEXT    NOT NULL,
+                 wrapped_content_key   BLOB    NOT NULL,
+                 content_key_nonce     BLOB    NOT NULL,
+                 content_nonce         BLOB    NOT NULL,
+                 content_alg           TEXT    NOT NULL,
+                 plaintext_size        INTEGER NOT NULL CHECK (plaintext_size >= 0),
+                 mime_type             TEXT,
+                 create_applied        INTEGER NOT NULL DEFAULT 0 CHECK (create_applied IN (0, 1))
+             );
+             CREATE INDEX idx_attachment_staging_storage ON attachment_staging (storage_id);",
+        down: Some(
+            "DROP INDEX idx_attachment_staging_storage;
+             DROP TABLE attachment_staging;",
+        ),
+        rebuilds_read_models: false,
+        foreign_keys_off: false,
+    },
 ];
 
 /// The migrations that write class-1 rows outside a command (a backfill): `(version, what it writes)`.

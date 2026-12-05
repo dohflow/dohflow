@@ -438,6 +438,15 @@ rebase_preservation = "preserve every row byte for byte across the swap, staged 
 reference_validation = "an id with a recorded hash that differs from the bound one and that the live closure does not hold is a cache miss, never a verdict; a staged row names a blob that exists, and its key unwraps under the DEK"
 
 [[table]]
+table = "attachment_staging"
+class = "3"
+owner_bead = "personal-cfo-5ymg8.6"
+note = "Device-local: the origin's receiver-local crypto fields for an attachment its attach command creates (storage id, wrapped content key and nonces, algorithm, size, media type), keyed by the attachment id, and a create_applied marker. The origin puts them here because an unarmed vault has no epoch and an armed origin's artifact address is recorded only at its first seal; a peer's attachment stages the same fields in sync_artifacts. CreateAttachment's apply reads a row and, on a vault with a base image, RETAINS it (it keeps the wrapped key and pins the blob) until the base image passes the Create, so a rebase, a push and a pulled re-apply over a lagging base still find it after the attachment was removed; on a vault without a base image apply deletes it in the same transaction (ADR 0074 Addendum L). While it exists a key rotation re-wraps and re-addresses it and the blob sweep counts it as a name. Never replicated, exported or snapshotted."
+rebase_phase = "stable"
+rebase_preservation = "carried into the rebase scratch byte for byte BEFORE the pulled envelopes apply, so a pulled or replayed CreateAttachment finds its fields; the post-replay overlay inserts only rows the scratch lacks"
+reference_validation = "a row names a blob that exists and its key unwraps under the DEK; a row whose attachment is gone is retained, not dangling, until the base passes its Create"
+
+[[table]]
 table = "sync_live_closure"
 class = "3"
 owner_bead = "personal-cfo-1cltt.7"
