@@ -205,6 +205,8 @@ export const commands = {
 	transactionRowsByIds: (transactionIds: string[]) => typedError<TransactionRowDto[], IpcError>(__TAURI_INVOKE("transaction_rows_by_ids", { transactionIds })),
 	importStagedAnyway: (stagedTransactionId: string, idempotencyKey: string) => typedError<MutationResult, IpcError>(__TAURI_INVOKE("import_staged_anyway", { stagedTransactionId, idempotencyKey })),
 	skipStagedTransaction: (stagedTransactionId: string, idempotencyKey: string) => typedError<MutationResult, IpcError>(__TAURI_INVOKE("skip_staged_transaction", { stagedTransactionId, idempotencyKey })),
+	answerRestoreQuestion: (questionId: string, generation: number, answer: RestoreAnswerDto, idempotencyKey: string) => typedError<RestoreAnswerResultDto, IpcError>(__TAURI_INVOKE("answer_restore_question", { questionId, generation, answer, idempotencyKey })),
+	settleAnsweredRestoreQuestion: (questionId: string) => typedError<number, IpcError>(__TAURI_INVOKE("settle_answered_restore_question", { questionId })),
 	snoozeInboxItem: (itemId: string, untilDate: string, idempotencyKey: string) => typedError<MutationResult, IpcError>(__TAURI_INVOKE("snooze_inbox_item", { itemId, untilDate, idempotencyKey })),
 	dismissInboxItem: (itemId: string, reason: string, idempotencyKey: string) => typedError<MutationResult, IpcError>(__TAURI_INVOKE("dismiss_inbox_item", { itemId, reason, idempotencyKey })),
 	dismissRecurringSuggestion: (input: DismissRecurringSuggestionInput) => typedError<MutationResult, IpcError>(__TAURI_INVOKE("dismiss_recurring_suggestion", { input })),
@@ -622,7 +624,8 @@ export type BatchResultDto = {
 	source_batch_id: string | null,
 	/**
 	 *  Terminal status: `committed` / `partially_committed` / `failed` /
-	 *  `already_imported`.
+	 *  `already_imported`, or `restore_question` when every row of the file was voided: the upload is
+	 *  staged and held, and the restore question waits for the person's answer.
 	 */
 	status: string,
 	/**  Transactions staged. */
@@ -2529,6 +2532,33 @@ export type RepaymentPhilosophyDto =
 "pay_fixed_amount" |
 /**  Not set — the forecast assumes the minimum. */
 "unknown";
+
+/**
+ *  The person's answer to a restore question (`personal-cfo-0g528.3`, S3c): bring the voided rows back,
+ *  leave them voided, or import a held upload over them instead.
+ */
+export type RestoreAnswerDto =
+/**  Every voided row comes back as a fresh copy; the held upload is not imported. */
+{ kind: "restore" } |
+/**  The voided rows stay voided; the held upload is not imported. */
+{ kind: "dismiss" } |
+/**  The held upload's rows are imported over the voided ones. */
+{ kind: "import_anyway";
+/**  The held upload (a source batch id) to import. */
+batch_id: string };
+
+/**  What answering a restore question did. */
+export type RestoreAnswerResultDto = {
+	/**
+	 *  Whether this answer was the one the question settled on; `false` when another answer applied
+	 *  first (the question's state, in the Money Inbox, says what happened).
+	 */
+	won: boolean,
+	/**  Rows of the claimed upload committed over the voided ones (`import_anyway` only). */
+	committed: number,
+	/**  Held rows skipped because the question settled without them. */
+	skipped: number,
+};
 
 /**  Whether the app found a restore slot that was never committed to the registry. */
 export type RestoreRecoveryStatusDto = "clear" | "interrupted" | "unavailable";

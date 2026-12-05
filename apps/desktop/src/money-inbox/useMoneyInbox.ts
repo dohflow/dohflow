@@ -213,7 +213,10 @@ export function useMoneyInbox() {
   }, [acceptAllLowConfidenceMutation]);
 
   return {
-    items: query.data ?? null,
+    // The restore question (`restore_question`) is not rendered until its design lands
+    // (personal-cfo-0g528.3, S3c part 3): the engine and the kernel derive it already, and a row built
+    // for a staged duplicate must not stand in for it.
+    items: query.data?.filter((item) => item.item_kind !== "restore_question") ?? null,
     error: query.error?.message ?? null,
     importAnyway,
     syncConnection,

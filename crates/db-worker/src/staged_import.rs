@@ -21,8 +21,11 @@
 //! already held, and the row equals what it holds or its transaction is voided, **no command is sent**:
 //! only the staged row's bookkeeping is left. A row that differs carries on (a device that staged the
 //! first one still flags it, as it always did) with a command that records the revision. A person's
-//! "import anyway" claims nothing, and a file row whose identity is voided claims nothing either, so a
-//! re-uploaded voided file keeps restoring until the restore question exists.
+//! "import anyway" claims nothing. A **file row whose identity is held by a voided transaction** is the
+//! restore question's (`personal-cfo-0g528.3`, S3c part 2): the row is **held**, never dropped and never
+//! committed, until the question says the row's own batch may commit. It then carries the question id
+//! and generation as its `authorization`, and apply's row gate lets it replace the voided row. A
+//! provider row over a voided identity stays as it was: no command, never imported again.
 //!
 //! **Planning runs on the writer connection.** The planner is read-only SQL, but a fresh read
 //! connection costs about 75 ms to key with a passphrase, and an import decides thousands of rows. The
@@ -41,7 +44,7 @@ use crate::apply::ingestion_cmds::{
 };
 use crate::{
     ingestion, CommandMeta, DbError, DbWorker, ImportIdentityClaim, ImportIdentityComponents,
-    Outcome, WriteCommand,
+    Outcome, RestoreAuthorization, WriteCommand,
 };
 
 /// What deciding one staged row did.
@@ -58,6 +61,10 @@ pub enum StagedDecision {
     /// The row was flagged for the Money Inbox, not committed (a duplicate, or a row the ledger
     /// cannot accept). Device-local; no command.
     Flagged,
+    /// The row's file identity is held by a voided transaction and the restore question has not said
+    /// that this row's batch may commit: nothing was sent and the staged row is left as it is, to be
+    /// committed or skipped when the question is answered (C3: the re-upload is held, not dropped).
+    Held,
 }
 
 /// A row to commit: the fields of [`WriteCommand::CommitImportedTransaction`] plus the staged row it
@@ -98,8 +105,6 @@ struct PlannedClaim {
 /// and a file row whose batch has a fingerprint in section 12's form, have one. A LunchFlow row, a
 /// connector row without an id and a row under a fallback fingerprint keep the local heuristic path.
 ///
-/// A file row whose identity is held by a **voided** transaction claims nothing: re-uploading a voided
-/// file keeps restoring silently until the restore question exists (`personal-cfo-0g528.3`, S3c).
 fn claim_for(
     conn: &Connection,
     vault_id: &Uuid,
@@ -158,9 +163,6 @@ fn claim_for(
     let Ok(identity_id) = key.file_row_id(&parsed, row_ordinal) else {
         return Ok(None);
     };
-    if held(conn, identity_id)?.is_some_and(|held| held.voided) {
-        return Ok(None);
-    }
     Ok(Some(PlannedClaim {
         claim: ImportIdentityClaim {
             identity_id,
@@ -175,6 +177,8 @@ fn claim_for(
 }
 
 enum StagedPlan {
+    /// A file row over a voided identity that the restore question has not released: nothing to do.
+    Held,
     /// The derived transaction exists already: only the bookkeeping is left.
     AlreadyCommitted {
         staged_id: Uuid,
@@ -193,6 +197,7 @@ fn command_for(
     claim: Option<&PlannedClaim>,
     force: bool,
     target: crate::apply::ingestion_cmds::CommitTarget,
+    authorization: Option<RestoreAuthorization>,
 ) -> Result<WriteCommand, DbError> {
     // The category the source's own column named, when it names a real one (ADR 0045 §3); resolved
     // here so the command carries an id and apply looks nothing up by name.
@@ -218,10 +223,66 @@ fn command_for(
         category_id: category_id.map(core_ledger::CategoryId::from_uuid),
         forced: force,
         identity: claim.map(|planned| planned.claim.clone()),
-        // The planner never authorizes a row yet: the file layer that claims a restore question
-        // (personal-cfo-0g528.3, S3c part 2) sets it.
-        authorization: None,
+        authorization,
     })
+}
+
+/// Whether the planner reads the question's stored state, or assumes this row's batch has won it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Release {
+    /// The real planner: the stored question row decides.
+    FromQuestion,
+    /// The dry run of [`DbWorker::restore_claim_candidates`]: what would commit if the claim won.
+    AssumeClaimed,
+}
+
+/// The authorization a file row over a voided identity carries, when the file's question has resolved
+/// `import_anyway` and named this row's own batch as the claimed one. A question that is pending,
+/// answered another way, or won by another batch releases nothing, and the row is held; apply's row
+/// gate then decides again from the stored row, so a claim lost since is a no-op there.
+fn released_by_question(
+    conn: &Connection,
+    vault_id: &Uuid,
+    claim: &ImportIdentityClaim,
+    batch_id: Uuid,
+    release: Release,
+) -> Result<Option<RestoreAuthorization>, DbError> {
+    let ImportIdentityComponents::File {
+        file_fingerprint, ..
+    } = &claim.components
+    else {
+        return Ok(None);
+    };
+    let Ok(fingerprint) = core_ids::FileFingerprint::parse(file_fingerprint) else {
+        return Ok(None);
+    };
+    let ids = core_ids::DerivedIds::new(
+        core_ids::DerivedIdKey::for_vault(vault_id),
+        crate::IssuedAt::now(),
+        Uuid::nil(),
+    );
+    let question = crate::apply::restore_question::question_row(conn, &ids, &fingerprint)?;
+    if release == Release::AssumeClaimed {
+        // The dry run behind the issuer rule: as if the claim had already won for this batch.
+        let question_id = match &question {
+            Some(row) => row.question_id,
+            None => crate::apply::restore_question::question_id(&ids, &fingerprint)?,
+        };
+        return Ok(Some(RestoreAuthorization {
+            question_id,
+            generation: question.map_or(1, |row| row.generation.max(1)),
+        }));
+    }
+    let Some(question) = question else {
+        return Ok(None);
+    };
+    Ok((!question.pending
+        && question.outcome.as_deref() == Some("import_anyway")
+        && question.claimed_batch == Some(batch_id))
+    .then_some(RestoreAuthorization {
+        question_id: question.question_id,
+        generation: question.generation,
+    }))
 }
 
 /// Plan the commit of staged row `staged_id`. Read-only. `force` is the Money Inbox "import anyway":
@@ -231,6 +292,7 @@ fn plan_staged(
     vault_id: &Uuid,
     staged_id: Uuid,
     force: bool,
+    release: Release,
 ) -> Result<StagedPlan, DbError> {
     let staged = ingestion::read_staged_transaction(conn, staged_id)?.ok_or_else(staged_missing)?;
     if staged.commit_status == "committed" {
@@ -254,45 +316,56 @@ fn plan_staged(
     };
 
     // Step 0a: the identity is held already (another device's commit, a backfill, an earlier refresh).
-    // A row that is equal to what the identity holds, or whose transaction the person voided, is not
-    // committed and no command is sent: only the bookkeeping is left. A differing row carries on, with
-    // a command that records the revision.
+    // A row that is equal to what the identity holds, or whose provider transaction the person voided,
+    // is not committed and no command is sent: only the bookkeeping is left. A differing row carries
+    // on, with a command that records the revision. A **file** row over a voided transaction is the
+    // restore question's: it commits only when the question releases its batch, with the
+    // authorization the row gate reads, and is held until then.
     let mut revision_target = None;
     let mut identity_held = false;
+    let mut authorization = None;
     if let Some(planned) = &claim {
         if let Some(held) = held(conn, planned.claim.identity_id)? {
             identity_held = true;
-            match commit_target(conn, &staged)? {
-                Ok(target) if import_date_is_valid(target.occurred_at) => {
-                    let account = staged
-                        .proposed_account_id
-                        .expect("commit_target found the account, so the row has one");
-                    let incoming = Snapshot::of(
-                        planned.provider.clone(),
-                        account,
-                        &target.amount,
-                        &target.occurred_at,
-                    );
-                    if held.voided
-                        || changed_fields(&planned.claim.components, &held.snapshot, &incoming)
-                            .is_empty()
-                    {
+            if held.voided && planned.provider.is_none() {
+                authorization =
+                    released_by_question(conn, vault_id, &planned.claim, batch_id, release)?;
+                if authorization.is_none() {
+                    return Ok(StagedPlan::Held);
+                }
+            } else {
+                match commit_target(conn, &staged)? {
+                    Ok(target) if import_date_is_valid(target.occurred_at) => {
+                        let account = staged
+                            .proposed_account_id
+                            .expect("commit_target found the account, so the row has one");
+                        let incoming = Snapshot::of(
+                            planned.provider.clone(),
+                            account,
+                            &target.amount,
+                            &target.occurred_at,
+                        );
+                        if held.voided
+                            || changed_fields(&planned.claim.components, &held.snapshot, &incoming)
+                                .is_empty()
+                        {
+                            return Ok(StagedPlan::AlreadyCommitted {
+                                staged_id,
+                                transaction_id: held.transaction_id,
+                            });
+                        }
+                        revision_target = Some(target);
+                    }
+                    // A row the ledger cannot accept is planned (and flagged) the usual way, but a
+                    // voided identity's row is never imported again.
+                    _ if held.voided => {
                         return Ok(StagedPlan::AlreadyCommitted {
                             staged_id,
                             transaction_id: held.transaction_id,
                         });
                     }
-                    revision_target = Some(target);
+                    _ => {}
                 }
-                // A row the ledger cannot accept is planned (and flagged) the usual way, but a
-                // voided identity's row is never imported again.
-                _ if held.voided => {
-                    return Ok(StagedPlan::AlreadyCommitted {
-                        staged_id,
-                        transaction_id: held.transaction_id,
-                    });
-                }
-                _ => {}
             }
         }
     }
@@ -304,6 +377,7 @@ fn plan_staged(
             claim.as_ref(),
             false,
             target,
+            None,
         )?)),
         None => None,
     };
@@ -388,7 +462,15 @@ fn plan_staged(
 
     let command = match revision {
         Some(command) => *command,
-        None => command_for(conn, &staged, transaction_id, claim.as_ref(), force, target)?,
+        None => command_for(
+            conn,
+            &staged,
+            transaction_id,
+            claim.as_ref(),
+            force,
+            target,
+            authorization,
+        )?,
     };
     Ok(StagedPlan::Commit(Box::new(PlannedCommit {
         staged_id,
@@ -433,15 +515,27 @@ impl DbWorker {
                 if let Ok(StagedPlan::AlreadyCommitted {
                     staged_id,
                     transaction_id,
-                }) = plan_staged(&guard.conn, &vault_id, staged.as_uuid(), force)
-                {
+                }) = plan_staged(
+                    &guard.conn,
+                    &vault_id,
+                    staged.as_uuid(),
+                    force,
+                    Release::FromQuestion,
+                ) {
                     ingestion::mark_staged_committed(&guard.conn, staged_id, transaction_id)?;
                 }
                 return Ok(StagedDecision::Committed(Outcome::Replayed { op_seq }));
             }
-            plan_staged(&guard.conn, &vault_id, staged.as_uuid(), force)?
+            plan_staged(
+                &guard.conn,
+                &vault_id,
+                staged.as_uuid(),
+                force,
+                Release::FromQuestion,
+            )?
         };
         match plan {
+            StagedPlan::Held => Ok(StagedDecision::Held),
             StagedPlan::AlreadyCommitted {
                 staged_id,
                 transaction_id,
@@ -555,5 +649,92 @@ impl DbWorker {
         }
         ingestion::mark_staged_skipped(&guard.conn, staged.id)?;
         Ok(())
+    }
+}
+
+/// A row of a held batch that would commit if the batch won the restore question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClaimCandidate {
+    /// The staged row.
+    pub staged: StagedTransactionId,
+    /// The row's ordinal in its file.
+    pub ordinal: u32,
+    /// The row's source record.
+    pub source_record_id: core_ledger::SourceRecordId,
+}
+
+impl DbWorker {
+    /// The rows of held batch `batch` that **would commit** if it won the restore question, in ordinal
+    /// order: the planner is run read-only on each staged row as if the claim had already won, so a
+    /// row that would be flagged (a duplicate, an unreadable row) or that has nothing to replace is not
+    /// among them. A device claims only for a batch with at least one of these, and the claim's source
+    /// record is the first one's (the issuer rule that keeps a claim from parking the question).
+    ///
+    /// # Errors
+    /// [`DbError`] on a storage failure.
+    pub fn restore_claim_candidates(&self, batch: Uuid) -> Result<Vec<ClaimCandidate>, DbError> {
+        let guard = self.lock();
+        let vault_id: Uuid = guard.conn.query_row(
+            "SELECT vault_id FROM vault_metadata WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let rows: Vec<(Uuid, i64, Uuid)> = {
+            let mut stmt = guard.conn.prepare(
+                "SELECT st.id, st.row_ordinal, st.source_record_id
+                   FROM staged_transactions st
+                   JOIN source_records sr ON sr.id = st.source_record_id
+                  WHERE sr.source_batch_id = ?1 AND st.commit_status = 'staged'
+                    AND st.row_ordinal IS NOT NULL
+                  ORDER BY st.row_ordinal, st.id",
+            )?;
+            let rows = stmt
+                .query_map([batch], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let mut out = Vec::new();
+        for (staged, ordinal, record) in rows {
+            let Ok(ordinal) = u32::try_from(ordinal) else {
+                continue;
+            };
+            if matches!(
+                plan_staged(
+                    &guard.conn,
+                    &vault_id,
+                    staged,
+                    false,
+                    Release::AssumeClaimed
+                )?,
+                StagedPlan::Commit(_)
+            ) {
+                out.push(ClaimCandidate {
+                    staged: StagedTransactionId::from_uuid(staged),
+                    ordinal,
+                    source_record_id: core_ledger::SourceRecordId::from_uuid(record),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The staged rows of `batch` still waiting (neither committed, flagged nor skipped), in ordinal
+    /// order.
+    ///
+    /// # Errors
+    /// [`DbError`] on a storage failure.
+    pub fn held_staged_rows(&self, batch: Uuid) -> Result<Vec<StagedTransactionId>, DbError> {
+        let guard = self.lock();
+        let mut stmt = guard.conn.prepare(
+            "SELECT st.id FROM staged_transactions st
+               JOIN source_records sr ON sr.id = st.source_record_id
+              WHERE sr.source_batch_id = ?1 AND st.commit_status = 'staged'
+              ORDER BY st.row_ordinal, st.id",
+        )?;
+        let rows = stmt
+            .query_map([batch], |r| r.get::<_, Uuid>(0))?
+            .map(|id| id.map(StagedTransactionId::from_uuid))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 }

@@ -41,12 +41,13 @@ pub use db_worker::{
     CardStatementForecastView, CardStatementHistoryView, CashAvailability, CashFlowHistory,
     CashTiers, CategoryFilter, CategorySource, CategorySpend, CategoryView, ComfortBand,
     CommandMeta, CommitmentView, ConnectorConnectionRow, ConnectorLinkRow, DayBalance,
-    DebtTermsInput, DebtTermsView, DriftFactorView, DurableJobView, ForecastAssumptionSpec,
-    ForecastDayView, ForecastEventView, ForecastReadiness, ForecastView, GroupSeriesView,
-    HistoryDay, ImportedTransactionFields, IncomeSourceView, LoanDoubleCount, LoanOverlapDraft,
-    LoanPaymentMatch, ManualEntry, MatchStrength, MatchedBy, MoneyInboxItem, MultiSeriesForecast,
-    NewScenario, Outcome, PayoffDebtSeries, PayoffPlanView, ReadinessFactor, RecurringBillView,
-    RecurringCandidateView, RecurringInstanceRow, RecurringTransferView, RepaymentPhilosophy,
+    DebtTermsInput, DebtTermsView, DriftFactorView, DurableJobView, FileImportCheck,
+    ForecastAssumptionSpec, ForecastDayView, ForecastEventView, ForecastReadiness, ForecastView,
+    GroupSeriesView, HistoryDay, ImportedTransactionFields, IncomeSourceView, LoanDoubleCount,
+    LoanOverlapDraft, LoanPaymentMatch, ManualEntry, MatchStrength, MatchedBy, MoneyInboxItem,
+    MultiSeriesForecast, NewScenario, Outcome, PayoffDebtSeries, PayoffPlanView, ReadinessFactor,
+    RecurringBillView, RecurringCandidateView, RecurringInstanceRow, RecurringTransferView,
+    RepaymentPhilosophy, ReplayedAnswer, RestoreOutcome, RestoreQuestionInfo, RestoreQuestionState,
     RevertBlocker, RevertChange, RevertLine, RevertPreview, ReviewStatus, ScenarioStatus,
     ScenarioView, SpendBreakdown, SpendFilters, SplitLineInput, SplitLineView, StagedDecision,
     TagView, TransactionDisplayRow, TransactionPage, TransactionPageQuery, TransactionRow,
@@ -2682,7 +2683,8 @@ pub struct BatchResult {
     /// The source batch id (display string), if a batch was created.
     pub source_batch_id: Option<String>,
     /// Terminal status: `committed` / `partially_committed` / `failed` /
-    /// `already_imported`.
+    /// `already_imported`, or `restore_question` when every row of the file was voided: the upload is
+    /// staged and held, and the restore question waits for the person's answer.
     pub status: String,
     /// Staged transactions in the batch.
     pub staged: u32,
@@ -2706,6 +2708,32 @@ pub struct BatchResult {
     /// user chose not to import that account. Not counted in `skipped_rows`,
     /// which is about rows the parse could not read. `0` on every other path.
     pub skipped_unmapped: u32,
+}
+
+/// The person's answer to a restore question (ADR 0074 Addendum J items 5 and 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreAnswer {
+    /// Bring every voided row back as a fresh copy; the held upload is not imported.
+    Restore,
+    /// Leave the voided rows voided; the held upload is not imported.
+    Dismiss,
+    /// Import this held upload's rows over the voided ones instead.
+    ImportAnyway {
+        /// The held batch to import (one of [`RestoreQuestionInfo::held_batches`]).
+        batch: SourceBatchId,
+    },
+}
+
+/// What [`Kernel::answer_restore_question`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreAnswerResult {
+    /// Whether the answer was the one the question settled on. `false` when another answer applied
+    /// first (this one is then an applied no-op, and the question's state says what happened).
+    pub won: bool,
+    /// Rows of the claimed upload committed over the voided ones (`ImportAnyway` only).
+    pub committed: u32,
+    /// Held rows skipped because the question settled without them.
+    pub skipped: u32,
 }
 
 /// Where a file import's rows land (personal-cfo-tulv).
@@ -3344,9 +3372,24 @@ impl Kernel {
     ) -> Result<BatchResult, KernelError> {
         let fingerprint = content_fingerprint(&input.bytes);
 
-        // File-level dedupe (ADR 0014 §3): an exact re-upload is skipped without
-        // re-parsing.
-        if let Some(existing) = self.worker.batch_with_fingerprint(&fingerprint)? {
+        // File-level dedupe (ADR 0014 §3): an exact re-upload is skipped without re-parsing. A file
+        // whose every row was voided asks the restore question instead (ADR 0074 Addendum J item 5),
+        // and a vault that re-imported such a file silently before the question existed settles that
+        // first, so the upload is then simply "already imported".
+        let mut check = self.worker.file_import_check(&fingerprint)?;
+        if check == FileImportCheck::SettleInterim {
+            self.worker.dispatch(
+                next_meta(meta),
+                WriteCommand::RepointImportIdentities {
+                    file_fingerprint: fingerprint.clone(),
+                },
+            )?;
+            check = self.worker.file_import_check(&fingerprint)?;
+        }
+        // Whatever is left but "new" (the question, or an interim that did not settle) holds the
+        // upload: its rows are staged and wait for the person's answer (C3).
+        let held = check != FileImportCheck::New;
+        if let FileImportCheck::AlreadyImported(existing) = check {
             return Ok(BatchResult {
                 source_batch_id: Some(existing.to_string()),
                 status: "already_imported".to_owned(),
@@ -3375,7 +3418,7 @@ impl Kernel {
                 batch_id,
                 source_type,
                 source_name,
-                Some(fingerprint),
+                Some(fingerprint.clone()),
                 Some(report.plugin_version.clone()),
             ),
         ))?;
@@ -3414,6 +3457,35 @@ impl Kernel {
                     .stage_parsed_batch_routed(batch_id.as_uuid(), &parsed, map)?
             }
         };
+        if held {
+            // The re-upload of a file whose rows were all voided: raise the question (apply decides
+            // whether it opens, and at which generation), then leave the staged rows alone until it
+            // is answered. Staged and held, never dropped and never silently restored (C3).
+            self.worker.dispatch(
+                next_meta(meta),
+                WriteCommand::RaiseRestoreQuestion {
+                    file_fingerprint: fingerprint.clone(),
+                },
+            )?;
+            let (total, _, _) = self.worker.staged_commit_tally(batch_id.as_uuid())?;
+            self.dispatch(CommandEnvelope::new(
+                next_meta(meta),
+                UpdateBatchState::new(batch_id, "staged", i64::from(total), 0, 0),
+            ))?;
+            self.worker.rebuild_money_inbox()?;
+            let (skipped_rows, warnings) = import_warnings(&parsed);
+            return Ok(BatchResult {
+                source_batch_id: Some(batch_id.to_string()),
+                status: "restore_question".to_owned(),
+                staged: total,
+                committed: 0,
+                flagged: 0,
+                auto_categorized: 0,
+                skipped_rows,
+                warnings,
+                skipped_unmapped: u32::try_from(not_routed).unwrap_or(u32::MAX),
+            });
+        }
         for staged_id in &staged_ids {
             self.worker.commit_staged(
                 next_meta(meta),
@@ -4396,6 +4468,249 @@ impl Kernel {
         Ok(decision)
     }
 
+    /// The restore questions this device lists, each with its derived state (pending, being imported
+    /// here or on another device, answered), the file's name and how many of its rows are voided. A
+    /// question is listed from the class-1 question row on every device, whether or not the device
+    /// holds an upload of the file. Read-only.
+    ///
+    /// # Errors
+    /// [`KernelError`] on a persistence failure.
+    pub fn restore_questions(&self) -> Result<Vec<RestoreQuestionInfo>, KernelError> {
+        Ok(self.worker.restore_questions()?)
+    }
+
+    /// Answer a restore question (ADR 0074 Addendum J items 5 and 9).
+    ///
+    /// `Restore` and `Dismiss` send one command, on any device that lists the question, whether or not
+    /// it holds an upload of the file. `ImportAnyway` needs a held upload: it sends one
+    /// `ClaimImportAnyway` and, if that claim is the one the question settled on, the claimed upload's
+    /// rows, each with the authorization apply's row gate reads. The claim is issued only for a batch
+    /// with at least one row that would commit, and names the lowest such row's record. The claim and
+    /// its rows share one correlation id, and each row's causation id is the claim's command id
+    /// (condition C). Whether this answer won is read from what its own command did (an audit line
+    /// keyed by its command id), never from a scan of the log. When it won, whatever the question
+    /// settled without (the other held uploads of the file, or every held row after a restore or a
+    /// dismissal) is skipped, so no staged row is left behind; when it lost, the held rows are left
+    /// for the "answered on another device" state to show.
+    ///
+    /// # Errors
+    /// [`KernelError::Validation`] for a question this device does not list, a batch that is not one
+    /// of its held uploads, or an upload with no row that would commit; a persistence error otherwise.
+    pub fn answer_restore_question(
+        &self,
+        meta: CommandMeta,
+        question_id: uuid::Uuid,
+        generation: u32,
+        answer: RestoreAnswer,
+    ) -> Result<RestoreAnswerResult, KernelError> {
+        // A retry whose idempotency key already applied as an answer reports what that original
+        // command did and finishes what it left, whether or not the question is still listed.
+        if let Some(replayed) = self.worker.replayed_answer(&meta.idempotency_key)? {
+            return self.finish_replayed_answer(question_id, generation, &replayed);
+        }
+        let info = self.listed_restore_question(question_id)?;
+        let command_id = meta.command_id;
+        let claimed = match answer {
+            RestoreAnswer::Restore => {
+                self.worker.dispatch(
+                    meta,
+                    WriteCommand::ConfirmRestore {
+                        question_id,
+                        file_fingerprint: info.file_fingerprint.clone(),
+                        generation,
+                    },
+                )?;
+                None
+            }
+            RestoreAnswer::Dismiss => {
+                self.worker.dispatch(
+                    meta,
+                    WriteCommand::DismissRestore {
+                        question_id,
+                        generation,
+                    },
+                )?;
+                None
+            }
+            RestoreAnswer::ImportAnyway { batch } => {
+                let batch = batch.as_uuid();
+                if !info.held_batches.contains(&batch) {
+                    return Err(KernelError::Validation(
+                        "that upload is not one this question is holding".to_owned(),
+                    ));
+                }
+                let candidates = self.worker.restore_claim_candidates(batch)?;
+                let Some(first) = candidates.first() else {
+                    return Err(KernelError::Validation(
+                        "no row of that upload would be imported".to_owned(),
+                    ));
+                };
+                self.worker.dispatch(
+                    meta.clone(),
+                    WriteCommand::ClaimImportAnyway {
+                        question_id,
+                        generation,
+                        source_record_id: first.source_record_id,
+                    },
+                )?;
+                Some((batch, meta))
+            }
+        };
+        let won = self.worker.answer_took_effect(command_id)?;
+        let (committed, keep) = match (won, claimed) {
+            (true, Some((batch, claim_meta))) => {
+                (self.commit_held_rows(batch, &claim_meta)?, Some(batch))
+            }
+            _ => (0, None),
+        };
+        let skipped = if won {
+            self.skip_held_rows(&info.held_batches, keep)?
+        } else {
+            0
+        };
+        self.worker.rebuild_money_inbox()?;
+        Ok(RestoreAnswerResult {
+            won,
+            committed,
+            skipped,
+        })
+    }
+
+    /// The result of a retried answer call (same idempotency key as an applied answer). Whether it
+    /// won is read from the **original** command's audit line. A win finishes what the first call may
+    /// not have: an import-anyway commits its still-held rows with the stored claim's correlation and
+    /// cause (no second claim), and the uploads the question settled without are skipped. Only a
+    /// question still at the replayed generation is finished: a question keeps its id when a later
+    /// upload reopens it, and a late retry of an older answer must not touch the newer generation's
+    /// held upload. A question no longer listed has nothing left to finish.
+    fn finish_replayed_answer(
+        &self,
+        question_id: uuid::Uuid,
+        generation: u32,
+        replayed: &ReplayedAnswer,
+    ) -> Result<RestoreAnswerResult, KernelError> {
+        if replayed.question_id != question_id || replayed.generation != generation {
+            return Err(KernelError::Validation(
+                "that idempotency key was used for a different answer".to_owned(),
+            ));
+        }
+        let won = self.worker.answer_took_effect(replayed.command_id)?;
+        let (mut committed, mut skipped) = (0, 0);
+        if won {
+            if let Some(info) = self
+                .worker
+                .restore_questions()?
+                .into_iter()
+                .find(|question| {
+                    question.question_id == question_id && question.generation == generation
+                })
+            {
+                let keep = match &replayed.claim {
+                    Some((batch, seed)) => {
+                        committed = self.commit_held_rows(*batch, seed)?;
+                        Some(*batch)
+                    }
+                    None => None,
+                };
+                skipped = self.skip_held_rows(&info.held_batches, keep)?;
+            }
+            self.worker.rebuild_money_inbox()?;
+        }
+        Ok(RestoreAnswerResult {
+            won,
+            committed,
+            skipped,
+        })
+    }
+
+    /// Settle a restore question on this device, with nothing for the person to choose: an upload
+    /// whose claim won but whose rows were never all sent is **resumed** (its held rows commit with the
+    /// stored claim's correlation and cause, and no second claim is sent), and a question answered
+    /// without this device's upload (on another device, or by a restore or a dismissal) has its held
+    /// rows skipped so nothing stays staged. A row this device marked committed for a claim that lost
+    /// on a rebase (its transaction never exists) is reset to skipped too. Returns how many rows were
+    /// committed, skipped or reset. A
+    /// question still pending, or whose claimed upload is being imported on another device, is left
+    /// alone.
+    ///
+    /// # Errors
+    /// [`KernelError::Validation`] for a question this device does not list, or an import-anyway claim
+    /// that is missing from the log; a persistence error otherwise.
+    pub fn settle_answered_restore_question(
+        &self,
+        question_id: uuid::Uuid,
+    ) -> Result<u32, KernelError> {
+        let info = self.listed_restore_question(question_id)?;
+        let settled = match info.state {
+            RestoreQuestionState::ImportingHere { batch } => {
+                let seed = self
+                    .worker
+                    .restore_claim_seed(question_id, info.generation)?
+                    .ok_or_else(|| {
+                        KernelError::Validation(
+                            "the import-anyway claim of that question is not in the log".to_owned(),
+                        )
+                    })?;
+                let committed = self.commit_held_rows(batch, &seed)?;
+                committed + self.skip_held_rows(&info.held_batches, Some(batch))?
+            }
+            RestoreQuestionState::Answered { .. } => {
+                self.skip_held_rows(&info.held_batches, None)?
+                    + self
+                        .worker
+                        .skip_dangling_staged_rows(&info.file_fingerprint)?
+            }
+            _ => 0,
+        };
+        self.worker.rebuild_money_inbox()?;
+        Ok(settled)
+    }
+
+    /// The question this device lists under `question_id`.
+    fn listed_restore_question(
+        &self,
+        question_id: uuid::Uuid,
+    ) -> Result<RestoreQuestionInfo, KernelError> {
+        self.worker
+            .restore_questions()?
+            .into_iter()
+            .find(|question| question.question_id == question_id)
+            .ok_or_else(|| {
+                KernelError::Validation("no restore question is waiting on that id".to_owned())
+            })
+    }
+
+    /// Commit every held row of the claimed `batch`, each with the authorization the row gate reads
+    /// and metadata derived from the claim's (`seed`): the claim's correlation id, the claim's command
+    /// id as the cause. Returns how many committed.
+    fn commit_held_rows(&self, batch: uuid::Uuid, seed: &CommandMeta) -> Result<u32, KernelError> {
+        let mut committed = 0;
+        for staged in self.worker.held_staged_rows(batch)? {
+            if let StagedDecision::Committed(_) =
+                self.worker.commit_staged(next_meta(seed), staged, false)?
+            {
+                committed += 1;
+            }
+        }
+        Ok(committed)
+    }
+
+    /// Skip every held row of `batches` except those of `keep`.
+    fn skip_held_rows(
+        &self,
+        batches: &[uuid::Uuid],
+        keep: Option<uuid::Uuid>,
+    ) -> Result<u32, KernelError> {
+        let mut skipped = 0;
+        for batch in batches.iter().filter(|batch| Some(**batch) != keep) {
+            for staged in self.worker.held_staged_rows(*batch)? {
+                self.worker.skip_staged(staged)?;
+                skipped += 1;
+            }
+        }
+        Ok(skipped)
+    }
+
     /// Money Inbox "skip": mark a flagged staged transaction skipped without a ledger write
     /// (ADR 0014 §7, personal-cfo-asqy). Device-local, so it writes no operation-log entry and
     /// nothing replicates. The Money Inbox is rebuilt, so the item clears.
@@ -5102,6 +5417,9 @@ impl Kernel {
             .record_outcome(Metric::RestoreOutcome, DiagnosticOutcome::Success);
     }
 }
+
+#[cfg(test)]
+mod restore_question_tests;
 
 #[cfg(test)]
 mod tests {

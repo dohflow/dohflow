@@ -1627,7 +1627,8 @@ pub struct BatchResultDto {
     /// The source batch id (UUID string), if a batch was created.
     pub source_batch_id: Option<String>,
     /// Terminal status: `committed` / `partially_committed` / `failed` /
-    /// `already_imported`.
+    /// `already_imported`, or `restore_question` when every row of the file was voided: the upload is
+    /// staged and held, and the restore question waits for the person's answer.
     pub status: String,
     /// Transactions staged.
     pub staged: u32,
@@ -1648,6 +1649,34 @@ pub struct BatchResultDto {
     /// Rows left out because the user chose not to import their source
     /// account (personal-cfo-tulv `account_map`). Not part of `skipped_rows`.
     pub skipped_unmapped: u32,
+}
+
+/// The person's answer to a restore question (`personal-cfo-0g528.3`, S3c): bring the voided rows back,
+/// leave them voided, or import a held upload over them instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RestoreAnswerDto {
+    /// Every voided row comes back as a fresh copy; the held upload is not imported.
+    Restore,
+    /// The voided rows stay voided; the held upload is not imported.
+    Dismiss,
+    /// The held upload's rows are imported over the voided ones.
+    ImportAnyway {
+        /// The held upload (a source batch id) to import.
+        batch_id: String,
+    },
+}
+
+/// What answering a restore question did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct RestoreAnswerResultDto {
+    /// Whether this answer was the one the question settled on; `false` when another answer applied
+    /// first (the question's state, in the Money Inbox, says what happened).
+    pub won: bool,
+    /// Rows of the claimed upload committed over the voided ones (`import_anyway` only).
+    pub committed: u32,
+    /// Held rows skipped because the question settled without them.
+    pub skipped: u32,
 }
 
 /// One issue the parser reported for an import (personal-cfo-pxi.10).

@@ -65,6 +65,7 @@ pub use connectors::{ConnectorConnectionRow, ConnectorFeed, ConnectorLinkRow};
 mod commitments;
 mod debt;
 mod dedupe_reshape;
+mod file_import;
 mod forecast;
 mod forecast_actualize;
 mod forecast_backtest;
@@ -121,9 +122,12 @@ pub use attachments::AttachmentMeta;
 pub use backup_history::{BackupHistoryEntry, BackupHistoryKind};
 pub use categories::CategoryView;
 pub use commitments::CommitmentView;
+pub use file_import::{
+    FileImportCheck, ReplayedAnswer, RestoreOutcome, RestoreQuestionInfo, RestoreQuestionState,
+};
 pub use import_identity::{ImportIdentityClaim, ImportIdentityComponents, RestoreAuthorization};
 pub use money_inbox::MoneyInboxItem;
-pub use staged_import::StagedDecision;
+pub use staged_import::{ClaimCandidate, StagedDecision};
 
 /// The schema version a fully-migrated vault is at — the highest migration this
 /// build knows. Newer backups and ordinary existing-vault version witnesses
@@ -2959,6 +2963,7 @@ impl DbWorker {
             })
             .collect();
         items.extend(money_inbox::connector_error_items(&conn)?);
+        items.extend(money_inbox::restore_question_items(&conn)?);
         // Durable jobs are canonical local state (class 3), so a terminal
         // failure can be derived into the same triage surface without a
         // second hand-written queue.  The payload contains only the safe job

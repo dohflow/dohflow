@@ -20,14 +20,14 @@ use finance_kernel::{
     Kernel, LinkBillToLoan, LoanOverlapDraft, MarkReviewed, Money, MoveCategory, NewScenario,
     ParserHints, ParserInput, ParserLimits, RecategorizeTransaction, RecurringEventId,
     RecurringTransferId, ReinstateAccount, ReinstateCategory, ReinstateIncomeSource,
-    ReinstateRecurringBill, ReinstateRecurringTransfer, RestoreIncomeSource, RestoreRecurringBill,
-    RevertScenarioApply, ScenarioStatus, SetAccountLink, SetAccountNote, SetAccountSubtype,
-    SetBillAutopay, SetBillNotLoanPayment, SetCardStatementBalance, SetDebtTerms, SetNote,
-    SetSplits, SetTags, SnoozeInboxItem, SourceBatchId, SourceRecordId, SpendFilters,
-    StagedDecision, SystemClock, TagId, TransactionId, UnconfirmObligation, UnlinkBillFromLoan,
-    UpdateAccount, UpdateBatchState, UpdateCategory, UpdateIncomeSource, UpdateRecurringBill,
-    VaultController, VaultState, VoidTransaction, COMFORT_BAND_UPPER_KEY, MINIMUM_CASH_FLOOR_KEY,
-    REPORTING_CURRENCY_KEY,
+    ReinstateRecurringBill, ReinstateRecurringTransfer, RestoreAnswer, RestoreIncomeSource,
+    RestoreRecurringBill, RevertScenarioApply, ScenarioStatus, SetAccountLink, SetAccountNote,
+    SetAccountSubtype, SetBillAutopay, SetBillNotLoanPayment, SetCardStatementBalance,
+    SetDebtTerms, SetNote, SetSplits, SetTags, SnoozeInboxItem, SourceBatchId, SourceRecordId,
+    SpendFilters, StagedDecision, SystemClock, TagId, TransactionId, UnconfirmObligation,
+    UnlinkBillFromLoan, UpdateAccount, UpdateBatchState, UpdateCategory, UpdateIncomeSource,
+    UpdateRecurringBill, VaultController, VaultState, VoidTransaction, COMFORT_BAND_UPPER_KEY,
+    MINIMUM_CASH_FLOOR_KEY, REPORTING_CURRENCY_KEY,
 };
 use job_runtime::{CancellationToken, JobExecutor, JobRunReport};
 use uuid::Uuid;
@@ -55,15 +55,15 @@ use crate::ipc::dto::{
     MoneyDto, MoneyInboxItemDto, MoveCategoryInput, MultiSeriesForecastDto, MutationResult,
     RecordTransactionInput, RecordTransactionResult, RecordTransferInput, RecurringBillDto,
     RecurringBillOccurrenceDto, RecurringCandidateDto, RecurringTransferDto,
-    ReleaseUpdateFailureKind, RestoreRecoveryStatusDto, RevertPreviewDto, RotateVaultKeyInput,
-    ScenarioDto, SetBillAutopayInput, SetCardStatementBalanceInput, SetDebtTermsInput,
-    SetScenarioExpiryInput, SourcePresetDto, SpendBreakdownDto, SpendByCategoryInput, SplitLineDto,
-    SplitLineInputDto, TagViewDto, TouchIdEnableDto, TouchIdEnableInput, TouchIdStateDto,
-    TouchIdStatusDto, TouchIdUnlockDto, TransactionPageDto, TransactionPageInput,
-    TransactionRowDto, UnconfirmObligationInput, UnconfirmedOccurrenceDto, UpdateAccountInput,
-    UpdateBatchStateInput, UpdateCategoryInput, UpdateIncomeSourceInput,
-    UpdateManualFutureEntryInput, UpdateRecurringBillInput, UpdateScenarioInput, VaultHealthDto,
-    VaultListDto, VaultStatusDto, VaultSummaryDto,
+    ReleaseUpdateFailureKind, RestoreAnswerDto, RestoreAnswerResultDto, RestoreRecoveryStatusDto,
+    RevertPreviewDto, RotateVaultKeyInput, ScenarioDto, SetBillAutopayInput,
+    SetCardStatementBalanceInput, SetDebtTermsInput, SetScenarioExpiryInput, SourcePresetDto,
+    SpendBreakdownDto, SpendByCategoryInput, SplitLineDto, SplitLineInputDto, TagViewDto,
+    TouchIdEnableDto, TouchIdEnableInput, TouchIdStateDto, TouchIdStatusDto, TouchIdUnlockDto,
+    TransactionPageDto, TransactionPageInput, TransactionRowDto, UnconfirmObligationInput,
+    UnconfirmedOccurrenceDto, UpdateAccountInput, UpdateBatchStateInput, UpdateCategoryInput,
+    UpdateIncomeSourceInput, UpdateManualFutureEntryInput, UpdateRecurringBillInput,
+    UpdateScenarioInput, VaultHealthDto, VaultListDto, VaultStatusDto, VaultSummaryDto,
 };
 #[cfg(desktop)]
 use crate::ipc::dto::{ApplyUpdateResultDto, UpdateStatusDto};
@@ -4548,7 +4548,9 @@ pub fn import_staged_anyway_impl(
                 StagedDecision::Committed(outcome) => outcome.into(),
                 // A crash had left the commit done and the staged row unmarked; the retry finished
                 // the bookkeeping. Nothing new was written to the ledger: a replay.
-                StagedDecision::AlreadyCommitted | StagedDecision::Flagged => MutationResult {
+                StagedDecision::AlreadyCommitted
+                | StagedDecision::Flagged
+                | StagedDecision::Held => MutationResult {
                     op_seq: 0,
                     replayed: true,
                 },
@@ -4597,6 +4599,79 @@ pub fn skip_staged_transaction(
     idempotency_key: String,
 ) -> Result<MutationResult, IpcError> {
     skip_staged_transaction_impl(state.inner(), staged_transaction_id, idempotency_key)
+}
+
+/// Answer a restore question (`personal-cfo-0g528.3`, S3c; ADR 0074 Addendum J items 5 and 9): restore
+/// the voided rows, leave them voided, or import a held upload over them. The question's id and
+/// generation come from its Money Inbox item, and the answer applies only while the question is still
+/// pending at that generation (otherwise the result says it did not win).
+pub fn answer_restore_question_impl(
+    state: &AppState,
+    question_id: String,
+    generation: u32,
+    answer: RestoreAnswerDto,
+    idempotency_key: String,
+) -> Result<RestoreAnswerResultDto, IpcError> {
+    with_kernel(state, |kernel| {
+        let id = Uuid::parse_str(question_id.trim()).map_err(|_| {
+            IpcError::Validation(format!("not a valid restore question id: {question_id:?}"))
+        })?;
+        let answer = match answer {
+            RestoreAnswerDto::Restore => RestoreAnswer::Restore,
+            RestoreAnswerDto::Dismiss => RestoreAnswer::Dismiss,
+            RestoreAnswerDto::ImportAnyway { batch_id } => RestoreAnswer::ImportAnyway {
+                batch: parse_source_batch_id(&batch_id)?,
+            },
+        };
+        let result =
+            kernel.answer_restore_question(user_meta(&idempotency_key), id, generation, answer)?;
+        Ok(RestoreAnswerResultDto {
+            won: result.won,
+            committed: result.committed,
+            skipped: result.skipped,
+        })
+    })
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn answer_restore_question(
+    state: tauri::State<'_, AppState>,
+    question_id: String,
+    generation: u32,
+    answer: RestoreAnswerDto,
+    idempotency_key: String,
+) -> Result<RestoreAnswerResultDto, IpcError> {
+    answer_restore_question_impl(
+        state.inner(),
+        question_id,
+        generation,
+        answer,
+        idempotency_key,
+    )
+}
+
+/// Settle a restore question that was answered without this device's upload: skip the upload's held
+/// rows so nothing stays staged. Returns how many rows it skipped. Device-local.
+pub fn settle_answered_restore_question_impl(
+    state: &AppState,
+    question_id: String,
+) -> Result<u32, IpcError> {
+    with_kernel(state, |kernel| {
+        let id = Uuid::parse_str(question_id.trim()).map_err(|_| {
+            IpcError::Validation(format!("not a valid restore question id: {question_id:?}"))
+        })?;
+        Ok(kernel.settle_answered_restore_question(id)?)
+    })
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn settle_answered_restore_question(
+    state: tauri::State<'_, AppState>,
+    question_id: String,
+) -> Result<u32, IpcError> {
+    settle_answered_restore_question_impl(state.inner(), question_id)
 }
 
 /// Snooze a Money Inbox item until `until_date` (`YYYY-MM-DD`) — hide it from the
