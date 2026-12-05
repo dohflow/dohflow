@@ -1601,11 +1601,14 @@ addendum fixes how the mark is carried. It changes no decision above. Nothing he
    position and stored in a device-derived class-3 table, `sync_lost_attachments`. The `attachments` row
    keeps its logical metadata and no device's local bytes change, so a later re-attach stays possible
    (it is not part of this decision).
-3. **Cumulative, on every snapshot.** Each key-changing snapshot carries the previous set plus the
-   entries it adds, tagged with the key epoch that added them, and so does every later snapshot of the
-   same epoch (`publishSnapshot`), because a device can bootstrap from either. An entry whose attachments
-   row is absent at the snapshot's position is dropped, which is deterministic: two exporters at one
-   position carry one set.
+3. **Cumulative and permanent, on every snapshot.** Each key-changing snapshot carries the previous set
+   plus the entries it adds, tagged with the key epoch that added them, and so does every later snapshot
+   of the same epoch (`publishSnapshot`), because a device can bootstrap from either. No snapshot drops an
+   entry: a set that depended on which rows exist would give a member that bootstrapped from a
+   re-snapshot a smaller set than one that tailed. A tailing member reads the set only from the snapshot
+   at the epoch's own position, the one attributable to the signed sealer. The set is authenticated by
+   the snapshot's AEAD alone; a forged re-snapshot's set, as a bootstrapper sees it, falls under C.6's
+   existing bootstrap residual.
 4. **Recorded before anything past the position applies.** A member records the set in the transaction
    that installs the epoch and applies no envelope at a later sequence number until it has. A member that
    cannot read the set stops at that position, as at any position it cannot determine, and recovers by
