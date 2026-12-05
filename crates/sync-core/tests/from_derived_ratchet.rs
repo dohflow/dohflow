@@ -41,6 +41,13 @@ const ALLOWED: &[&str] = &[
     // artifact's first seal, C.3) to seal and put the artifact again by its logical id, never by an
     // address recomputed from a storage id (personal-cfo-1cltt.7).
     "crates/db-worker/src/sync_produce.rs",
+    // A cutover wraps the ids it reads back from its own attempt table and the live closure (each
+    // was a derived or verified service address when it was stored) as the `ArtifactId`s it
+    // re-addresses and puts (personal-cfo-1cltt.6).
+    "crates/db-worker/src/sync_cutover_closure.rs",
+    // The epoch position's unit test builds an `AcceptedRecord` (a service record) to show a replay
+    // binds to its original `seq`; the module itself derives nothing (personal-cfo-1cltt.6).
+    "crates/sync-core/src/epoch_position.rs",
     // 6b adds the commitment derivations here, and vault-crypto adds the tag and domain
     // derivations; list each file when it lands.
 ];

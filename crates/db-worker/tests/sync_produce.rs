@@ -369,6 +369,93 @@ fn producing_a_batch_again_is_an_exact_retry() {
     assert_eq!(mappings as usize, first.len());
 }
 
+/// Make every row of the vault look received, as a replica's row would be after materializing
+/// the object. The guard under test is defense in depth, reachable only from the batch path, so the
+/// received row is seeded directly: the producer's own row, changed to `received`.
+fn make_received(vault: &Vault, digest: Option<[u8; 32]>) {
+    let conn = vault.worker.read_connection().unwrap();
+    conn.execute("UPDATE sync_artifacts SET origin = 'received'", [])
+        .unwrap();
+    if let Some(digest) = digest {
+        conn.execute(
+            "UPDATE sync_artifacts SET transport_plaintext_sha256 = ?1",
+            [digest.as_slice()],
+        )
+        .unwrap();
+    }
+}
+
+fn origins(vault: &Vault) -> Vec<String> {
+    let conn = vault.worker.read_connection().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT origin FROM sync_artifacts ORDER BY sync_artifact_id")
+        .unwrap();
+    stmt.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// A first seal at an address where a received row holds a DIFFERENT digest is refused before any
+/// encryption or put: sealing a second plaintext under the one key and zero nonce is keystream reuse.
+/// The row is left as it was.
+#[test]
+fn a_first_seal_at_a_received_address_with_another_digest_is_refused_before_a_put() {
+    let (origin, _dek) = Vault::new();
+    let key = key_of(1, 0);
+    origin.put_batch(&batch_with(3, 1_000));
+    origin
+        .worker
+        .produce_batch_artifacts(&FakeService::default(), &key, &BATCH)
+        .unwrap();
+    make_received(&origin, Some([0x5a; 32]));
+
+    let fresh = FakeService::default();
+    let refused = origin.worker.produce_batch_artifacts(&fresh, &key, &BATCH);
+    assert!(
+        matches!(refused, Err(ProduceError::ArtifactDescriptorChanged(_))),
+        "{refused:?}"
+    );
+    assert!(fresh.put_epochs.borrow().is_empty(), "nothing was put");
+    assert_eq!(origins(&origin), vec!["received".to_owned()]);
+    let digest: Vec<u8> = origin
+        .worker
+        .read_connection()
+        .unwrap()
+        .query_row(
+            "SELECT transport_plaintext_sha256 FROM sync_artifacts",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(digest, vec![0x5a; 32], "the received row is untouched");
+}
+
+/// The same plaintext at a received address is an exact retry: it is sealed with the row's stored
+/// metadata and the expected digest, the same id and hash come out, and the row becomes `produced`
+/// (this device now sealed and put it).
+#[test]
+fn a_first_seal_at_a_received_address_with_the_same_digest_is_an_exact_retry() {
+    let (origin, _dek) = Vault::new();
+    let key = key_of(1, 0);
+    origin.put_batch(&batch_with(3, 1_000));
+    let first = origin
+        .worker
+        .produce_batch_artifacts(&FakeService::default(), &key, &BATCH)
+        .unwrap();
+    make_received(&origin, None);
+    assert_eq!(origins(&origin), vec!["received".to_owned()]);
+
+    let fresh = FakeService::default();
+    let again = origin
+        .worker
+        .produce_batch_artifacts(&fresh, &key, &BATCH)
+        .expect("the same plaintext is an exact retry");
+    assert_eq!(first, again);
+    assert_eq!(fresh.put_epochs.borrow().len(), first.len());
+    assert_eq!(origins(&origin), vec!["produced".to_owned()]);
+}
+
 /// A crash between two puts, then a resume: the batch is produced again from the rows, the parts
 /// already put are put again with the same bytes, and the receipts equal those of a production that
 /// never crashed. An `ObjectConflict` on the resume would fail this; it is never skipped.

@@ -4951,3 +4951,320 @@ mod overlay {
         ));
     }
 }
+
+// ---- the state a key-changing epoch's snapshot is exported from (personal-cfo-1cltt.6, C2) ----
+
+mod cutover_source {
+    use super::*;
+    use crate::logical_export::{export_genesis_plaintext, ExportInput};
+    use crate::sync_cutover_source::{cutover_scratch_path, CutoverSourceError};
+
+    fn live_export(worker: &DbWorker) -> Vec<u8> {
+        export_genesis_plaintext(&worker.read_connection().unwrap(), &ExportInput::default())
+            .unwrap()
+    }
+
+    fn scratch_left(live: &DbWorker) -> bool {
+        let path = cutover_scratch_path(&live.path);
+        ["", "-wal", "-shm", "-journal"].iter().any(|suffix| {
+            let mut name = path.clone().into_os_string();
+            name.push(suffix);
+            std::path::Path::new(&name).exists()
+        })
+    }
+
+    #[test]
+    fn the_state_at_the_base_is_exported_from_a_scratch_that_is_gone_afterwards() {
+        let (_dir, live, _account, _scratch) = live_with_base();
+        let before = live_export(&live);
+        let base_digest = live.base_image_status().unwrap();
+        let live_bytes = live.snapshot_bytes().unwrap();
+
+        let exported = live
+            .export_at_head(5, &[], &ExportInput::default())
+            .unwrap();
+
+        assert_eq!((exported.head, exported.base_seq), (5, 5));
+        assert_eq!(exported.plaintext, before, "the state at the base");
+        assert!(!scratch_left(&live), "the scratch is deleted");
+        assert_eq!(live.base_image_status().unwrap(), base_digest);
+        assert_eq!(
+            live.snapshot_bytes().unwrap(),
+            live_bytes,
+            "the live vault is byte-identical"
+        );
+    }
+
+    #[test]
+    fn a_pending_local_command_is_never_in_the_snapshot() {
+        let (_dir, live, _account, _scratch) = live_with_base();
+        let at_base = live_export(&live);
+        // A local command taken after the base: applied on the live vault, and queued in the
+        // outbox because no envelope has sequenced it.
+        live.dispatch(
+            meta(),
+            liquid_account_cmd(AccountId::new(), Currency::Usd, 7_000),
+        )
+        .unwrap();
+        let queued: i64 = live
+            .lock()
+            .conn
+            .query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(queued, 1, "the command is pending in the outbox");
+        assert_ne!(
+            live_export(&live),
+            at_base,
+            "the live vault holds its effect"
+        );
+
+        let exported = live
+            .export_at_head(5, &[], &ExportInput::default())
+            .unwrap();
+
+        assert_eq!(
+            exported.plaintext, at_base,
+            "the snapshot equals the log at the head, without the pending command"
+        );
+        assert!(!scratch_left(&live));
+    }
+
+    #[test]
+    fn the_pulled_tail_is_applied_and_the_pending_command_is_still_absent() {
+        let (dir, live, account, _scratch) = live_with_base();
+        let device_b = other_device(&live, &dir);
+        let first = seal(
+            device_b.worker(),
+            &meta(),
+            &rename(account, "From device B"),
+        );
+        let second = seal(
+            device_b.worker(),
+            &meta(),
+            &liquid_account_cmd(AccountId::new(), Currency::Usd, 1_000),
+        );
+        let expected = live_export(device_b.worker());
+        live.dispatch(
+            meta(),
+            liquid_account_cmd(AccountId::new(), Currency::Usd, 7_000),
+        )
+        .unwrap();
+
+        let exported = live
+            .export_at_head(
+                7,
+                &[first.pulled(6), second.pulled(7)],
+                &ExportInput::default(),
+            )
+            .unwrap();
+
+        assert_eq!(exported.head, 7);
+        assert_eq!(
+            exported.plaintext, expected,
+            "the base plus the log through the head, and nothing else"
+        );
+        assert!(!scratch_left(&live));
+    }
+
+    #[test]
+    fn without_a_valid_base_nothing_is_exported_and_the_live_vault_is_not_the_fallback() {
+        let (_dir, live) = worker();
+        let error = live
+            .export_at_head(0, &[], &ExportInput::default())
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CutoverSourceError::NoValidBase(BaseImageStatus::SyncOff)
+            ),
+            "{error:?}"
+        );
+        assert!(!scratch_left(&live));
+
+        // A base that no longer matches its recorded digest reads as no base at all.
+        let (_dir, live, _account, _scratch) = live_with_base();
+        let image = crate::base_image::base_image_path(&live.path);
+        std::fs::write(&image, b"not the base image").unwrap();
+        live.reconcile_base_image().unwrap();
+        let error = live
+            .export_at_head(5, &[], &ExportInput::default())
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CutoverSourceError::NoValidBase(BaseImageStatus::NoBase)
+            ),
+            "{error:?}"
+        );
+        assert!(!scratch_left(&live));
+    }
+
+    #[test]
+    fn a_tail_that_is_not_exactly_the_envelopes_after_the_base_is_refused() {
+        let (dir, live, account, _scratch) = live_with_base();
+        let device_b = other_device(&live, &dir);
+        let first = seal(device_b.worker(), &meta(), &rename(account, "B"));
+        let second = seal(
+            device_b.worker(),
+            &meta(),
+            &liquid_account_cmd(AccountId::new(), Currency::Usd, 1_000),
+        );
+        let input = ExportInput::default();
+        // A hole at the front, a hole at the end, and a head behind the base.
+        for (head, tail) in [
+            (7, vec![second.pulled(7)]),
+            (7, vec![first.pulled(6)]),
+            (7, vec![second.pulled(7), first.pulled(6)]),
+        ] {
+            let error = live.export_at_head(head, &tail, &input).unwrap_err();
+            assert!(
+                matches!(error, CutoverSourceError::TailNotContiguous { .. }),
+                "{error:?}"
+            );
+        }
+        let error = live.export_at_head(4, &[], &input).unwrap_err();
+        assert!(
+            matches!(error, CutoverSourceError::HeadBehindBase { .. }),
+            "{error:?}"
+        );
+        assert!(!scratch_left(&live));
+    }
+
+    #[test]
+    fn a_fork_in_the_tail_is_surfaced_and_the_scratch_is_still_deleted() {
+        let (dir, live, account, _scratch) = live_with_base();
+        let device_b = other_device(&live, &dir);
+        let mut tampered = seal(device_b.worker(), &meta(), &rename(account, "B"));
+        tampered.plaintext.write_set_hash[0] ^= 0xff;
+        let before = live.snapshot_bytes().unwrap();
+        let error = live
+            .export_at_head(6, &[tampered.pulled(6)], &ExportInput::default())
+            .unwrap_err();
+        assert!(
+            matches!(error, CutoverSourceError::Rebase(RebaseError::Fork(_))),
+            "{error:?}"
+        );
+        assert!(!scratch_left(&live), "no copy of the vault is left behind");
+        assert_eq!(live.snapshot_bytes().unwrap(), before);
+    }
+
+    #[test]
+    fn a_scratch_left_by_a_crashed_attempt_is_replaced() {
+        let (_dir, live, _account, _scratch) = live_with_base();
+        let path = cutover_scratch_path(&live.path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"left by a crash").unwrap();
+        let exported = live
+            .export_at_head(5, &[], &ExportInput::default())
+            .unwrap();
+        assert_eq!(exported.head, 5);
+        assert!(!scratch_left(&live));
+    }
+
+    /// The crash leftover is removed when the worker opens, with its side files, and the orphan
+    /// sweep that stood down while it existed runs again.
+    #[test]
+    fn a_scratch_left_by_a_crash_is_removed_when_the_worker_opens_and_the_sweep_runs() {
+        let (_dir, live, _account, _scratch) = live_with_base();
+        let path = live.path.clone();
+        let scratch = cutover_scratch_path(&path);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut name = scratch.clone().into_os_string();
+            name.push(suffix);
+            std::fs::write(name, b"left by a crash").unwrap();
+        }
+        let blobs = crate::attachments::blobs_dir(&path);
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::write(blobs.join("orphan.bin"), b"named by nothing").unwrap();
+        assert!(crate::base_image::swap_or_rebase_in_progress(&path));
+        assert_eq!(
+            live.sweep_orphan_blobs().unwrap(),
+            0,
+            "the sweep stands down while the scratch exists"
+        );
+        drop(live);
+
+        let reopened = DbWorker::open(&path, KEY).unwrap();
+
+        assert!(
+            !scratch_left(&reopened),
+            "the scratch and its side files are gone"
+        );
+        assert!(!crate::base_image::swap_or_rebase_in_progress(&path));
+        assert_eq!(reopened.sweep_orphan_blobs().unwrap(), 1, "the sweep runs");
+        assert!(
+            matches!(
+                reopened.base_image_status().unwrap(),
+                BaseImageStatus::Ready { base_seq: 5 }
+            ),
+            "nothing resumes from the scratch and the base is untouched"
+        );
+    }
+
+    /// A rotation removes a present scratch before it re-encrypts the Sync images, so no copy of
+    /// the vault survives under the retired key.
+    #[test]
+    fn a_rotation_removes_a_present_scratch_before_it_rekeys_the_images() {
+        let dir = TempDir::new().unwrap();
+        let live = DbWorker::open_with_raw_key(
+            dir.path().join("vault.db"),
+            vault_crypto::generate_dek().unwrap(),
+        )
+        .unwrap();
+        live.dispatch(
+            meta(),
+            liquid_account_cmd(AccountId::new(), Currency::Usd, 50_000),
+        )
+        .unwrap();
+        live.initialize_base_image(5).unwrap();
+        let scratch = cutover_scratch_path(&live.path);
+        std::fs::write(&scratch, b"a copy of the vault under the old key").unwrap();
+        let new_dek = vault_crypto::generate_dek().unwrap();
+        let new_db = dir.path().join("vault.db.rekey-new");
+        live.prepare_rekeyed_copy(&new_dek, &new_db).unwrap();
+
+        let images = live.prepare_rekeyed_images(&new_dek, &new_db).unwrap();
+
+        assert!(!scratch_left(&live), "the scratch is removed first");
+        assert_eq!(images.len(), 1, "only the base image is re-encrypted");
+    }
+
+    /// An export that starts once a rotation has begun is refused: a scratch built then would sit
+    /// under the key the rotation retires.
+    #[test]
+    fn an_export_is_refused_while_a_rotation_is_in_flight() {
+        let dir = TempDir::new().unwrap();
+        let live = DbWorker::open_with_raw_key(
+            dir.path().join("vault.db"),
+            vault_crypto::generate_dek().unwrap(),
+        )
+        .unwrap();
+        live.initialize_base_image(5).unwrap();
+        let new_db = dir.path().join("vault.db.rekey-new");
+        live.prepare_rekeyed_copy(&vault_crypto::generate_dek().unwrap(), &new_db)
+            .unwrap();
+
+        let error = live
+            .export_at_head(5, &[], &ExportInput::default())
+            .unwrap_err();
+
+        assert!(
+            matches!(error, CutoverSourceError::RotationInFlight),
+            "{error:?}"
+        );
+        assert!(!scratch_left(&live));
+    }
+
+    #[test]
+    fn the_scratch_carries_the_reserved_name_so_a_sweep_stands_down_while_it_exists() {
+        let (_dir, live, _account, _scratch) = live_with_base();
+        let name = cutover_scratch_path(&live.path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(crate::base_image::REBASE_ARTIFACT_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix)));
+    }
+}

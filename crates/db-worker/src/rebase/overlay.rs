@@ -358,6 +358,9 @@ pub(crate) fn class_three_tables_handled() -> Vec<&'static str> {
             // head, and the swap takes it as it stands. Listing it in `OVERLAID` would be wrong:
             // `drop_inherited` would empty it and the live vault's copy would replace it.
             "sync_live_closure",
+            // An attempt's cutover artifacts are stable across the swap like the artifact mapping:
+            // the rebase never reads, writes or re-derives them.
+            "sync_cutover_artifacts",
         ])
         .collect()
 }

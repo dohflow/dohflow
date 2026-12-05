@@ -62,6 +62,14 @@ pub enum BuildError {
     /// no verifier would accept. Nothing is offered.
     #[error("the sealer's own acceptance of its record failed: {0}")]
     NotAcceptedBySelf(AcceptError),
+    /// A key-changing record was asked for on a chain that has no epoch yet, or by a device that
+    /// is not an authorized member after the record: the sealer would not hold the new key and so
+    /// could not seal the snapshot under it (C.6 chain rule 9).
+    #[error("the sealer is not a recipient of the record it would build")]
+    SealerNotRecipient,
+    /// The device to revoke is not a currently authorized member of the chain (C.6 chain rule 6).
+    #[error("the device to revoke is not an authorized member")]
+    RevokeTargetNotMember,
 }
 
 impl From<KeySetError> for BuildError {
@@ -338,6 +346,114 @@ pub fn create_genesis_with(
     )
     .map_err(BuildError::NotAcceptedBySelf)?;
     Ok(GenesisRecords { membership, epoch })
+}
+
+/// The device a cutover revokes. The builder reads its public keys from the chain, where its `add`
+/// record put them, and repeats them exactly in the `revoke` record (C.6 chain rule 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevokeTarget {
+    /// The device id its `add` record carries.
+    pub device_id: [u8; 16],
+}
+
+/// The signed records of one key-changing epoch (C.7): a revocation cutover (`reason 2`, with the
+/// `revoke` membership record it names) or a forced rotation (`reason 4`, with none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyChangingRecords {
+    /// The signed `revoke` record, for a cutover; `None` for a rotation.
+    pub membership: Option<Vec<u8>>,
+    /// The signed epoch record, sealed to exactly the authorized members after it.
+    pub epoch: Vec<u8>,
+}
+
+/// Build the records of a key-changing epoch on top of `state`, the chain this device has verified
+/// up to the current head: a fresh `K_{e+1}` (a new one **on every call**, so an attempt that lost
+/// its compare-and-swap never reuses a key whose commitment and ciphertexts may have been seen) and
+/// the unchanged `S`, sealed to every member authorized after the record, the sealer included.
+///
+/// `revoke` names the device to remove, which makes a cutover (`reason 2`); `None` makes a forced
+/// rotation (`reason 4`), which changes no membership and names the previous record's head.
+///
+/// The generated key does not leave this function. Like [`create_genesis`], the result is run
+/// through [`accept_records`] as the sealer before it is returned, and the caller installs `K_{e+1}`
+/// by accepting the returned records, never from the value that sealed them.
+///
+/// # Errors
+/// [`BuildError`]; in particular [`BuildError::SealerNotRecipient`] when the sealer revokes itself,
+/// because a device that holds no new key cannot seal the cutover's snapshot.
+pub fn create_key_changing(
+    state: &VerifiedState,
+    sealer: &DeviceKeys,
+    revoke: Option<&RevokeTarget>,
+    tag_secret: &TagSecret,
+    issued_at: i64,
+) -> Result<KeyChangingRecords, BuildError> {
+    let head_id = state.head_id().ok_or(BuildError::SealerNotRecipient)?;
+    let previous_epoch = state
+        .epoch_head_id()
+        .ok_or(BuildError::SealerNotRecipient)?;
+    let sealer_public = sealer.public();
+    let (membership, membership_head, revoked_fingerprint) = match revoke {
+        Some(target) => {
+            let member = state
+                .authorized()
+                .find(|member| member.device_id == target.device_id)
+                .ok_or(BuildError::RevokeTargetNotMember)?;
+            let body = MembershipBody {
+                suite_id: SUITE_ID,
+                kem_id: KEM_ID,
+                vault_id: *state.vault_id(),
+                version: state.head_version() + 1,
+                prev_id: Some(head_id),
+                action: Action::Revoke,
+                signer_fingerprint: sealer_public.fingerprint,
+                device_id: member.device_id,
+                ed25519_pk: member.ed25519_pk,
+                kem_public_key: member.kem_public_key,
+                issued_at,
+            };
+            let signed = sign_membership(sealer, &body)?;
+            let id = record_id(&signed).ok_or(BuildError::Unencodable)?;
+            (Some(signed), id, Some(member.fingerprint))
+        }
+        None => (None, head_id, None),
+    };
+    let recipients: Vec<RecipientKeys> = state
+        .authorized()
+        .filter(|member| Some(member.fingerprint) != revoked_fingerprint)
+        .map(|member| RecipientKeys {
+            device_id: member.device_id,
+            public: DevicePublic {
+                ed25519_pk: member.ed25519_pk,
+                kem_public_key: member.kem_public_key,
+                fingerprint: member.fingerprint,
+            },
+        })
+        .collect();
+    if !recipients
+        .iter()
+        .any(|recipient| recipient.public.fingerprint == sealer_public.fingerprint)
+    {
+        return Err(BuildError::SealerNotRecipient);
+    }
+    let epoch_key = fresh_epoch_key(*state.vault_id(), state.key_epoch() + 1)?;
+    let epoch = seal_epoch_record(&SealSpec {
+        reason: if revoke.is_some() {
+            Reason::Cutover
+        } else {
+            Reason::Rotation
+        },
+        membership_head,
+        prev_epoch_id: Some(previous_epoch),
+        sealer,
+        epoch_key: &epoch_key,
+        tag_secret,
+        recipients: &recipients,
+    })?;
+    let memberships: Vec<&[u8]> = membership.iter().map(Vec::as_slice).collect();
+    accept_records(state, &memberships, &[&epoch], sealer)
+        .map_err(BuildError::NotAcceptedBySelf)?;
+    Ok(KeyChangingRecords { membership, epoch })
 }
 
 /// The id of a signed record's bytes: `SHA-256(body)`.
