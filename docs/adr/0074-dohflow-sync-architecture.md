@@ -418,7 +418,8 @@ device-local bookkeeping, and `SkipStaged` is a plain worker method. The transac
 section (`personal-cfo-0g528.3`) takes the same payload field for connector rows. A *committed*
 `dedupe_decisions` row is written by the command and names no staged id; a *flagged* one still names the
 staging row, so it stays a device-local write until `personal-cfo-5ymg8.6` makes the decision a command
-(ADR 0073 Addendum L).
+(ADR 0073 Addendum L). *(Settled by Addendum K below: the flagged decision became two class-3 columns on the
+staged row in Addendum J, and `5ymg8.6` decided the skip is no command.)*
 
 Class 1 covers user-facing canonical intent; class 1b covers artifact bytes;
 class 2 is rebuilt; class 3 includes connector credentials, refresh
@@ -1612,3 +1613,38 @@ records the migration's safety rule. It changes no decision above. Nothing here 
 - `personal-cfo-g3m.23` (the `check_envelope` conformance vectors)
 - `personal-cfo-g3m.24` and `personal-cfo-915.19` (Addendum D and the owner decision behind it)
 - `personal-cfo-32fmp.3` (Addendum G: the system-account map is class 1, seeds at creation only)
+
+## Addendum K — Two table-class corrections and the dedupe decision (2026-12-05, `personal-cfo-5ymg8.6`, slice A)
+
+Engineering corrections of the same kind as Addendum F, ruled by planning inside this ADR and ADR 0073: no
+product behavior and no user-visible outcome changes.
+
+**`manual_entry_links` is class 2.** It was class 4 ("routed to class 1 by Decision 5"). Its one writer,
+`manual_entry::rebuild_links`, deletes every row and re-derives the links from the active manual entries
+(class-1 assumption events) and the ledger inside the recurring-instance rebuild, with the rule that a posting
+already linked to a recurring instance is never claimed by an entry reading `recurring_event_instances`
+(class 2) and the rebuild day. No command, worker method or UI path writes a link from user input (the
+"LinkManualEntry" of the write-site manifest never existed), so there is no user decision to make class 1, and
+the rows depend on the day, so two devices on different days hold different rows. It leaves the Sync and
+genesis inventory and the write set. Of the two options AC3 offered, this is (ii), with an empty set of
+class-1 decisions. The same two rules as for `recurring_event_instances` follow: a user decision about a link
+must never be stored here (the next rebuild deletes it; it would get its own class-1 table and commands), and
+no command's apply reads this table.
+
+**`change_journal_entries` is class 3.** It was class 1 ("canonical user intent"). Its only entries are the
+snooze and dismiss of a Money Inbox item, and the only stored inbox item is the imported one built from a
+flagged staging row, whose id is that staged row's. Every other inbox kind is computed on read, so a snooze of
+one matches nothing. No other device has the staging row, and no class-1 or class-1b logical reference exists
+for a flagged row (no transaction, no import identity yet), so a replicated snooze names nothing a replica
+holds. The soft actions are device-local worker methods and the two commands are retired (ADR 0073 Addendum
+O). Of the two options AC4 offered, this is (b).
+
+**The dedupe decision needs no command.** `committed` and `merged` decisions are written by
+`CommitImportedTransaction`'s apply; a `flagged` decision is two class-3 columns on the staged row
+(Addendum J item 6); a skip is the staged row's status and stays device-local (ADR 0073 Addendum L). The
+earlier wording that `personal-cfo-5ymg8.6` "makes the skip a command" is withdrawn. A replicated skip (an
+`import_dispositions` row of kind `skipped`, keyed by identity and read by every device's planner) would
+suppress a row on every device and on re-upload; that is a product decision for the decisions route, not
+this bead, and is not taken here.
+
+The inventory rows (vault-format.md, spec-version 56) and the manifests follow. No schema change.

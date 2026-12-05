@@ -31,6 +31,9 @@ const COMPARED: &[&str] = &[
     "transaction_display_rows_read_model",
     "commitments",
     "recurring_event_instances",
+    // Derived with the instances (personal-cfo-5ymg8.6): the fixture below has no manual entry, so
+    // `a_replica_derives_the_manual_entry_links_its_origin_holds` is what compares it.
+    "manual_entry_links",
     // The stored inbox table is the staging-derived part (class 3 input): the change journal's
     // snooze and dismiss only touch staged items, so with nothing staged this compares nothing and
     // the table is in UNTESTED. The class-1 part is derived on read and is compared through
@@ -69,6 +72,7 @@ const SEEDED_THROUGH_A_SEAM: &[&str] = &["forecast_dependency_edges", "risk_flag
 /// are untested here, because nothing the bootstrap or a forecast run does writes them (a caller of
 /// the forecast engine does, or no writer exists yet).
 const UNTESTED: &[&str] = &[
+    "manual_entry_links",
     "money_inbox_read_model",
     "forecast_diffs",
     "forecast_quality_scores",
@@ -87,6 +91,7 @@ const EXCLUDED: &[(&str, &str, &str)] = &[
         "created_at",
         "stamped at rebuild",
     ),
+    ("manual_entry_links", "created_at", "stamped at rebuild"),
     (
         "forecast_input_snapshots",
         "created_at",
@@ -764,6 +769,133 @@ fn a_replica_derives_the_class_2_state_its_origin_holds() {
         format!("{:?}", origin.recent_transactions(500).unwrap()),
         format!("{:?}", replica.recent_transactions(500).unwrap())
     );
+}
+
+/// personal-cfo-5ymg8.6 AC3: `manual_entry_links` is class 2. An origin that holds a manual entry and
+/// the transaction it matches, and a replica bootstrapped from its snapshot, derive the same link
+/// without any command carrying one (the replica holds no operation log).
+#[test]
+fn a_replica_derives_the_manual_entry_links_its_origin_holds() {
+    let (_odir, origin) = worker();
+    let (checking, _savings) = seed_golden_vault(&origin);
+    let (m, c) = record(checking, -4_500, day(2));
+    origin.dispatch(m, c).unwrap();
+    // The entry names the same account and the exact amount, on a date inside the match window.
+    origin
+        .record_manual_entry(
+            Uuid::from_u128(0x5eed),
+            Money::new(-4_500, Currency::Usd),
+            NaiveDate::from_ymd_opt(2026, 6, 3).unwrap(),
+            "Matched entry",
+            Some(checking.as_uuid()),
+        )
+        .unwrap();
+    let verified = verify(
+        &export_genesis_plaintext(&origin.read_connection().unwrap(), &ExportInput::default())
+            .unwrap(),
+    )
+    .unwrap();
+    let (_rdir, replica) = replica_of(&origin, &verified);
+
+    origin.rebuild_class_2().unwrap();
+    replica.rebuild_class_2().unwrap();
+    let (o, r) = (
+        origin.read_connection().unwrap(),
+        replica.read_connection().unwrap(),
+    );
+    let (origin_links, replica_links) = (
+        dump(&o, "manual_entry_links"),
+        dump(&r, "manual_entry_links"),
+    );
+    assert_eq!(origin_links.len(), 1, "the entry links to its transaction");
+    assert_eq!(origin_links, replica_links);
+    // The projection the screens read says the same.
+    assert_eq!(
+        format!("{:?}", origin.manual_entries().unwrap()),
+        format!("{:?}", replica.manual_entries().unwrap())
+    );
+    assert!(origin
+        .manual_entries()
+        .unwrap()
+        .iter()
+        .all(|e| e.matched_transaction_id.is_some()));
+}
+
+/// personal-cfo-5ymg8.6 AC4: the retired snooze and dismiss still decode and apply, on the origin
+/// that issued them and on a replica that pulls them, with the class-1 state equal afterwards.
+/// The journal row each writes is class 3 and, on a device with no such item, inert.
+#[test]
+fn every_snooze_and_dismiss_the_origin_issued_applies_on_a_replica() {
+    let (_odir, origin, _checking, verified) = origin();
+    let (_rdir, replica) = replica_of(&origin, &verified);
+    let class_1_before =
+        export_genesis_plaintext(&origin.read_connection().unwrap(), &ExportInput::default())
+            .unwrap();
+    let commands = [
+        WriteCommand::SnoozeInboxItem {
+            item_id: Uuid::from_u128(0x71),
+            until: NaiveDate::from_ymd_opt(2999, 1, 1).unwrap(),
+        },
+        WriteCommand::DismissInboxItem {
+            item_id: Uuid::from_u128(0x72),
+            reason: "not_relevant".to_owned(),
+        },
+        WriteCommand::SnoozeInboxItem {
+            item_id: Uuid::from_u128(0x72),
+            until: NaiveDate::from_ymd_opt(2999, 6, 1).unwrap(),
+        },
+    ];
+    for (i, command) in commands.iter().enumerate() {
+        let m = meta();
+        origin.dispatch(m.clone(), command.clone()).unwrap();
+        pull(&replica, 4 + i64::try_from(i).unwrap(), m, command);
+    }
+    let journal = |worker: &DbWorker| -> i64 {
+        worker
+            .read_connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM change_journal_entries", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(journal(&origin), 3);
+    assert_eq!(journal(&replica), 3);
+    // Class 1 is exactly what it was: the journal is not in it.
+    for worker in [&origin, &replica] {
+        assert_eq!(
+            export_genesis_plaintext(&worker.read_connection().unwrap(), &ExportInput::default())
+                .unwrap(),
+            class_1_before,
+            "a snooze or dismiss changes no class-1 row"
+        );
+    }
+    assert_the_inbox_lists_are_equal(&origin, &replica, "after the retired soft actions");
+}
+
+/// personal-cfo-5ymg8.6 AC4: the worker methods are device-local: no operation-log entry, one journal
+/// row, and the inbox is rebuilt.
+#[test]
+fn the_worker_soft_actions_write_no_operation_log_entry() {
+    let (_odir, origin, _checking, _verified) = origin();
+    let log = origin.operation_count().unwrap();
+    let item = Uuid::from_u128(0x73);
+    assert!(!origin.inbox_item_is_stored(item).unwrap());
+    origin
+        .snooze_inbox_item(item, NaiveDate::from_ymd_opt(2999, 1, 1).unwrap())
+        .unwrap();
+    origin.dismiss_inbox_item(item, "other").unwrap();
+    assert_eq!(origin.operation_count().unwrap(), log, "no log entry");
+    let rows: i64 = origin
+        .read_connection()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM change_journal_entries WHERE item_id = ?1",
+            [item],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 2);
 }
 
 /// AC7: on a replica, after each step (genesis, a local command, a pulled batch, a local command)
