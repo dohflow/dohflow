@@ -275,6 +275,10 @@ struct Store {
     faults: Arc<Mutex<Faults>>,
     loads: Arc<AtomicUsize>,
     touched: Arc<AtomicUsize>,
+    /// The state the deletes are made for, so a delete can look at its lock (like the transport).
+    state: Arc<Mutex<Option<Arc<AccountState>>>>,
+    /// One entry per delete: the account state's lock was HELD while it ran.
+    deletes_under_lock: Arc<Mutex<Vec<bool>>>,
 }
 
 impl SecretStore for Store {
@@ -321,6 +325,13 @@ impl SecretStore for Store {
 
     fn delete_secret(&self, key: &SecretKey) -> Result<(), SecretError> {
         self.touched.fetch_add(1, Ordering::SeqCst);
+        let held = self
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|state| state.inner.try_lock().is_err());
+        self.deletes_under_lock.lock().unwrap().push(held);
         if let Some(error) = self.faults.lock().unwrap().delete.clone() {
             return Err(error);
         }
@@ -348,6 +359,8 @@ struct Rig {
     faults: Arc<Mutex<Faults>>,
     loads: Arc<AtomicUsize>,
     touched: Arc<AtomicUsize>,
+    /// For each Keychain delete, whether the state lock was held while it ran (sign-out order).
+    deletes_under_lock: Arc<Mutex<Vec<bool>>>,
     clock: Arc<AtomicU64>,
 }
 
@@ -404,11 +417,14 @@ fn rig() -> Rig {
     let loads = Arc::new(AtomicUsize::new(0));
     let touched = Arc::new(AtomicUsize::new(0));
     let clock = Arc::new(AtomicU64::new(parse_iso_utc_ms(T0_TEXT).unwrap()));
+    let deletes_under_lock = Arc::new(Mutex::new(Vec::new()));
     let store = Store {
         inner: Arc::clone(&mock),
         faults: Arc::clone(&faults),
         loads: Arc::clone(&loads),
         touched: Arc::clone(&touched),
+        state: Arc::clone(&service.state),
+        deletes_under_lock: Arc::clone(&deletes_under_lock),
     };
     let state = Arc::new(AccountState::new());
     *service.state.lock().unwrap() = Some(Arc::clone(&state));
@@ -424,6 +440,7 @@ fn rig() -> Rig {
         faults,
         loads,
         touched,
+        deletes_under_lock,
         clock,
     }
 }
@@ -962,6 +979,11 @@ fn sign_out_clears_the_keychain_and_tells_the_service() {
     );
     assert!(out.local_deleted);
     assert!(!r.stored());
+    assert_eq!(
+        *r.deletes_under_lock.lock().unwrap(),
+        vec![true],
+        "the Keychain delete was made with the state lock released"
+    );
     assert_eq!(r.session().state, DohflowAccountSessionState::SignedOut);
     let sign_outs: Vec<_> = r
         .service
@@ -1224,6 +1246,11 @@ fn a_dead_session_is_signed_out_locally_and_said_so() {
     assert_eq!(status.reach, DohflowAccountReach::SessionEnded);
     assert_eq!(status.session, DohflowAccountSessionState::SignedOut);
     assert!(!r.stored(), "the dead token is gone");
+    assert_eq!(
+        *r.deletes_under_lock.lock().unwrap(),
+        vec![true],
+        "the dead session's Keychain delete was made with the state lock released"
+    );
     assert_eq!(r.session().state, DohflowAccountSessionState::SignedOut);
     // The next read asks nothing.
     let before = r.service.calls().len();
@@ -1291,7 +1318,7 @@ fn the_reads_and_what_they_trigger_are_made_with_the_lock_released() {
     }
 }
 
-/// AC 11 (sign-out order): the old session's revoke is held in flight (the transport waits for the
+/// Sign-out order (personal-cfo-2bxkg.6, the bead's sign-out-order criterion): the old session's revoke is held in flight (the transport waits for the
 /// test), and meanwhile a NEW sign-in is begun, approved and stored. Releasing the revoke must not
 /// touch the new session: it stays in the Keychain and in memory, and the revoke that was attempted
 /// was the old token's. `start` is the sign-out path under test, run on its own thread.
@@ -1333,6 +1360,8 @@ fn a_new_sign_in_survives_a_slow_revoke(r: &Rig, start: impl FnOnce(&Rig) + Send
         .collect();
     assert_eq!(sign_outs.len(), 1, "{sign_outs:?}");
     assert_eq!(sign_outs[0].bearer.as_deref(), Some(SESSION));
+    // The old session's delete was made under the lock, and it was the only delete.
+    assert_eq!(*r.deletes_under_lock.lock().unwrap(), vec![true]);
     // The new session is still in the Keychain...
     assert!(r.stored(), "the old revoke deleted the new session's item");
     match r.env.sessions.load() {

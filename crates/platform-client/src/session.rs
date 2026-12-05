@@ -15,7 +15,7 @@
 //!   "signed out", so a locked Keychain is not mistaken for a sign-out.
 //! - An unsigned or development build (no keychain entitlement) is refused BEFORE a link is begun:
 //!   [`SessionStore::ready_for_sign_in`].
-//! - Sign-out order is fixed (ADR 0066-A AC 11): the local half first (the Keychain delete and the
+//! - Sign-out order is fixed (personal-cfo-2bxkg.6, sign-out order): the local half first (the Keychain delete and the
 //!   in-memory session dropped, its bytes zeroed: [`SessionStore::sign_out_locally`]), then the
 //!   service call ([`LocalSignOut::revoke`]), so a caller can hold a lock for the first and not
 //!   the second. An offline sign-out still signs out locally.

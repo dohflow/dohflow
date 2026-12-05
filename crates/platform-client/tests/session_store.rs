@@ -608,7 +608,7 @@ fn signout_online_deletes_then_posts_and_the_session_is_gone() {
             "keychain: delete".to_owned(),
             "service: POST sign-out".to_owned()
         ],
-        "the Keychain delete comes first (AC 11), then the service call"
+        "the Keychain delete comes first (sign-out order), then the service call"
     );
     let seen = r.seen.borrow().clone();
     assert_eq!(

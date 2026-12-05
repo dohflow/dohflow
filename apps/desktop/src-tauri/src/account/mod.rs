@@ -39,7 +39,7 @@
 //!   stop and a poll from interleaving. A `session` or `sign_in_stop` that arrives during one
 //!   waits at most as long as that call, which the transport bounds (a global 60 s timeout in
 //!   `platform-client`; a poll that also has to revoke is two calls).
-//! - SIGN-OUT ORDER (ADR 0066-A AC 11). Every sign-out path (`sign_out`, and the sign-out of a
+//! - SIGN-OUT ORDER (personal-cfo-2bxkg.6's sign-out-order criterion). Every sign-out path (`sign_out`, and the sign-out of a
 //!   dead session) clears the in-memory session AND deletes the Keychain item while holding the
 //!   lock; only the service revoke runs after it is released. The Keychain has one fixed item, so
 //!   a delete that ran after a slow revoke could remove the item of a sign-in made meanwhile and
