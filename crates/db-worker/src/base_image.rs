@@ -326,7 +326,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn remove_image_files(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_image_files(path: &Path) -> io::Result<()> {
     remove_if_present(path)?;
     for suffix in SIDE_SUFFIXES {
         remove_if_present(&with_suffix(path, suffix))?;
