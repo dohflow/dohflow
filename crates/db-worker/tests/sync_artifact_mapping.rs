@@ -73,7 +73,7 @@ fn staged(storage_id: &str) -> StagedAttachment {
 }
 
 #[test]
-fn a_mapping_is_recorded_replaced_by_a_newer_hash_and_keeps_its_receipt() {
+fn a_mapping_is_recorded_and_replaced_by_a_newer_hash_with_its_pair_and_no_receipt() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault.db");
     {
@@ -109,8 +109,24 @@ fn a_mapping_is_recorded_replaced_by_a_newer_hash_and_keeps_its_receipt() {
             "no row, no receipt"
         );
 
-        // The same address under another epoch is another row; a newer verified hash replaces the
-        // old one and keeps the receipt.
+        // The same hash again keeps the receipt. A different hash is a different object at the
+        // address: the row takes it with that object's descriptor, and the receipt (another
+        // object's) is gone.
+        record(
+            &conn,
+            &attachment_mapping(ID, 1),
+            &opened_descriptor(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            lookup(&conn, 1, &ID)
+                .unwrap()
+                .unwrap()
+                .receipt_at
+                .as_deref(),
+            Some(NOW)
+        );
         record(
             &conn,
             &attachment_mapping(ID, 2),
@@ -120,7 +136,7 @@ fn a_mapping_is_recorded_replaced_by_a_newer_hash_and_keeps_its_receipt() {
         .unwrap();
         let again = lookup(&conn, 1, &ID).unwrap().unwrap();
         assert_eq!(again.mapping.ciphertext_sha256, [2; 32]);
-        assert_eq!(again.receipt_at.as_deref(), Some(NOW));
+        assert_eq!(again.receipt_at, None);
         assert_eq!(lookup(&conn, 2, &ID).unwrap(), None);
 
         // A batch part keeps its place in the batch.
@@ -187,6 +203,54 @@ fn a_producers_descriptor_is_recorded_once_and_found_by_the_logical_id() {
     assert!(lookup_logical(&conn, 2, true, &[0x07; 16])
         .unwrap()
         .is_empty());
+}
+
+/// H1-A: a row's hash, digest, metadata and origin change only together. A produced row (written
+/// before its put, and kept when the put fails closed) is squatted by another object materialized
+/// at the same address: the row then holds the squatter's pair, is `received`, and has no receipt.
+#[test]
+fn a_different_object_at_a_produced_address_replaces_the_whole_pair_and_the_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker =
+        DbWorker::open_with_raw_key(dir.path().join("vault.db"), generate_dek().unwrap()).unwrap();
+    let conn = worker.read_connection().unwrap();
+    let mine = Descriptor {
+        transport_plaintext_sha256: [0x11; 32],
+        logical_metadata: br#"{"attachment_id":"mine"}"#.to_vec(),
+    };
+    record_produced(&conn, &attachment_mapping(ID, 1), &mine).unwrap();
+    assert!(record_receipt(&conn, 1, &ID, NOW).unwrap());
+
+    // The same object arriving again (an exact retry) keeps the pair, the origin and the receipt.
+    record(
+        &conn,
+        &attachment_mapping(ID, 1),
+        &opened_descriptor(),
+        None,
+    )
+    .unwrap();
+    let same = lookup(&conn, 1, &ID).unwrap().unwrap();
+    assert_eq!(same.descriptor.as_ref(), Some(&mine));
+    assert_eq!(same.origin, Origin::Produced);
+    assert_eq!(same.receipt_at.as_deref(), Some(NOW));
+
+    // Another object at the address: the new pair, `received`, no receipt.
+    let theirs = opened_descriptor();
+    record(&conn, &attachment_mapping(ID, 7), &theirs, None).unwrap();
+    let swapped = lookup(&conn, 1, &ID).unwrap().unwrap();
+    assert_eq!(swapped.mapping.ciphertext_sha256, [7; 32]);
+    assert_eq!(swapped.descriptor.as_ref(), Some(&theirs));
+    assert_eq!(swapped.origin, Origin::Received);
+    assert_eq!(swapped.receipt_at, None);
+
+    // A producer taking a received row over for a different hash drops the other object's receipt.
+    assert!(record_receipt(&conn, 1, &ID, NOW).unwrap());
+    record_produced(&conn, &attachment_mapping(ID, 8), &mine).unwrap();
+    let taken = lookup(&conn, 1, &ID).unwrap().unwrap();
+    assert_eq!(taken.origin, Origin::Produced);
+    assert_eq!(taken.mapping.ciphertext_sha256, [8; 32]);
+    assert_eq!(taken.descriptor.as_ref(), Some(&mine));
+    assert_eq!(taken.receipt_at, None);
 }
 
 #[test]

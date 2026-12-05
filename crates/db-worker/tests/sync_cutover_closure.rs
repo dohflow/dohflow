@@ -13,7 +13,8 @@ mod common;
 
 use artifacts::{key_of, opened, publish_attachment, publish_batch, FakeService};
 use db_worker::sync_artifacts::{
-    create_attachment_from_staged, lookup, ArtifactKind as MappedKind, Origin,
+    create_attachment_from_staged, lookup, record, ArtifactKind as MappedKind, Descriptor, Mapping,
+    Origin,
 };
 use db_worker::sync_cutover_closure::{
     attempt_rows, lookup_attempt_row, CutoverClosureError, LostArtifact,
@@ -928,6 +929,75 @@ fn a_producer_row_that_does_not_bind_the_published_hash_is_no_local_copy() {
         matches!(error, CutoverClosureError::ArtifactMissing(id) if id == entry.id),
         "{error:?}"
     );
+    service.lose(1, &entry.id);
+    let error = vault
+        .worker
+        .readdress_closure(&service, &key_of(1, 1), &key_of(2, 0x41))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        CutoverClosureError::CutoverArtifactsLost(_)
+    ));
+}
+
+/// H1-A: another object materialized at an address this device produced replaces the row's hash,
+/// digest, metadata and origin together, so the row is `received` and pairs the squatter's hash with
+/// the squatter's descriptor, never mine with theirs. The live closure binds MY published hash, so
+/// the row is no local copy: the service's object (mine) is fetched and re-addressed, and when it is
+/// gone the artifact is offered as lost, never re-sealed from the squatter's pair.
+#[test]
+fn an_object_squatting_a_produced_address_is_no_local_copy_and_the_fetch_serves_mine() {
+    let vault = Vault::new();
+    let service = FakeService::default();
+    let (id, entry) = produced_attachment(&vault, &service, PDF);
+    vault.seed(&[entry]);
+    let squatter = Descriptor {
+        transport_plaintext_sha256: [0x5a; 32],
+        logical_metadata: br#"{"attachment_id":"squatter"}"#.to_vec(),
+    };
+    record(
+        &vault.worker.read_connection().unwrap(),
+        &Mapping {
+            key_epoch: 1,
+            artifact_id: *entry.id.as_bytes(),
+            ciphertext_sha256: [0xee; 32],
+            kind: MappedKind::Attachment,
+            logical_id: id,
+        },
+        &squatter,
+        None,
+    )
+    .unwrap();
+    let row = lookup(
+        &vault.worker.read_connection().unwrap(),
+        1,
+        entry.id.as_bytes(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(row.origin, Origin::Received);
+    assert_eq!(row.descriptor.as_ref(), Some(&squatter));
+    assert_eq!(row.mapping.ciphertext_sha256, [0xee; 32]);
+    assert_eq!(row.receipt_at, None);
+
+    let fetches = service.gets.get();
+    let closure = vault
+        .worker
+        .readdress_closure(&service, &key_of(1, 1), &key_of(2, 0x40))
+        .unwrap();
+    assert_eq!(closure.len(), 1);
+    assert!(
+        service.gets.get() > fetches,
+        "the service's object was fetched"
+    );
+    assert_eq!(
+        open_at_two(&service, &key_of(2, 0x40), &closure[0].id),
+        PDF.to_vec(),
+        "what is re-addressed is my plaintext, not the squatter's"
+    );
+
+    // With the service's object gone and no local copy that is the published one, the artifact is
+    // offered as lost.
     service.lose(1, &entry.id);
     let error = vault
         .worker

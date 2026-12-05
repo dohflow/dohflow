@@ -140,9 +140,12 @@ fn kind_columns(kind: ArtifactKind) -> (i64, Option<i64>, Option<i64>) {
 /// Record that this device fetched and opened an artifact: `mapping`'s ciphertext hash (which the
 /// bytes hashed to), the [`Descriptor`] of the plaintext it opened, origin `received`, and `staged`
 /// when it is an attachment awaiting its `apply`, all in the caller's transaction. An existing row
-/// for the address keeps its receipt, origin and descriptor (a produced row stays produced, and the
-/// first descriptor is the one that counts), takes the new hash, fills a descriptor that is missing,
-/// and keeps its staging unless `staged` replaces it.
+/// for the address and the SAME hash keeps its receipt, origin and descriptor (a produced row stays
+/// produced, and the first descriptor is the one that counts), fills a descriptor that is missing,
+/// and keeps its staging unless `staged` replaces it. A DIFFERENT hash is a different object at the
+/// address (C.9's squat): the hash, the digest and the metadata change only together, the row
+/// becomes `received` and its receipt is cleared, so a row never pairs one object's hash with
+/// another object's descriptor. The staging keeps its own rule (kept unless `staged` replaces it).
 ///
 /// # Errors
 /// [`MappingError`].
@@ -165,10 +168,18 @@ pub fn record(
               transport_plaintext_sha256, logical_metadata, origin)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'received')
          ON CONFLICT (key_epoch, sync_artifact_id) DO UPDATE SET
-             ciphertext_sha256 = excluded.ciphertext_sha256,
-             transport_plaintext_sha256 =
-                 COALESCE(transport_plaintext_sha256, excluded.transport_plaintext_sha256),
-             logical_metadata = COALESCE(logical_metadata, excluded.logical_metadata),
+             transport_plaintext_sha256 = CASE
+                 WHEN ciphertext_sha256 = excluded.ciphertext_sha256
+                 THEN COALESCE(transport_plaintext_sha256, excluded.transport_plaintext_sha256)
+                 ELSE excluded.transport_plaintext_sha256 END,
+             logical_metadata = CASE
+                 WHEN ciphertext_sha256 = excluded.ciphertext_sha256
+                 THEN COALESCE(logical_metadata, excluded.logical_metadata)
+                 ELSE excluded.logical_metadata END,
+             origin = CASE WHEN ciphertext_sha256 = excluded.ciphertext_sha256
+                           THEN origin ELSE 'received' END,
+             receipt_at = CASE WHEN ciphertext_sha256 = excluded.ciphertext_sha256
+                               THEN receipt_at ELSE NULL END,
              staged_storage_id = COALESCE(excluded.staged_storage_id, staged_storage_id),
              staged_wrapped_content_key =
                  COALESCE(excluded.staged_wrapped_content_key, staged_wrapped_content_key),
@@ -178,7 +189,8 @@ pub fn record(
              staged_content_alg = COALESCE(excluded.staged_content_alg, staged_content_alg),
              staged_plaintext_size =
                  COALESCE(excluded.staged_plaintext_size, staged_plaintext_size),
-             staged_mime_type = COALESCE(excluded.staged_mime_type, staged_mime_type)",
+             staged_mime_type = COALESCE(excluded.staged_mime_type, staged_mime_type),
+             ciphertext_sha256 = excluded.ciphertext_sha256",
         params![
             epoch,
             mapping.artifact_id.as_slice(),
@@ -229,6 +241,9 @@ pub fn record_produced(
                  THEN transport_plaintext_sha256 ELSE excluded.transport_plaintext_sha256 END,
              logical_metadata = CASE WHEN origin = 'produced'
                  THEN logical_metadata ELSE excluded.logical_metadata END,
+             receipt_at = CASE WHEN origin = 'produced'
+                                 OR ciphertext_sha256 = excluded.ciphertext_sha256
+                               THEN receipt_at ELSE NULL END,
              origin = 'produced'",
         params![
             epoch,
