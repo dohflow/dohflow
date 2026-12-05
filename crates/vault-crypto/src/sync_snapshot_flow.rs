@@ -54,6 +54,16 @@ pub enum PublishKind<'a> {
     },
     /// A later snapshot at the head the plaintext was built on.
     ReSnapshot,
+    /// The snapshot that starts a key-changing epoch (C.7): a revocation cutover (`reason 2`, with
+    /// its `revoke` record) or a forced rotation (`reason 4`, with none), installed by
+    /// `installEpoch` in one compare-and-swap at the head the snapshot was built on. It is never
+    /// read from the live vault, and it is never sent to `publishSnapshot`.
+    KeyChanging {
+        /// The signed `revoke` record of a cutover; `None` for a rotation.
+        membership_record: Option<&'a [u8]>,
+        /// The signed epoch record (`reason 2` or `4`), as `create_key_changing` built it.
+        epoch_record: &'a [u8],
+    },
 }
 
 /// One publish.
@@ -77,6 +87,7 @@ impl core::fmt::Debug for PublishRequest<'_> {
                 &match self.kind {
                     PublishKind::Genesis { .. } => "Genesis",
                     PublishKind::ReSnapshot => "ReSnapshot",
+                    PublishKind::KeyChanging { .. } => "KeyChanging",
                 },
             )
             .field("source", &self.source)
@@ -92,6 +103,9 @@ impl core::fmt::Debug for PublishRequest<'_> {
 pub enum PublishOutcome {
     /// A re-snapshot is published.
     Published(PublishedSnapshot),
+    /// A key-changing epoch is installed with its snapshot (a cutover or a rotation). On an exact
+    /// retry of an install the service already made, `already_installed` is set.
+    EpochInstalled(InstalledEpoch),
     /// A genesis is installed with its snapshot.
     GenesisInstalled(InstalledEpoch),
     /// The service already knows this vault and does not hold this genesis (R39). Nothing was
@@ -231,15 +245,16 @@ where
     // Addendum D rule 5, before anything else: no counter, no file, no request.
     refuse_locally(status)?;
     match (&request.kind, request.source) {
-        (PublishKind::ReSnapshot, SnapshotSource::LiveVault) => {
+        (PublishKind::ReSnapshot | PublishKind::KeyChanging { .. }, SnapshotSource::LiveVault) => {
             return Err(PublishError::LiveVaultSource)
         }
         // The state the plaintext was read from must be the position the snapshot claims: a
         // snapshot that says it is built on position 5 but holds the state at 3 would make every
         // replica that bootstraps from it lose the envelopes in between.
-        (PublishKind::ReSnapshot, SnapshotSource::StateAtHead { head })
-            if head != request.fields.base_seq =>
-        {
+        (
+            PublishKind::ReSnapshot | PublishKind::KeyChanging { .. },
+            SnapshotSource::StateAtHead { head },
+        ) if head != request.fields.base_seq => {
             return Err(PublishError::SourceHeadMismatch {
                 source_head: head,
                 base_seq: request.fields.base_seq,
@@ -468,6 +483,25 @@ where
                 Err(ServiceError::VaultExists) => PublishOutcome::VaultKnown,
                 Err(other) => return Err(other.into()),
             }
+        }
+        PublishKind::KeyChanging {
+            membership_record,
+            epoch_record,
+        } => {
+            // The snapshot and its closure are staged first (idempotent by the immutable id), then
+            // one compare-and-swap at `base_seq` installs the epoch record, the snapshot and the
+            // pins. A head that moved is `HeadMismatch`: the attempt is abandoned by the caller,
+            // which discards the saved container and builds a new attempt with a new key.
+            service.stage_snapshot(vault_id, snapshot_id, container)?;
+            stage_closure(service, vault_id, snapshot_id, sidecar.as_deref())?;
+            let install = EpochInstall {
+                base_seq,
+                membership_record,
+                epoch_record,
+                snapshot_id: Some(*snapshot_id),
+                artifact_manifest: request_manifest,
+            };
+            PublishOutcome::EpochInstalled(service.install_epoch(vault_id, &install)?)
         }
     };
     if drop_saved {
