@@ -52,7 +52,7 @@ use vault_crypto::sync_records::{
 };
 use vault_crypto::sync_snapshot::{SavedSnapshotFiles, SnapshotFields, SnapshotSealer};
 use vault_crypto::sync_snapshot_flow::{
-    genesis_snapshot_id, publish_keeping_saved, PublishError, PublishKind, PublishOutcome,
+    key_changing_snapshot_id, publish_keeping_saved, PublishError, PublishKind, PublishOutcome,
     PublishRequest,
 };
 
@@ -408,7 +408,7 @@ where
             ..ExportInput::default()
         },
     )?;
-    let snapshot_id = genesis_snapshot_id(&install.record_id);
+    let snapshot_id = key_changing_snapshot_id(&install.record_id);
     let identity = SealerIdentity {
         vault_id,
         device_id: request.device_id,

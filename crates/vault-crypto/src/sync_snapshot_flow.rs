@@ -151,6 +151,14 @@ pub enum PublishError {
     /// A genesis was not read from the live vault, or does not start at position `0`.
     #[error("a genesis is exported from the live vault at position 0")]
     GenesisSource,
+    /// A key-changing snapshot is not under the id derived from its epoch record
+    /// ([`key_changing_snapshot_id`]), or the record is not one. Refused locally, before anything
+    /// is sealed: every attempt carries a fresh key and so its own epoch record, and the service
+    /// refuses a different byte string at an id it already holds (`ObjectConflict`) for good, so
+    /// an attempt that reused an earlier attempt's id could only dead-end after spending a
+    /// counter.
+    #[error("a key-changing snapshot is not under the id derived from its epoch record")]
+    SnapshotIdNotDerived,
     /// The snapshot could not be sealed (including `NonceStateLost`).
     #[error("{0}")]
     Snapshot(SnapshotError),
@@ -266,6 +274,11 @@ where
             return Err(PublishError::GenesisSource)
         }
         _ => {}
+    }
+    if let PublishKind::KeyChanging { epoch_record, .. } = request.kind {
+        if key_changing_snapshot_id_of_record(epoch_record) != Some(request.fields.object_id) {
+            return Err(PublishError::SnapshotIdNotDerived);
+        }
     }
     let manifest = closure_ids_of(request.plaintext)
         .map_err(|e| PublishError::Snapshot(SnapshotError::Seal(e)))?;
@@ -575,8 +588,30 @@ pub fn fetch_snapshot_closure<Service: SnapshotService>(
 /// with the UUID version (4) and variant bits set.
 #[must_use]
 pub fn genesis_snapshot_id(epoch_record_id: &[u8; 32]) -> [u8; 16] {
+    derived_snapshot_id(b"dohflow/genesis-snapshot-id/v1", epoch_record_id)
+}
+
+/// The id of the snapshot that starts a key-changing epoch (a cutover or a rotation), derived from
+/// the id of the epoch record that opens it: the first 16 bytes of
+/// `SHA-256("dohflow/key-changing-snapshot-id/v1" ‖ epoch_record_id)`, with the UUID version (4)
+/// and variant bits set. Every attempt has a fresh key and so its own epoch record and its own id:
+/// a retry never meets an abandoned attempt's id, and a resume of the same attempt names the same
+/// one. A separate label from the genesis keeps the two derivations apart (C.8).
+#[must_use]
+pub fn key_changing_snapshot_id(epoch_record_id: &[u8; 32]) -> [u8; 16] {
+    derived_snapshot_id(b"dohflow/key-changing-snapshot-id/v1", epoch_record_id)
+}
+
+/// [`key_changing_snapshot_id`] of a signed epoch record's bytes; `None` if they are not a signed
+/// record. What a [`PublishKind::KeyChanging`] publish is checked against.
+#[must_use]
+pub fn key_changing_snapshot_id_of_record(epoch_record: &[u8]) -> Option<[u8; 16]> {
+    crate::sync_records::record_id(epoch_record).map(|id| key_changing_snapshot_id(&id))
+}
+
+fn derived_snapshot_id(label: &[u8], epoch_record_id: &[u8; 32]) -> [u8; 16] {
     let digest = Sha256::new()
-        .chain_update(b"dohflow/genesis-snapshot-id/v1")
+        .chain_update(label)
         .chain_update(epoch_record_id)
         .finalize();
     let mut id = [0_u8; 16];

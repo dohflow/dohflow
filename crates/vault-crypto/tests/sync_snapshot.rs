@@ -6,7 +6,7 @@
 mod common;
 
 use common::register::MemoryRegisterStore;
-use common::{chain, epoch_key, Chain, VAULT};
+use common::{chain, epoch_key, other_epoch_key, Chain, VAULT};
 use platform_mock::MockWitness;
 use platform_traits::{CounterContext, WitnessError};
 use sync_core::envelope::ArtifactManifest;
@@ -741,6 +741,32 @@ fn a_changed_retry_burns_a_counter_and_replaces_the_saved_container() {
     );
     // Every counter used was distinct.
     assert_eq!(rig.store.next_counter(&rig.ctx()), Ok(Some(4)));
+}
+
+#[test]
+fn a_container_sealed_under_an_abandoned_attempts_key_is_not_reused_under_the_next_one() {
+    // A cutover or rotation attempt seals under a fresh K at the same epoch number; the saved
+    // container of an abandoned attempt has the same id, head and plaintext, and a header that
+    // names the same epoch, but it opens only under the first key.
+    let mut rig = Rig::new("abandoned-key");
+    let first = rig.seal(&fields(0x33, 41), sample()).unwrap();
+    assert!(!first.reused);
+    rig.key = other_epoch_key(1);
+    let second = rig.seal(&fields(0x33, 41), sample()).unwrap();
+    assert!(!second.reused, "another key's container is never sent");
+    assert_ne!(second.container, first.container);
+    // The counter register is per epoch number, so the second seal took the next counter.
+    assert_eq!(second.counter, 1);
+    // What is sent opens under the key that is installed, not the abandoned one.
+    let parsed = parse_container(&second.container).unwrap();
+    assert!(SnapshotOpener::new(&rig.key, &rig.chain_state)
+        .open(&parsed)
+        .is_ok());
+    assert!(SnapshotOpener::new(&epoch_key(1), &rig.chain_state)
+        .open(&parsed)
+        .is_err());
+    // And an exact retry under the second key is reused, as before.
+    assert!(rig.seal(&fields(0x33, 41), sample()).unwrap().reused);
 }
 
 #[test]

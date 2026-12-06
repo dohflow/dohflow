@@ -457,7 +457,7 @@ pub fn create_key_changing(
 }
 
 /// The id of a signed record's bytes: `SHA-256(body)`.
-fn record_id(signed: &[u8]) -> Option<[u8; 32]> {
+pub(crate) fn record_id(signed: &[u8]) -> Option<[u8; 32]> {
     SignedRecord::parse(signed, MAX_EPOCH_BODY)
         .ok()
         .map(|record| record.id())
