@@ -25,7 +25,8 @@ use vault_crypto::sync_snapshot::{
     SavedSnapshotFiles, SnapshotError, SnapshotFields, SnapshotOpener, SnapshotSealer,
 };
 use vault_crypto::sync_snapshot_flow::{
-    find_published, key_changing_snapshot_id, publish, PublishError, PublishKind, PublishOutcome,
+    find_published, genesis_snapshot_id, key_changing_snapshot_id,
+    key_changing_snapshot_id_of_record, publish, PublishError, PublishKind, PublishOutcome,
     PublishRequest,
 };
 
@@ -1315,7 +1316,7 @@ fn key_changing<'a>(
     head: u64,
     plaintext: &'a [u8],
 ) -> PublishRequest<'a> {
-    let object_id = key_changing_snapshot_id(&records.epoch).unwrap();
+    let object_id = key_changing_snapshot_id_of_record(&records.epoch).unwrap();
     PublishRequest {
         kind: PublishKind::KeyChanging {
             membership_record: records.membership.as_deref(),
@@ -1348,7 +1349,7 @@ fn a_rotation_is_installed_with_its_snapshot_in_one_compare_and_swap_at_the_head
     assert_eq!(published.last().unwrap().key_epoch, 2);
     assert_eq!(
         published.last().unwrap().snapshot_id,
-        key_changing_snapshot_id(&made.epoch).unwrap()
+        key_changing_snapshot_id_of_record(&made.epoch).unwrap()
     );
     assert_eq!(
         f.service.calls().last().copied(),
@@ -1485,13 +1486,13 @@ fn a_retry_after_an_abandoned_attempt_is_under_its_own_id_and_opens_under_its_ow
         matches!(lost, PublishError::Service(ServiceError::Unavailable)),
         "{lost:?}"
     );
-    let first_id = key_changing_snapshot_id(&first.epoch).unwrap();
+    let first_id = key_changing_snapshot_id_of_record(&first.epoch).unwrap();
     assert!(f.service.is_staged(&first_id));
 
     // Attempt 2 builds a new key and a new epoch record. Sent under attempt 1's id it is refused
     // before anything is sealed: no counter is spent and no request is made.
     let (second, second_key, second_state) = f.rotation_attempt();
-    let second_id = key_changing_snapshot_id(&second.epoch).unwrap();
+    let second_id = key_changing_snapshot_id_of_record(&second.epoch).unwrap();
     assert_ne!(second_id, first_id, "a new record, a new id");
     let (commits, calls) = (f.store.commits(), f.service.calls().len());
     let mut at_the_old_id = key_changing(&second, 0, &plaintext);
@@ -1551,4 +1552,18 @@ fn a_key_changing_snapshot_under_an_id_not_derived_from_its_record_is_refused_be
         PublishError::SnapshotIdNotDerived
     );
     assert_eq!(f.store.commits(), commits, "no counter was spent");
+}
+
+#[test]
+fn a_key_changing_snapshot_id_has_a_label_of_its_own_and_the_wire_shape_of_a_version_4_uuid() {
+    let record_id = [0x5a; 32];
+    let id = key_changing_snapshot_id(&record_id);
+    assert_ne!(
+        id,
+        genesis_snapshot_id(&record_id),
+        "the labels keep the two apart"
+    );
+    assert_eq!(id[6] >> 4, 4, "version 4");
+    assert_eq!(id[8] >> 6, 0b10, "the variant bits");
+    assert_ne!(id, key_changing_snapshot_id(&[0x5b; 32]));
 }
