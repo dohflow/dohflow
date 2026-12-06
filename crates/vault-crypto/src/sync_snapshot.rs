@@ -629,13 +629,19 @@ impl<S: RegisterStore, W: RollbackWitness> SnapshotSealer<'_, S, W> {
             return Ok(None);
         }
         // The bytes must still belong to this key and device: a rotation or a re-enrollment since
-        // the seal makes them another context's.
+        // the seal makes them another context's. The header names only the epoch *number*, and a
+        // cutover or rotation attempt that was abandoned and retried seals at the same number
+        // under a different key, so the header cannot tell the two apart: the container has to
+        // open under the key this sealer holds, through the receiver path, before it is sent.
         let Ok(parsed) = parse_container(&container) else {
             return Ok(None);
         };
         if parsed.header.key_epoch != self.key.key_epoch()
             || parsed.header.device_key_fingerprint != self.sealer.fingerprint
             || parsed.header.invocation_counter != saved.counter
+            || SnapshotOpener::new(self.key, self.chain)
+                .open(&parsed)
+                .is_err()
         {
             return Ok(None);
         }
