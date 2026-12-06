@@ -639,11 +639,12 @@ impl<S: RegisterStore, W: RollbackWitness> SnapshotSealer<'_, S, W> {
         if parsed.header.key_epoch != self.key.key_epoch()
             || parsed.header.device_key_fingerprint != self.sealer.fingerprint
             || parsed.header.invocation_counter != saved.counter
-            || SnapshotOpener::new(self.key, self.chain)
-                .open(&parsed)
-                .is_err()
         {
             return Ok(None);
+        }
+        match SnapshotOpener::new(self.key, self.chain).open(&parsed) {
+            Ok(opened) if sha256(&opened) == saved.plaintext_sha256 => {}
+            _ => return Ok(None),
         }
         Ok(Some(SealedSnapshot {
             container,

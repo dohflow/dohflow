@@ -13,6 +13,7 @@ use common::snapshot_service::{Credential, FakeSnapshotService, Fault};
 use common::{chain, epoch_key, Chain, VAULT};
 use platform_mock::MockWitness;
 use sync_core::artifact::ArtifactId;
+use sync_core::header::parse_container;
 use sync_core::membership::{verify_chain, VerifiedState};
 use sync_core::snapshot_service::{ServiceError, SnapshotService, SnapshotSource};
 use sync_core::status::{ApplyFailureCode, HaltEvidence, InvalidEnvelope, StopReason, SyncStatus};
@@ -21,10 +22,11 @@ use vault_crypto::sync_envelope::{EpochKey, SealerIdentity};
 use vault_crypto::sync_keys::DeviceKeys;
 use vault_crypto::sync_records::{accept_records, create_genesis, create_key_changing};
 use vault_crypto::sync_snapshot::{
-    SavedSnapshotFiles, SnapshotError, SnapshotFields, SnapshotSealer,
+    SavedSnapshotFiles, SnapshotError, SnapshotFields, SnapshotOpener, SnapshotSealer,
 };
 use vault_crypto::sync_snapshot_flow::{
-    find_published, publish, PublishError, PublishKind, PublishOutcome, PublishRequest,
+    find_published, key_changing_snapshot_id, publish, PublishError, PublishKind, PublishOutcome,
+    PublishRequest,
 };
 
 struct TempDir(std::path::PathBuf);
@@ -1306,19 +1308,24 @@ impl Founder {
     }
 }
 
+/// A key-changing publish under the id derived from the attempt's epoch record, as every attempt
+/// is made.
 fn key_changing<'a>(
     records: &'a vault_crypto::sync_records::KeyChangingRecords,
-    object_id: u8,
     head: u64,
     plaintext: &'a [u8],
 ) -> PublishRequest<'a> {
+    let object_id = key_changing_snapshot_id(&records.epoch).unwrap();
     PublishRequest {
         kind: PublishKind::KeyChanging {
             membership_record: records.membership.as_deref(),
             epoch_record: &records.epoch,
         },
         source: SnapshotSource::StateAtHead { head },
-        fields: fields(object_id, head),
+        fields: SnapshotFields {
+            object_id,
+            ..fields(0, head)
+        },
         plaintext,
     }
 }
@@ -1329,7 +1336,7 @@ fn a_rotation_is_installed_with_its_snapshot_in_one_compare_and_swap_at_the_head
     let (made, key, state) = f.rotation_attempt();
     let plaintext = pt("rotation");
     let outcome = f
-        .publish_with(&key, &state, &key_changing(&made, 0x02, 0, &plaintext))
+        .publish_with(&key, &state, &key_changing(&made, 0, &plaintext))
         .unwrap();
     let PublishOutcome::EpochInstalled(installed) = outcome else {
         panic!("not an epoch install: {outcome:?}");
@@ -1339,7 +1346,10 @@ fn a_rotation_is_installed_with_its_snapshot_in_one_compare_and_swap_at_the_head
     assert!(!installed.already_installed);
     let published = f.service.published();
     assert_eq!(published.last().unwrap().key_epoch, 2);
-    assert_eq!(published.last().unwrap().snapshot_id, [0x02; 16]);
+    assert_eq!(
+        published.last().unwrap().snapshot_id,
+        key_changing_snapshot_id(&made.epoch).unwrap()
+    );
     assert_eq!(
         f.service.calls().last().copied(),
         Some("install_epoch"),
@@ -1353,7 +1363,7 @@ fn a_key_changing_snapshot_is_never_read_from_the_live_vault_or_from_another_hea
     let f = Founder::new("rotation-source");
     let (made, key, state) = f.rotation_attempt();
     let plaintext = pt("rotation");
-    let mut request = key_changing(&made, 0x02, 0, &plaintext);
+    let mut request = key_changing(&made, 0, &plaintext);
     request.source = SnapshotSource::LiveVault;
     assert_eq!(
         f.publish_with(&key, &state, &request).unwrap_err(),
@@ -1388,7 +1398,7 @@ fn a_head_that_moved_loses_the_compare_and_swap_and_the_retry_uses_a_new_key() {
         .publish_with(
             &first_key,
             &first_state,
-            &key_changing(&first, 0x02, 0, &plaintext),
+            &key_changing(&first, 0, &plaintext),
         )
         .unwrap_err();
     assert_eq!(
@@ -1423,7 +1433,7 @@ fn a_head_that_moved_loses_the_compare_and_swap_and_the_retry_uses_a_new_key() {
         .publish_with(
             &second_key,
             &second_state,
-            &key_changing(&second, 0x03, 5, &plaintext),
+            &key_changing(&second, 5, &plaintext),
         )
         .unwrap();
     let PublishOutcome::EpochInstalled(installed) = outcome else {
@@ -1439,7 +1449,7 @@ fn a_lost_install_response_is_answered_again_by_an_exact_retry() {
     let plaintext = pt("rotation");
     f.service.script(Fault::Pass);
     f.service.script(Fault::LoseResponse);
-    let request = key_changing(&made, 0x02, 0, &plaintext);
+    let request = key_changing(&made, 0, &plaintext);
     let lost = f.publish_with(&key, &state, &request).unwrap_err();
     assert!(
         matches!(lost, PublishError::Service(ServiceError::Unavailable)),
@@ -1453,4 +1463,92 @@ fn a_lost_install_response_is_answered_again_by_an_exact_retry() {
     assert!(installed.already_installed);
     assert_eq!(installed.key_epoch, 2);
     assert_eq!(f.service.published().len(), 2, "installed once");
+}
+
+#[test]
+fn a_retry_after_an_abandoned_attempt_is_under_its_own_id_and_opens_under_its_own_key() {
+    // Attempt 1 stages its snapshot and its install is refused as unavailable: the service holds
+    // attempt 1's container, sealed under K1, under attempt 1's id.
+    let f = Founder::new("rotation-abandoned");
+    let (first, first_key, first_state) = f.rotation_attempt();
+    let plaintext = pt("rotation");
+    f.service.script(Fault::Pass);
+    f.service.script(Fault::Refuse(ServiceError::Unavailable));
+    let lost = f
+        .publish_with(
+            &first_key,
+            &first_state,
+            &key_changing(&first, 0, &plaintext),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(lost, PublishError::Service(ServiceError::Unavailable)),
+        "{lost:?}"
+    );
+    let first_id = key_changing_snapshot_id(&first.epoch).unwrap();
+    assert!(f.service.is_staged(&first_id));
+
+    // Attempt 2 builds a new key and a new epoch record. Sent under attempt 1's id it is refused
+    // before anything is sealed: no counter is spent and no request is made.
+    let (second, second_key, second_state) = f.rotation_attempt();
+    let second_id = key_changing_snapshot_id(&second.epoch).unwrap();
+    assert_ne!(second_id, first_id, "a new record, a new id");
+    let (commits, calls) = (f.store.commits(), f.service.calls().len());
+    let mut at_the_old_id = key_changing(&second, 0, &plaintext);
+    at_the_old_id.fields.object_id = first_id;
+    assert_eq!(
+        f.publish_with(&second_key, &second_state, &at_the_old_id)
+            .unwrap_err(),
+        PublishError::SnapshotIdNotDerived
+    );
+    assert_eq!(f.store.commits(), commits, "no counter was spent");
+    assert_eq!(f.service.calls().len(), calls, "nothing was sent");
+
+    // Under its own id it installs, and what the service holds opens under K2 and not under K1.
+    let outcome = f
+        .publish_with(
+            &second_key,
+            &second_state,
+            &key_changing(&second, 0, &plaintext),
+        )
+        .unwrap();
+    assert!(matches!(outcome, PublishOutcome::EpochInstalled(_)));
+    let mut container = Vec::new();
+    std::io::Read::read_to_end(
+        &mut f.service.get_snapshot(&VAULT, &second_id).unwrap(),
+        &mut container,
+    )
+    .unwrap();
+    let parsed = parse_container(&container).unwrap();
+    assert!(SnapshotOpener::new(&second_key, &second_state)
+        .open(&parsed)
+        .is_ok());
+    assert!(SnapshotOpener::new(&first_key, &first_state)
+        .open(&parsed)
+        .is_err());
+}
+
+#[test]
+fn a_key_changing_snapshot_under_an_id_not_derived_from_its_record_is_refused_before_sealing() {
+    let f = Founder::new("rotation-underived");
+    let (made, key, state) = f.rotation_attempt();
+    let plaintext = pt("rotation");
+    let commits = f.store.commits();
+    let mut request = key_changing(&made, 0, &plaintext);
+    request.fields.object_id = [0x02; 16];
+    assert_eq!(
+        f.publish_with(&key, &state, &request).unwrap_err(),
+        PublishError::SnapshotIdNotDerived
+    );
+    // A record that is not a signed record has no derived id at all.
+    let mut junk = key_changing(&made, 0, &plaintext);
+    junk.kind = PublishKind::KeyChanging {
+        membership_record: None,
+        epoch_record: b"not a record",
+    };
+    assert_eq!(
+        f.publish_with(&key, &state, &junk).unwrap_err(),
+        PublishError::SnapshotIdNotDerived
+    );
+    assert_eq!(f.store.commits(), commits, "no counter was spent");
 }

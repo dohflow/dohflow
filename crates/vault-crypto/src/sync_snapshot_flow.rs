@@ -151,6 +151,14 @@ pub enum PublishError {
     /// A genesis was not read from the live vault, or does not start at position `0`.
     #[error("a genesis is exported from the live vault at position 0")]
     GenesisSource,
+    /// A key-changing snapshot is not under the id derived from its epoch record
+    /// ([`key_changing_snapshot_id`]), or the record is not one. Refused locally, before anything
+    /// is sealed: every attempt carries a fresh key and so its own epoch record, and the service
+    /// refuses a different byte string at an id it already holds (`ObjectConflict`) for good, so
+    /// an attempt that reused an earlier attempt's id could only dead-end after spending a
+    /// counter.
+    #[error("a key-changing snapshot is not under the id derived from its epoch record")]
+    SnapshotIdNotDerived,
     /// The snapshot could not be sealed (including `NonceStateLost`).
     #[error("{0}")]
     Snapshot(SnapshotError),
@@ -266,6 +274,11 @@ where
             return Err(PublishError::GenesisSource)
         }
         _ => {}
+    }
+    if let PublishKind::KeyChanging { epoch_record, .. } = request.kind {
+        if key_changing_snapshot_id(epoch_record) != Some(request.fields.object_id) {
+            return Err(PublishError::SnapshotIdNotDerived);
+        }
     }
     let manifest = closure_ids_of(request.plaintext)
         .map_err(|e| PublishError::Snapshot(SnapshotError::Seal(e)))?;
@@ -584,6 +597,16 @@ pub fn genesis_snapshot_id(epoch_record_id: &[u8; 32]) -> [u8; 16] {
     id[6] = (id[6] & 0x0f) | 0x40;
     id[8] = (id[8] & 0x3f) | 0x80;
     id
+}
+
+/// The id of the snapshot that starts the key-changing epoch the signed `epoch_record` opens: the
+/// same derivation as [`genesis_snapshot_id`], over that record's id. A cutover or rotation attempt
+/// has a fresh key and so its own epoch record, and with it its own snapshot id; a publish of a
+/// [`PublishKind::KeyChanging`] under any other id is refused. `None` if `epoch_record` is not a
+/// signed record.
+#[must_use]
+pub fn key_changing_snapshot_id(epoch_record: &[u8]) -> Option<[u8; 16]> {
+    crate::sync_records::record_id(epoch_record).map(|id| genesis_snapshot_id(&id))
 }
 
 /// How a genesis publish answered, short of an error.
