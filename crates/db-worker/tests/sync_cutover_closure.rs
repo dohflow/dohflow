@@ -907,6 +907,152 @@ fn a_damaged_local_blob_with_the_object_gone_is_offered_as_lost() {
     );
 }
 
+/// Rewrite one column of the producer's row at (epoch 1, `entry`): the row exists, binds the
+/// published hash and the blob reads, so only the rebuilt-plaintext check (d) can reject it.
+fn rewrite_stored_descriptor(vault: &Vault, entry: &LiveEntry, set: &str) {
+    let changed = vault
+        .worker
+        .read_connection()
+        .unwrap()
+        .execute(
+            &format!(
+                "UPDATE sync_artifacts SET {set} WHERE key_epoch = 1 AND sync_artifact_id = ?1"
+            ),
+            [entry.id.as_bytes().as_slice()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "the producer's row is there to rewrite");
+}
+
+/// R5 (d), judged at the last step: (a) the row exists, (b) it binds the published hash and (c) the
+/// blob reads, but the plaintext rebuilt from the stored metadata is not the one the stored digest
+/// names. The copy is no local copy: the service's object is fetched and re-addressed, and with the
+/// object gone the artifact is offered as lost.
+#[test]
+fn a_local_copy_whose_rebuilt_plaintext_is_not_the_stored_digest_is_no_local_copy() {
+    for set in [
+        // The digest is not the one this blob and metadata rebuild to.
+        "transport_plaintext_sha256 = zeroblob(32)",
+        // The metadata is not the one the digest was taken over (a different, well-formed JSON).
+        "logical_metadata = CAST('{\"mime_type\":\"text/plain\"}' AS BLOB)",
+    ] {
+        let vault = Vault::new();
+        let service = FakeService::default();
+        let (_, entry) = produced_attachment(&vault, &service, PDF);
+        rewrite_stored_descriptor(&vault, &entry, set);
+        vault.seed(&[entry]);
+        let new = key_of(2, 0x40);
+        let fetches = service.gets.get();
+
+        let closure = vault
+            .worker
+            .readdress_closure(&service, &key_of(1, 1), &new)
+            .unwrap();
+
+        assert!(
+            service.gets.get() > fetches,
+            "{set}: the service's object was used, not the local copy"
+        );
+        assert_eq!(
+            open_at_two(&service, &new, &closure[0].id),
+            PDF,
+            "{set}: epoch e+1 opens to the published plaintext"
+        );
+
+        // The same row with the object gone from the service is lost, not re-sealed from the copy.
+        let vault = Vault::new();
+        let service = FakeService::default();
+        let (_, entry) = produced_attachment(&vault, &service, PDF);
+        rewrite_stored_descriptor(&vault, &entry, set);
+        service.lose(1, &entry.id);
+        vault.seed(&[entry]);
+        let error = vault
+            .worker
+            .readdress_closure(&service, &key_of(1, 1), &key_of(2, 0x40))
+            .unwrap_err();
+        assert!(
+            matches!(&error, CutoverClosureError::CutoverArtifactsLost(named)
+                if named.iter().map(|l| l.artifact_id).collect::<Vec<_>>() == vec![entry.id]),
+            "{set}: {error:?}"
+        );
+        assert_eq!(vault.staged_rows(), 0, "{set}: nothing was sealed");
+    }
+}
+
+/// The all-lost decision is made up front and names every lost artifact in one error: with an
+/// artifact that could be re-addressed sorting before a lost one, nothing is sealed, recorded or
+/// put at e+1, and the per-artifact path never gets to name just one.
+#[test]
+fn every_lost_artifact_is_named_in_one_error_before_any_available_one_is_sealed() {
+    let vault = Vault::new();
+    let service = FakeService::default();
+    let old = key_of(1, 1);
+    let mut lost = Vec::new();
+    for (i, bytes) in [
+        (0x41_u8, PNG),
+        (0x42, b"%PDF-1.4\nthird\n%%EOF\n".as_slice()),
+    ] {
+        let id = [0x78 + i; 16];
+        let published = publish_attachment(&service, &old, i, id, bytes, "image/png");
+        service.lose(1, &published.id);
+        lost.push(LiveEntry {
+            id: published.id,
+            ciphertext_sha256: published.hash,
+            logical: LogicalRef::Attachment(id),
+        });
+    }
+    let last_lost = lost.iter().map(|e| *e.id.as_bytes()).max().unwrap();
+    // Available artifacts, until one sorts before a lost one: the closure is walked in id order, so
+    // that one is sealed first unless the lost set is decided up front.
+    let mut available = Vec::new();
+    for n in 0..64_u8 {
+        let (_, entry) = produced_attachment(&vault, &service, &[b'a', n, 1, 2, 3]);
+        let before = *entry.id.as_bytes() < last_lost;
+        available.push(entry);
+        if before {
+            break;
+        }
+    }
+    assert!(
+        available.iter().any(|e| *e.id.as_bytes() < last_lost),
+        "an available artifact sorts before a lost one"
+    );
+    let mut live: Vec<LiveEntry> = available.clone();
+    live.extend(lost.iter().cloned());
+    vault.seed(&live);
+    let new = key_of(2, 0x40);
+
+    let error = vault
+        .worker
+        .readdress_closure(&service, &old, &new)
+        .unwrap_err();
+
+    match error {
+        CutoverClosureError::CutoverArtifactsLost(mut named) => {
+            named.sort_by_key(|l| *l.artifact_id.as_bytes());
+            let mut expected: Vec<LostArtifact> = lost
+                .iter()
+                .map(|e| LostArtifact {
+                    artifact_id: e.id,
+                    logical: e.logical,
+                })
+                .collect();
+            expected.sort_by_key(|l| *l.artifact_id.as_bytes());
+            assert_eq!(named, expected, "every lost artifact, in one error");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(vault.staged_rows(), 0, "nothing was sealed or recorded");
+    for entry in &available {
+        assert!(
+            service
+                .get(&artifacts::VAULT, 2, &readdress_id(&new, &entry.id))
+                .is_err(),
+            "nothing was put at the new epoch"
+        );
+    }
+}
+
 /// R5 (e): a producer's row whose ciphertext hash is not the one the live closure binds (an id
 /// someone else squatted) is no local copy, so the service's object is used and, if it is gone, the
 /// artifact is offered as lost.
