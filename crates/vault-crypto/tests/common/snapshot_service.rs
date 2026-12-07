@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use sync_core::artifact::{ArtifactId, ClosureManifest, MAX_CLOSURE_SIDECAR_LEN};
 use sync_core::envelope::binding_commitment;
 use sync_core::header::{parse_container, ObjectKind, OBJECT_SNAPSHOT};
-use sync_core::membership::verify_chain;
+use sync_core::membership::{verify_chain, EpochBody, Reason, SignedRecord, MAX_EPOCH_BODY};
 use sync_core::snapshot_service::{
     EpochInstall, InstalledEpoch, PublishedSnapshot, ServiceError, SnapshotService, StagedClosure,
     StagedSnapshot, MAX_INLINE_CLOSURE,
@@ -47,6 +47,14 @@ pub enum Fault {
 struct Vault {
     genesis_membership: Vec<u8>,
     genesis_epoch: Vec<u8>,
+    /// Every membership and epoch record installed so far, in chain order (the genesis first).
+    memberships: Vec<Vec<u8>>,
+    epochs: Vec<Vec<u8>>,
+    /// What each key-changing `installEpoch` answered, by its epoch record, for an exact retry.
+    later_installs: Vec<(Vec<u8>, InstalledEpoch)>,
+    /// What the genesis install answered (an exact retry of the genesis gets it again).
+    genesis_installed: InstalledEpoch,
+    /// The newest install's answer.
     installed: InstalledEpoch,
     key_epoch: u64,
     head: u64,
@@ -80,6 +88,9 @@ pub struct FakeSnapshotService {
     /// device while a request is in flight.
     hook: Mutex<Option<Hook>>,
 }
+
+/// The membership records and the epoch records, in chain order.
+pub type ChainRecords = (Vec<Vec<u8>>, Vec<Vec<u8>>);
 
 impl FakeSnapshotService {
     pub fn new(credential: Credential) -> Self {
@@ -123,8 +134,19 @@ impl FakeSnapshotService {
     /// sync-enable leaves behind).
     pub fn seed_vault(&self, membership: Vec<u8>, epoch: Vec<u8>) {
         self.state.lock().unwrap().vault = Some(Vault {
+            memberships: vec![membership.clone()],
+            epochs: vec![epoch.clone()],
+            later_installs: Vec::new(),
             genesis_membership: membership,
             genesis_epoch: epoch,
+            genesis_installed: InstalledEpoch {
+                key_epoch: 1,
+                ordinal: 1,
+                position: 0,
+                membership_head: [0; 32],
+                epoch_record_id: [0; 32],
+                already_installed: false,
+            },
             installed: InstalledEpoch {
                 key_epoch: 1,
                 ordinal: 1,
@@ -156,6 +178,14 @@ impl FakeSnapshotService {
 
     pub fn is_pinned(&self, id: &ArtifactId) -> bool {
         self.state.lock().unwrap().pins.contains(id)
+    }
+
+    /// The membership and epoch records the service holds, in chain order: what `getChain` returns
+    /// (protocol 4.3), so a test can verify the chain a device would fetch after an install.
+    pub fn chain_records(&self) -> Option<ChainRecords> {
+        let state = self.state.lock().unwrap();
+        let vault = state.vault.as_ref()?;
+        Some((vault.memberships.clone(), vault.epochs.clone()))
     }
 
     pub fn head(&self) -> Option<u64> {
@@ -469,17 +499,37 @@ impl SnapshotService for FakeSnapshotService {
                 .requests
                 .push(("install_epoch", install.artifact_manifest.to_vec()));
             if let Some(vault) = &state.vault {
-                // The very same genesis again is an exact retry; anything else is VaultExists.
+                // The very same genesis again is an exact retry.
                 let same = install.membership_record == Some(vault.genesis_membership.as_slice())
                     && install.epoch_record == vault.genesis_epoch.as_slice();
-                return if same {
-                    Ok(InstalledEpoch {
+                if same {
+                    return Ok(InstalledEpoch {
                         already_installed: true,
-                        ..vault.installed
-                    })
-                } else {
-                    Err(ServiceError::VaultExists)
-                };
+                        ..vault.genesis_installed
+                    });
+                }
+                // The same key-changing record again is an exact retry too.
+                if let Some((_, done)) = vault
+                    .later_installs
+                    .iter()
+                    .find(|(record, _)| record.as_slice() == install.epoch_record)
+                {
+                    return Ok(InstalledEpoch {
+                        already_installed: true,
+                        ..*done
+                    });
+                }
+                // An epoch record of a vault that already has a genesis is a key-changing epoch
+                // (a cutover or a rotation), published with its snapshot at the head.
+                // A different genesis for a vault the service knows is `VaultExists` (R39).
+                let is_genesis = SignedRecord::parse(install.epoch_record, MAX_EPOCH_BODY)
+                    .ok()
+                    .and_then(|record| EpochBody::decode(&record.body).ok())
+                    .is_none_or(|body| body.reason == Reason::Genesis);
+                if is_genesis {
+                    return Err(ServiceError::VaultExists);
+                }
+                return Self::install_key_changing(state, vault_id, install);
             }
             let membership = install
                 .membership_record
@@ -548,8 +598,12 @@ impl SnapshotService for FakeSnapshotService {
                 key_epoch: installed.key_epoch,
             });
             state.vault = Some(Vault {
+                memberships: vec![membership.to_vec()],
+                epochs: vec![install.epoch_record.to_vec()],
+                later_installs: Vec::new(),
                 genesis_membership: membership.to_vec(),
                 genesis_epoch: install.epoch_record.to_vec(),
+                genesis_installed: installed,
                 installed,
                 key_epoch: installed.key_epoch,
                 head: 0,
@@ -638,5 +692,101 @@ fn closure_of_request(
             }
             Ok(requested.to_vec())
         }
+    }
+}
+
+impl FakeSnapshotService {
+    /// A cutover or a forced rotation (protocol 4.4): one compare-and-swap at the head that
+    /// installs the epoch record (with its `revoke` record for a cutover), publishes the snapshot
+    /// sealed under the new key at that head and pins its closure, or changes nothing.
+    fn install_key_changing(
+        state: &mut State,
+        vault_id: &[u8; 16],
+        install: &EpochInstall<'_>,
+    ) -> Result<InstalledEpoch, ServiceError> {
+        let vault = state.vault.as_ref().ok_or(ServiceError::VaultNotFound)?;
+        let mut memberships: Vec<&[u8]> = vault.memberships.iter().map(Vec::as_slice).collect();
+        memberships.extend(install.membership_record);
+        let mut epochs: Vec<&[u8]> = vault.epochs.iter().map(Vec::as_slice).collect();
+        epochs.push(install.epoch_record);
+        let chain = verify_chain(vault_id, &memberships, &epochs)
+            .map_err(|_| ServiceError::EpochRecordInvalid)?;
+        if install.base_seq != vault.head {
+            return Err(ServiceError::HeadMismatch { head: vault.head });
+        }
+        if chain.key_epoch() != vault.key_epoch + 1 {
+            return Err(ServiceError::EpochRejected);
+        }
+        let snapshot_id = install.snapshot_id.ok_or(ServiceError::MalformedObject)?;
+        let Some(container) = state.staged.get(&snapshot_id) else {
+            return Err(ServiceError::SnapshotNotFound);
+        };
+        let parsed = parse_container(container).map_err(|_| ServiceError::MalformedObject)?;
+        let ObjectKind::Snapshot {
+            artifact_manifest_commitment,
+            artifact_binding_commitment,
+        } = &parsed.header.object
+        else {
+            return Err(ServiceError::MalformedObject);
+        };
+        if parsed.header.key_epoch != chain.key_epoch()
+            || parsed.header.base_seq != install.base_seq
+        {
+            return Err(ServiceError::MalformedObject);
+        }
+        let closure = closure_of_request(state, &snapshot_id, install.artifact_manifest)?;
+        let sidecar = ClosureManifest::new(closure.iter().map(|id| *id.as_bytes()).collect())
+            .map_err(|_| ServiceError::MalformedObject)?;
+        if sidecar.commitment() != *artifact_manifest_commitment {
+            return Err(ServiceError::MalformedObject);
+        }
+        let missing: Vec<ArtifactId> = closure
+            .iter()
+            .filter(|id| !state.receipts.contains_key(id))
+            .copied()
+            .take(MAX_INLINE_CLOSURE)
+            .collect();
+        if !missing.is_empty() {
+            return Err(ServiceError::ArtifactMissing { missing });
+        }
+        let hashes: Vec<[u8; 32]> = closure.iter().map(|id| state.receipts[id]).collect();
+        if binding_commitment(&hashes, 1 << 20).map_err(|_| ServiceError::MalformedObject)?
+            != *artifact_binding_commitment
+        {
+            return Err(ServiceError::ArtifactBindingMismatch);
+        }
+        let installed = InstalledEpoch {
+            key_epoch: chain.key_epoch(),
+            ordinal: vault.installed.ordinal + 1,
+            position: vault.head,
+            membership_head: chain
+                .head_id()
+                .ok_or(ServiceError::MembershipChainInvalid)?,
+            epoch_record_id: chain
+                .epoch_head_id()
+                .ok_or(ServiceError::EpochRecordInvalid)?,
+            already_installed: false,
+        };
+        let key_epoch = installed.key_epoch;
+        let base_seq = install.base_seq;
+        let membership = install.membership_record.map(<[u8]>::to_vec);
+        let epoch = install.epoch_record.to_vec();
+        state.pins.extend(closure.iter().copied());
+        state
+            .closures
+            .entry(snapshot_id)
+            .or_insert_with(|| closure.iter().flat_map(|id| *id.as_bytes()).collect());
+        state.published.push(PublishedSnapshot {
+            snapshot_id,
+            base_seq,
+            key_epoch,
+        });
+        let vault = state.vault.as_mut().ok_or(ServiceError::VaultNotFound)?;
+        vault.memberships.extend(membership);
+        vault.epochs.push(epoch.clone());
+        vault.later_installs.push((epoch, installed));
+        vault.installed = installed;
+        vault.key_epoch = key_epoch;
+        Ok(installed)
     }
 }

@@ -780,7 +780,7 @@ mod tests {
         apply(&mut conn, MIGRATIONS).unwrap();
         let (rows, flagged) = (decisions(&conn), flags(&conn));
 
-        assert_eq!(migrate_down(&mut conn, 77).unwrap(), 1);
+        assert_eq!(migrate_down(&mut conn, 77).unwrap(), 2);
         // The old shape: a flag is a decision again (its id is the staged row's), and a committed
         // row names the staged row that committed its transaction.
         let (staged_flagged, with_staged): (i64, i64) = conn
