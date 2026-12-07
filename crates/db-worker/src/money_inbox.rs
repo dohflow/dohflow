@@ -24,7 +24,11 @@
 //! **Soft actions (ADR 0014 §7 / personal-cfo-3d3).** Snooze and dismiss don't change
 //! canonical state, so they're recorded in `change_journal_entries` and re-applied to
 //! the regenerated items by [`apply_change_journal`] on every rebuild — the user's
-//! triage state survives. The snooze *expiry* is evaluated at read time
+//! triage state survives. The journal is **class 3** (device-local, personal-cfo-5ymg8.6): the
+//! only stored item kind is the staging-backed imported one, whose id is a staged row's, so no
+//! other device has the item and a replicated snooze would hide nothing there. The soft actions
+//! are worker methods ([`crate::DbWorker::snooze_inbox_item`], `dismiss_inbox_item`), not
+//! commands; the retired command variants still replay, and write the same journal row. The snooze *expiry* is evaluated at read time
 //! ([`crate::DbWorker::money_inbox_list`]) so this rebuild stays clock-independent.
 //!
 //! **Time-derived kinds** (stale balances, personal-cfo-r52x) are *not* generated here
@@ -164,6 +168,16 @@ pub(crate) fn record_dismiss(
         &format!("{{\"reason\":{}}}", json_str(reason)),
         at,
     )
+}
+
+/// Whether the read model stores an item with this id (device-local state: the staging-backed
+/// imported item is the only stored kind).
+pub(crate) fn item_is_stored(conn: &Connection, item_id: Uuid) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM money_inbox_read_model WHERE item_id = ?1)",
+        params![item_id],
+        |r| r.get(0),
+    )?)
 }
 
 /// Re-apply soft-action state to the just-regenerated items: the latest dismiss

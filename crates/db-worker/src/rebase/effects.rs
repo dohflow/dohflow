@@ -49,8 +49,8 @@ pub(crate) enum Class3Effect {
     /// token-removed audit row.
     ScrubDeletedConnection,
     /// The apply arm touches device-local import staging through a helper. The staged rows are
-    /// device-local, so a pulled command from another device cannot name one of them; routing the
-    /// staging effect is personal-cfo-5ymg8.6's.
+    /// device-local, so a pulled command from another device cannot name one of them. Both commands
+    /// that do so are retired and nothing produces them (ADR 0073 Addenda L and O).
     DeferredStaging,
 }
 
@@ -69,7 +69,11 @@ pub(crate) const fn effect_of(cmd: &WriteCommand) -> Class3Effect {
         | W::ConfirmRestore { .. }
         | W::DismissRestore { .. }
         | W::ClaimImportAnyway { .. }
-        | W::RepointImportIdentities { .. } => Class3Effect::SurvivesOverlay,
+        | W::RepointImportIdentities { .. }
+        // Retired (personal-cfo-5ymg8.6): a replay of one writes a `change_journal_entries` row, which
+        // is class 3 now and keyed by the command; the overlay carries the live copy of it.
+        | W::SnoozeInboxItem { .. }
+        | W::DismissInboxItem { .. } => Class3Effect::SurvivesOverlay,
         W::CommitStaged { .. } | W::SkipStaged { .. } => Class3Effect::DeferredStaging,
         W::CreateAccount { .. }
         | W::UpdateAccount { .. }
@@ -99,8 +103,6 @@ pub(crate) const fn effect_of(cmd: &WriteCommand) -> Class3Effect {
         | W::CreateSourceBatch { .. }
         | W::AttachSourceRecord { .. }
         | W::UpdateBatchState { .. }
-        | W::SnoozeInboxItem { .. }
-        | W::DismissInboxItem { .. }
         | W::DismissRecurringSuggestion { .. }
         | W::CreateCategory { .. }
         | W::UpdateCategory { .. }

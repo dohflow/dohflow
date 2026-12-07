@@ -141,7 +141,7 @@ pub const CURRENT_SCHEMA_VERSION: i64 = migrations::CURRENT_VERSION;
 /// same write-set hash from the same command, which is what lets a replica verify a write set.
 /// It is bumped by hand, in the same change, whenever a change makes `apply` write something
 /// different for an unchanged payload; a mismatch tells a client to update before it continues.
-pub const ENGINE_VERSION: &str = "dohflow-engine-6";
+pub const ENGINE_VERSION: &str = "dohflow-engine-7";
 pub use forecast::{
     AccountAvailability, AccountHistoryView, AccountSeriesView, CapabilityUnlock, CardCycleView,
     CardStatementForecastView, CardStatementHistoryView, CashAvailability, CashFlowHistory,
@@ -840,18 +840,25 @@ pub enum WriteCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         authorization: Option<RestoreAuthorization>,
     },
-    /// Snooze a Money Inbox item until `until` (ADR 0014 §7, personal-cfo-ci71): a
-    /// soft action recorded in `change_journal_entries` and re-applied to the read
-    /// model on rebuild. The item hides from the default list until the date passes.
+    /// RETIRED (personal-cfo-5ymg8.6, ADR 0073 Addendum O): nothing produces this command any
+    /// more. A snooze is device-local bookkeeping about a staging-backed inbox item, so it is a
+    /// plain worker method ([`DbWorker::snooze_inbox_item`]); the variant stays so an operation
+    /// log written before the change decodes and replays as it did.
+    ///
+    /// It was: snooze a Money Inbox item until `until` (ADR 0014 §7, personal-cfo-ci71), recorded
+    /// in `change_journal_entries` (class 3 now) and re-applied to the read model on rebuild.
     SnoozeInboxItem {
         /// The inbox item id (`money_inbox_read_model.item_id`).
         item_id: Uuid,
         /// Hide the item until this date (`YYYY-MM-DD`).
         until: NaiveDate,
     },
-    /// Dismiss a Money Inbox item with a typed `reason` (ADR 0014 §7,
-    /// personal-cfo-ci71): a soft action recorded in `change_journal_entries`; the
-    /// item stays hidden across rebuilds.
+    /// RETIRED (personal-cfo-5ymg8.6, ADR 0073 Addendum O): nothing produces this command any
+    /// more; it is the plain worker method [`DbWorker::dismiss_inbox_item`], and the variant stays
+    /// so an operation log written before the change decodes and replays as it did.
+    ///
+    /// It was: dismiss a Money Inbox item with a typed `reason` (ADR 0014 §7, personal-cfo-ci71),
+    /// recorded in `change_journal_entries`; the item stays hidden across rebuilds.
     DismissInboxItem {
         /// The inbox item id (`money_inbox_read_model.item_id`).
         item_id: Uuid,
@@ -3007,6 +3014,56 @@ impl DbWorker {
             &self.read_connection()?,
             money_inbox::LOW_CONFIDENCE_CATEGORY_THRESHOLD_BPS,
         )
+    }
+
+    /// Whether `item_id` names an item the Money Inbox read model stores on this device. Only the
+    /// staging-backed imported item is ever stored; every other kind is computed on read, so a
+    /// snooze or dismiss of one matches nothing. The one place that answers it, so the refusal of
+    /// an unstored item (personal-cfo-g3m.32) has a single function to call.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on a read failure.
+    pub fn inbox_item_is_stored(&self, item_id: Uuid) -> Result<bool, DbError> {
+        money_inbox::item_is_stored(&self.read_connection()?, item_id)
+    }
+
+    /// Snooze a Money Inbox item until `until` (ADR 0014 §7, personal-cfo-ci71): a soft action
+    /// recorded in `change_journal_entries` and re-applied to the read model on every rebuild. It is
+    /// device-local (personal-cfo-5ymg8.6): the item is a staging row's, which no other device has,
+    /// so it writes no operation-log entry and nothing replicates.
+    ///
+    /// # Errors
+    /// [`DbError`] if the worker is unavailable or the write fails.
+    pub fn snooze_inbox_item(&self, item_id: Uuid, until: NaiveDate) -> Result<(), DbError> {
+        let mut guard = self.lock();
+        if guard.state != WorkerState::Healthy {
+            return Err(DbError::WorkerUnavailable(guard.state));
+        }
+        let at = Utc::now().to_rfc3339();
+        let tx = guard.conn.transaction()?;
+        money_inbox::record_snooze(&tx, Uuid::now_v7(), item_id, &until.to_string(), &at)?;
+        money_inbox::rebuild_in(&tx, &at)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Dismiss a Money Inbox item with a typed `reason` (ADR 0014 §7, personal-cfo-ci71). Device-local
+    /// like [`DbWorker::snooze_inbox_item`]; the item stays hidden across rebuilds. The caller
+    /// validates `reason` against the accepted tokens.
+    ///
+    /// # Errors
+    /// [`DbError`] if the worker is unavailable or the write fails.
+    pub fn dismiss_inbox_item(&self, item_id: Uuid, reason: &str) -> Result<(), DbError> {
+        let mut guard = self.lock();
+        if guard.state != WorkerState::Healthy {
+            return Err(DbError::WorkerUnavailable(guard.state));
+        }
+        let at = Utc::now().to_rfc3339();
+        let tx = guard.conn.transaction()?;
+        money_inbox::record_dismiss(&tx, Uuid::now_v7(), item_id, reason, &at)?;
+        money_inbox::rebuild_in(&tx, &at)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Rebuild the Money Inbox read model from canonical state (the repair path;

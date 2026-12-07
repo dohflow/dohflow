@@ -831,9 +831,8 @@ fn full_capture_tables() -> Vec<String> {
 /// * delete (`bd`) is absent where the table is only ever tombstoned or archived (an UPDATE) or
 ///   never deleted by a command;
 /// * the rows of `category_aliases`, `credit_card_cycles`,
-///   `manual_entry_links` is written by raw (non-command) APIs today and reaches the command bus
-///   with `personal-cfo-5ymg8`; `merchant_aliases` and `merchant_identities` are only ever
-///   inserted (a mint never updates or deletes one);
+///   `merchant_aliases` and `merchant_identities` are only ever inserted (a mint never updates or
+///   deletes one);
 /// * the rest need a second command on the same row (an update after a create).
 ///
 /// `ledger_transactions` insert IS exercised but its trigger is an equivalent mutant: the folded
@@ -845,7 +844,6 @@ const UNEXERCISED: &[(&str, &[&str])] = &[
     ("bill_contracts", &["bd"]),
     ("categories", &["bd"]),
     ("category_aliases", &["bi", "bu", "bd"]),
-    ("change_journal_entries", &["bu", "bd"]),
     ("confirmed_obligations", &["bu"]),
     ("connector_account_links", &["bd"]),
     ("connector_connections", &["bd"]),
@@ -869,7 +867,6 @@ const UNEXERCISED: &[(&str, &[&str])] = &[
     ("income_sources", &["bd"]),
     ("ledger_accounts", &["bu", "bd"]),
     ("ledger_transactions", &["bd"]),
-    ("manual_entry_links", &["bi", "bu", "bd"]),
     ("merchant_aliases", &["bu", "bd"]),
     ("merchant_identities", &["bu", "bd"]),
     ("profiles", &["bu", "bd"]),
