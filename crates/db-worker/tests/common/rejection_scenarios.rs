@@ -186,6 +186,9 @@ pub struct Step {
     pub label: &'static str,
     pub command: WriteCommand,
     pub expect: Expect,
+    /// Class-3 state planted before the command runs (a device's own staging), the same on every
+    /// environment.
+    pub before: Option<fn(&DbWorker)>,
 }
 
 pub fn step(label: &'static str, command: WriteCommand, expect: Expect) -> Step {
@@ -193,6 +196,53 @@ pub fn step(label: &'static str, command: WriteCommand, expect: Expect) -> Step 
         label,
         command,
         expect,
+        before: None,
+    }
+}
+
+/// [`step`] preceded by `before`, which plants device-local state the command reads.
+pub fn step_after(
+    label: &'static str,
+    before: fn(&DbWorker),
+    command: WriteCommand,
+    expect: Expect,
+) -> Step {
+    Step {
+        before: Some(before),
+        ..step(label, command, expect)
+    }
+}
+
+/// An `attachment_staging` row for attachment `n` as an import leaves it: fixed key material (apply
+/// copies it and never decrypts), `size` bytes and a text media type.
+pub fn stage_attachment(worker: &DbWorker, n: u128, size: i64) {
+    worker
+        .read_connection()
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO attachment_staging
+                 (attachment_id, storage_id, wrapped_content_key, content_key_nonce, content_nonce,
+                  content_alg, plaintext_size, mime_type, create_applied)
+             VALUES (?1, ?2, x'aa', x'01', x'02', 'AES-256-GCM', ?3, 'text/plain', 0)",
+            rusqlite::params![u(n), format!("sid-{n}"), size],
+        )
+        .unwrap();
+}
+
+pub fn create_attachment(n: u128, size: u64, filename: Option<&str>) -> WriteCommand {
+    WriteCommand::CreateAttachment {
+        attachment_id: core_ledger::AttachmentId::from_uuid(u(n)),
+        original_filename: filename.map(str::to_owned),
+        mime_type: Some("text/plain".to_owned()),
+        size_bytes: size,
+    }
+}
+
+pub fn link_attachment(n: u128, kind: &str, entity: u128) -> WriteCommand {
+    WriteCommand::LinkAttachment {
+        attachment_id: core_ledger::AttachmentId::from_uuid(u(n)),
+        entity_kind: kind.to_owned(),
+        entity_id: u(entity),
     }
 }
 
@@ -1145,6 +1195,72 @@ pub fn scenarios() -> Vec<Step> {
             },
             Fine,
         ),
+        // ---- attachment_cmds.rs ----
+        step(
+            "a link to an entity kind that cannot carry an attachment",
+            link_attachment(5_001, "bill", 30),
+            Reject(PayloadInvalid),
+        ),
+        step(
+            "a link of an attachment that does not exist",
+            link_attachment(5_001, "transaction", 30),
+            Reject(ReferenceMissing),
+        ),
+        step_after(
+            "an attachment whose staged bytes are not the payload's size",
+            |w| stage_attachment(w, 5_003, 7),
+            create_attachment(5_003, 9, None),
+            Reject(PayloadInvalid),
+        ),
+        step_after(
+            "an attachment created from its staging",
+            |w| stage_attachment(w, 5_004, 5),
+            create_attachment(5_004, 5, Some("a.txt")),
+            Fine,
+        ),
+        step(
+            "a redelivered create with the same fields is a no-op",
+            create_attachment(5_004, 5, Some("a.txt")),
+            Fine,
+        ),
+        step(
+            "a create over an existing attachment with other fields",
+            create_attachment(5_004, 5, Some("b.txt")),
+            Reject(PayloadInvalid),
+        ),
+        step(
+            "a link to a transaction that does not exist",
+            link_attachment(5_004, "transaction", 5_999),
+            Reject(ReferenceMissing),
+        ),
+        step(
+            "a link to a recorded transaction",
+            link_attachment(5_004, "transaction", 30),
+            Fine,
+        ),
+        step(
+            "linking the same pair again is a no-op",
+            link_attachment(5_004, "transaction", 30),
+            Fine,
+        ),
+        step(
+            "an unlink of the last link removes the attachment",
+            WriteCommand::UnlinkAttachment {
+                attachment_id: core_ledger::AttachmentId::from_uuid(u(5_004)),
+                entity_kind: "transaction".to_owned(),
+                entity_id: u(30),
+            },
+            Fine,
+        ),
+        step(
+            "an unlink of a link that is not there is a no-op",
+            WriteCommand::UnlinkAttachment {
+                attachment_id: core_ledger::AttachmentId::from_uuid(u(5_004)),
+                entity_kind: "transaction".to_owned(),
+                entity_id: u(30),
+            },
+            Fine,
+        ),
     ]
 }
 
@@ -1244,6 +1360,9 @@ pub fn run(worker: &DbWorker) -> Vec<String> {
         .into_iter()
         .enumerate()
         .map(|(n, s)| {
+            if let Some(before) = s.before {
+                before(worker);
+            }
             let outcome = worker.dispatch(meta(n as u128), s.command);
             let line = match (&outcome, s.expect) {
                 (Ok(_), Fine) => {

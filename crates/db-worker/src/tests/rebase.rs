@@ -23,6 +23,11 @@ fn tag_for(key: &IdempotencyKey) -> IdempotencyKeyTag {
     IdempotencyKeyTag::from_derived(bytes)
 }
 
+/// The artifact receiver's test support (a fake artifact service and real attachment artifacts),
+/// shared with the integration tests.
+#[path = "../../tests/support/artifacts.rs"]
+mod artifacts;
+
 /// A sealed envelope as the server hands it back: the header and the decrypted plaintext.
 struct Sealed {
     header: ClearHeader,
@@ -2818,7 +2823,9 @@ mod accepted {
 mod overlay {
     use super::*;
     use crate::connectors::CONNECTOR_SECRET_REMOVED_EVENT;
-    use crate::rebase::{BlockCause, Executed, Preservation};
+    use crate::rebase::{
+        reconcile_and_replay, replay, AcceptedEvidence, BlockCause, Executed, Preservation,
+    };
     use crate::{BackupHistoryEntry, BackupHistoryKind};
     use rusqlite::params;
     use rusqlite::types::Value;
@@ -2959,7 +2966,22 @@ mod overlay {
     /// [`world`], with `before_base` run on the live vault just before the base image is taken, so
     /// a test can put device-local state in the base's copy.
     fn world_with(before_base: impl FnOnce(&DbWorker)) -> World {
-        let (dir, live) = worker();
+        world_in(worker(), before_base)
+    }
+
+    /// [`world_with`] over a vault opened with a raw key, the mode an attachment needs (its blobs
+    /// are encrypted under the DEK, which a passphrase-mode test worker does not hold).
+    fn raw_key_worker() -> (TempDir, DbWorker) {
+        let dir = TempDir::new().unwrap();
+        let live = DbWorker::open_with_raw_key(
+            dir.path().join("test.vault"),
+            vault_crypto::generate_dek().unwrap(),
+        )
+        .unwrap();
+        (dir, live)
+    }
+
+    fn world_in((dir, live): (TempDir, DbWorker), before_base: impl FnOnce(&DbWorker)) -> World {
         let account = AccountId::new();
         live.dispatch(meta(), liquid_account_cmd(account, Currency::Usd, 50_000))
             .unwrap();
@@ -4949,5 +4971,251 @@ mod overlay {
             scratch.into_swap(),
             Err(RebaseError::NotReadyToSwap)
         ));
+    }
+
+    /// A world whose base carries a recorded transaction; the id of that transaction.
+    fn world_with_a_transaction() -> (World, Uuid) {
+        let transaction = std::cell::Cell::new(None);
+        let w = world_in(raw_key_worker(), |live| {
+            let account = AccountId::new();
+            live.dispatch(meta(), liquid_account_cmd(account, Currency::Usd, 0))
+                .unwrap();
+            let id = TransactionId::new();
+            live.dispatch(
+                meta(),
+                WriteCommand::RecordTransaction {
+                    transaction_id: id,
+                    account_id: account,
+                    amount: Money::new(-500, Currency::Usd),
+                    occurred_at: chrono::DateTime::from_timestamp(1_760_000_000, 0).unwrap(),
+                },
+            )
+            .unwrap();
+            transaction.set(Some(id.as_uuid()));
+        });
+        let id = transaction.get().expect("planted");
+        (w, id)
+    }
+
+    /// A device with a pending local attach and a pulled envelope from another device: the live
+    /// vault (the attach made, two commands unpushed), the sealed remote rename, the capture the
+    /// plan is read from.
+    fn pending_attach_and_a_pulled_envelope(
+        w: &World,
+        transaction: Uuid,
+        bytes: &[u8],
+    ) -> (AttachmentId, Sealed, Preservation) {
+        let id = w
+            .live
+            .attach_document(bytes, None, None, "transaction", transaction)
+            .unwrap();
+        let device_b = other_device(&w.live, &w.dir);
+        let sealed = seal(
+            device_b.worker(),
+            &meta(),
+            &rename(w.account, "From device B"),
+        );
+        let image = w.live.capture_preservation().unwrap();
+        assert_eq!(image.local().len(), 2, "a Create and a Link are unpushed");
+        (id, sealed, image)
+    }
+
+    /// What a finished rebase of the pending attach holds, checked the same way on every driver.
+    fn assert_the_attach_was_rebased(w: &World, scratch: &Scratch<'_>) {
+        let s = scratch.worker();
+        assert_eq!(count(s, "SELECT COUNT(*) FROM attachments"), 1);
+        assert_eq!(count(s, "SELECT COUNT(*) FROM attachment_links"), 1);
+        assert_eq!(count(s, "SELECT ref_count FROM attachments"), 1);
+        assert_eq!(
+            count(
+                s,
+                "SELECT COUNT(*) FROM attachment_staging WHERE create_applied = 1"
+            ),
+            1,
+            "kept for the next replay, never doubled by the overlay"
+        );
+        // The row carries the live vault's key material (a scratch vault holds no blob files).
+        let storage = |worker: &DbWorker| -> String {
+            worker
+                .lock()
+                .conn
+                .query_row("SELECT storage_id FROM attachments", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(storage(s), storage(&w.live));
+    }
+
+    /// B2: an attachment attached on an armed device before a pull is replayed on the scratch vault,
+    /// which is the base image and holds no staging of its own: the carry puts the fields there
+    /// first, so the Create (and the Link it caused) apply, the staging is kept for the next replay,
+    /// and the live rows come back through the overlay. Without the carry the replay cannot run.
+    #[test]
+    fn a_rebase_replays_a_local_attach_from_the_carried_staging() {
+        let (w, transaction) = world_with_a_transaction();
+        let (id, sealed, image) =
+            pending_attach_and_a_pulled_envelope(&w, transaction, b"%PDF-1.4 rebased attachment");
+
+        // A scratch vault that is not a rollback of the live vault carries nothing: with no staged
+        // fields the replay stops.
+        let bare_path = w.dir.path().join("rebase").join("bare.db");
+        let mut bare = w
+            .live
+            .scratch_from_image(
+                &crate::base_image::base_image_path(&w.live.path),
+                5,
+                &bare_path,
+            )
+            .unwrap();
+        bare.apply_pulled(&[sealed.pulled(6)]).unwrap();
+        assert!(
+            bare.rebase_local(image.local()).is_err(),
+            "no staged fields: the replay stops"
+        );
+
+        let mut scratch = w.live.rollback_to(5, &w.scratch).unwrap();
+        assert_eq!(scratch.carry_attachment_staging().unwrap(), 1);
+        assert_eq!(
+            scratch.carry_attachment_staging().unwrap(),
+            0,
+            "once per scratch vault"
+        );
+        scratch.apply_pulled(&[sealed.pulled(6)]).unwrap();
+        let executed = scratch.rebase_local(image.local()).unwrap();
+        assert_eq!(
+            executed.replayed.len(),
+            2,
+            "the Create and the Link replayed"
+        );
+        scratch.overlay_class3(&image).unwrap();
+        scratch.apply_pulled_class3_effects().unwrap();
+        assert_the_attach_was_rebased(&w, &scratch);
+        assert_eq!(
+            w.live.read_attachment_bytes(id).unwrap(),
+            b"%PDF-1.4 rebased attachment"
+        );
+    }
+
+    /// F2: `replay`, the entry point a driver follows, carries the staging itself. The driver never
+    /// calls the scratch method, so a skipped step cannot reappear as `ArtifactMissing`.
+    #[test]
+    fn replay_carries_the_staging_of_a_pending_local_attach() {
+        let (w, transaction) = world_with_a_transaction();
+        let (_id, sealed, image) =
+            pending_attach_and_a_pulled_envelope(&w, transaction, b"%PDF-1.4 through replay");
+
+        let mut scratch = w.live.rollback_to(5, &w.scratch).unwrap();
+        let executed =
+            replay(&mut scratch, &[sealed.pulled(6)], image.local()).expect("the replay runs");
+        assert_eq!(
+            executed.replayed.len(),
+            2,
+            "the Create and the Link replayed"
+        );
+        scratch.overlay_class3(&image).unwrap();
+        scratch.apply_pulled_class3_effects().unwrap();
+        assert_the_attach_was_rebased(&w, &scratch);
+    }
+
+    /// F2: the same through `reconcile_and_replay`, the entry point of a device whose outbox holds
+    /// entries the service may already know.
+    #[test]
+    fn reconcile_and_replay_carries_the_staging_of_a_pending_local_attach() {
+        let (w, transaction) = world_with_a_transaction();
+        let (_id, sealed, image) =
+            pending_attach_and_a_pulled_envelope(&w, transaction, b"%PDF-1.4 through reconcile");
+        let container = sealed.container();
+
+        let mut scratch = w.live.rollback_to(5, &w.scratch).unwrap();
+        let pulled = [sealed.entry(&container, 6, None)];
+        let (_reconciliation, executed) = reconcile_and_replay(
+            &mut scratch,
+            &pulled,
+            image.local(),
+            &AcceptedEvidence::new(),
+        )
+        .expect("the replay runs");
+        assert_eq!(
+            executed.replayed.len(),
+            2,
+            "the Create and the Link replayed"
+        );
+        scratch.overlay_class3(&image).unwrap();
+        scratch.apply_pulled_class3_effects().unwrap();
+        assert_the_attach_was_rebased(&w, &scratch);
+    }
+
+    /// A Create pulled from a peer applies on the scratch vault from the artifact fields the live
+    /// vault staged after the base was taken (carried first, B2), and its staging is settled again
+    /// after the overlay put the live rows back: the applied fields are kept as an
+    /// `attachment_staging` row and the peer's staged columns of `sync_artifacts` are cleared, as a
+    /// live apply leaves them.
+    #[test]
+    fn a_pulled_create_applies_from_the_carried_artifact_staging_and_is_settled_after_the_overlay()
+    {
+        use artifacts::{key_of, opened, publish_attachment, FakeService};
+        const PDF: &[u8] = b"%PDF-1.4 from a peer";
+        const ATT: [u8; 16] = [0x77; 16];
+        let (w, _transaction) = world_with_a_transaction();
+        let (service, key) = (FakeService::default(), key_of(1, 0));
+        let published = publish_attachment(&service, &key, 0x51, ATT, PDF, "application/pdf");
+        let artifact = opened(&service, &key, &published);
+
+        // Device B has the artifact too and creates the attachment from it.
+        let device_b = other_device(&w.live, &w.dir);
+        device_b
+            .worker()
+            .materialize_attachment(1, &published.hash, &artifact)
+            .unwrap();
+        let sealed = seal(
+            device_b.worker(),
+            &meta(),
+            &WriteCommand::CreateAttachment {
+                attachment_id: AttachmentId::from_uuid(Uuid::from_bytes(ATT)),
+                original_filename: None,
+                mime_type: Some("application/pdf".to_owned()),
+                size_bytes: PDF.len() as u64,
+            },
+        );
+        // The live vault received the artifact after its base was taken, and has not applied the
+        // Create: its staged fields are in `sync_artifacts` only.
+        w.live
+            .materialize_attachment(1, &published.hash, &artifact)
+            .unwrap();
+        let staged = "SELECT COUNT(*) FROM sync_artifacts WHERE staged_storage_id IS NOT NULL";
+        assert_eq!(count(&w.live, staged), 1);
+
+        let image = w.live.capture_preservation().unwrap();
+        let mut scratch = w.live.rollback_to(5, &w.scratch).unwrap();
+        assert_eq!(
+            count(scratch.worker(), staged),
+            0,
+            "the base has no such row"
+        );
+        scratch
+            .apply_pulled(&[sealed.pulled(6)])
+            .expect("the Create finds the carried fields");
+        assert_eq!(
+            count(scratch.worker(), "SELECT COUNT(*) FROM attachments"),
+            1
+        );
+        scratch.rebase_local(image.local()).unwrap();
+        scratch.overlay_class3(&image).unwrap();
+        scratch.apply_pulled_class3_effects().unwrap();
+
+        let s = scratch.worker();
+        assert_eq!(count(s, "SELECT COUNT(*) FROM attachments"), 1);
+        assert_eq!(
+            count(s, staged),
+            0,
+            "the peer's staged columns were cleared after the overlay put the live row back"
+        );
+        assert_eq!(
+            count(
+                s,
+                "SELECT COUNT(*) FROM attachment_staging WHERE create_applied = 1"
+            ),
+            1,
+            "the applied fields are kept for the next replay"
+        );
     }
 }

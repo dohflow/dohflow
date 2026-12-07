@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use chrono::Utc;
-use core_ledger::{AccountId, SourceBatchId, SourceRecordId, TransactionId};
+use core_ledger::{AccountId, AttachmentId, SourceBatchId, SourceRecordId, TransactionId};
 use core_money::{Currency, Money};
 use db_worker::sync_references::closure_references;
 use db_worker::WriteCommand;
@@ -73,6 +73,35 @@ fn an_imported_transaction_references_the_record_it_was_imported_from() {
     );
 }
 
+/// The attachment commands (`personal-cfo-5ymg8.6`): the create references the bytes' artifact, and a
+/// link or an unlink names only the class-1 row the create made.
+#[test]
+fn a_create_attachment_references_its_artifact_and_a_link_or_unlink_references_none() {
+    let id = AttachmentId::new();
+    let entity = uuid::Uuid::from_u128(7);
+    assert_eq!(
+        closure_references(&WriteCommand::CreateAttachment {
+            attachment_id: id,
+            original_filename: None,
+            mime_type: None,
+            size_bytes: 5,
+        }),
+        vec![PayloadRef::Attachment(*id.as_uuid().as_bytes())]
+    );
+    assert!(closure_references(&WriteCommand::LinkAttachment {
+        attachment_id: id,
+        entity_kind: "transaction".to_owned(),
+        entity_id: entity,
+    })
+    .is_empty());
+    assert!(closure_references(&WriteCommand::UnlinkAttachment {
+        attachment_id: id,
+        entity_kind: "transaction".to_owned(),
+        entity_id: entity,
+    })
+    .is_empty());
+}
+
 #[test]
 fn the_local_import_path_names_no_existing_artifact() {
     let batch = SourceBatchId::new();
@@ -99,7 +128,7 @@ fn the_local_import_path_names_no_existing_artifact() {
 
 #[test]
 fn every_variant_that_carries_a_batch_record_or_attachment_id_is_a_decision_made_here() {
-    // The five commands that carry such an id today. A new one fails this test until its author has
+    // The eight commands that carry such an id today. A new one fails this test until its author has
     // decided what it references and added it to the match in `sync_references.rs`; the match itself
     // already fails to compile for any new variant.
     let expected: BTreeSet<String> = [
@@ -114,6 +143,12 @@ fn every_variant_that_carries_a_batch_record_or_attachment_id_is_a_decision_made
         // Names a record of the claimant's batch (apply derives the batch from it): references an
         // artifact, so the delta carries the batch ahead of the claim.
         "ClaimImportAnyway",
+        // Names the attachment whose bytes are an artifact: references it, so the delta carries the
+        // bytes ahead of the create.
+        "CreateAttachment",
+        // Name the class-1 attachment row the create made, never the artifact.
+        "LinkAttachment",
+        "UnlinkAttachment",
     ]
     .into_iter()
     .map(str::to_owned)

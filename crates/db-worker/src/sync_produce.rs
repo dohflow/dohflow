@@ -52,7 +52,7 @@ use vault_crypto::sync_artifact::{
 use vault_crypto::sync_artifact_flow::{put_sealed, PublishError, Published};
 use vault_crypto::sync_envelope::EpochKey;
 
-use crate::attachments::crypto_fields;
+use crate::attachments::crypto_fields_retained;
 use crate::sync_artifacts::{
     self, ArtifactKind as MappedKind, Descriptor, Mapping, MappingError, StoredMapping,
 };
@@ -344,14 +344,10 @@ impl DbWorker {
         let id = AttachmentId::from_uuid(uuid::Uuid::from_bytes(*attachment_id));
         let (storage_id, mime_type, stored) = {
             let conn = self.read_connection()?;
-            let fields = crypto_fields(&conn, id)?.ok_or(ProduceError::AttachmentNotFound)?;
-            let mime: Option<String> = conn
-                .query_row(
-                    "SELECT mime_type FROM attachments WHERE id = ?1",
-                    [attachment_id.as_slice()],
-                    |r| r.get(0),
-                )
-                .map_err(DbError::from)?;
+            // The live row's fields, or the retained staging's when the row is gone (a document
+            // removed before its attach was pushed is still uploaded: the log carries the Create).
+            let (fields, mime) =
+                crypto_fields_retained(&conn, id)?.ok_or(ProduceError::AttachmentNotFound)?;
             let stored = sealed_by_this_device(&conn, key, true, attachment_id)?;
             // A row with a mapping that is not one this device produced in this epoch is not
             // first-published from its blob: it arrived from a peer (its address is its origin's),
@@ -382,7 +378,7 @@ impl DbWorker {
             drop(stmt);
             (fields.storage_id, mime, stored)
         };
-        let bytes = self.read_attachment_bytes(id)?;
+        let bytes = self.read_attachment_bytes_retained(id)?;
         let earlier = stored.first();
         // A first seal needs the address and the metadata of the current rows; a later one uses the
         // stored mapping's and never recomputes either (a rekey changes the storage id, and a MIME

@@ -16,7 +16,7 @@ columns = ["id:uuid", "ledger_account_id:uuid", "name:text", "cashflow_role:text
 
 [[table]]
 name = "attachment_links"
-class = "4"
+class = "1"
 write_set = "folded"
 primary_key = []
 parent = "attachments"
@@ -24,8 +24,15 @@ parent_column = "attachment_id"
 columns = ["attachment_id:uuid", "entity_kind:text", "entity_id:uuid", "created_at:text"]
 
 [[table]]
+name = "attachment_staging"
+class = "3"
+write_set = "none"
+primary_key = ["attachment_id"]
+columns = ["attachment_id:uuid", "storage_id:text", "wrapped_content_key:bytes", "content_key_nonce:bytes", "content_nonce:bytes", "content_alg:text", "plaintext_size:int", "mime_type:text", "create_applied:int"]
+
+[[table]]
 name = "attachments"
-class = "4"
+class = "1"
 write_set = "projection"
 primary_key = ["id"]
 children = ["attachment_links"]

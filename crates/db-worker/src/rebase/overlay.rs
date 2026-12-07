@@ -12,8 +12,10 @@
 //! DbWorker::capture_preservation()   one critical section: the live class-3 rows and the unpushed
 //!                                    commands (the immutable plan), read together
 //! rollback_to(base_seq)              records the keys of the class-3 rows the base itself carries
-//! apply_pulled / rebase_local        the class-1 state is rebuilt; replay writes its own memos,
-//!                                    outbox rows and replay-owned audit rows
+//! apply_pulled / rebase_local        the live vault's attachment staging is carried first (once,
+//!                                    inside `apply_pulled`, so inside `replay` and
+//!                                    `reconcile_and_replay`); the class-1 state is rebuilt; replay
+//!                                    writes its own memos, outbox rows and replay-owned audit rows
 //! Scratch::overlay_class3(image)     in one transaction: drop ONLY the base-inherited rows, insert
 //!                                    the stable live rows, validate their references against the
 //!                                    rebuilt class-1 state, commit or leave the scratch untouched
@@ -231,6 +233,16 @@ const OVERLAID: &[Spec] = &[
     },
     Spec {
         table: "sync_artifacts",
+        filter: None,
+        kind: Kind::Keyed,
+        refs: &[],
+    },
+    // The origin's retained attachment staging (personal-cfo-5ymg8.6, B2 and B3). The rows are also
+    // carried into the scratch vault BEFORE the pulled envelopes apply, so a pulled or replayed
+    // CreateAttachment finds its fields; this rule then only adds a row the live vault gained since.
+    // It has no reference to validate: a retained row outlives the attachment it staged.
+    Spec {
+        table: "attachment_staging",
         filter: None,
         kind: Kind::Keyed,
         refs: &[],
@@ -773,6 +785,139 @@ impl OverlayReport {
 }
 
 impl Scratch<'_> {
+    /// Carry the live vault's attachment staging into the scratch vault, **before** any command
+    /// applies (`personal-cfo-5ymg8.6`, B2): the `attachment_staging` rows, and the staged crypto
+    /// fields of `sync_artifacts`, read from the live vault. A scratch vault is the base image, so a
+    /// CreateAttachment that applies on it, a pulled one whose artifact was materialized after the
+    /// base was taken, or this device's own replayed one, would otherwise find no fields and stop
+    /// with `ArtifactMissing`. Rows are carried byte for byte and keyed: a row the scratch vault
+    /// holds is left, a staged field it lacks is set. Each carried key then counts as
+    /// base-inherited, so the overlay drops it and puts the live vault's row back, and the
+    /// pulled-effect registry settles it again.
+    ///
+    /// [`Scratch::apply_pulled`] and [`Scratch::apply_reconciled`] run it themselves, so neither
+    /// `replay` nor `reconcile_and_replay` can skip it; it is public so that a driver can run it
+    /// earlier. It runs **once** per scratch vault (a second call returns 0), and only on a rollback
+    /// of the live vault ([`DbWorker::rollback_to`]), never on a scratch vault built from another
+    /// image. The live vault is read, not written. The staging is part of the preservation image's
+    /// digest, so a live vault that moves on after this read fails the swap's digest comparison and
+    /// the rebase starts over.
+    ///
+    /// Returns how many rows were inserted or had staged fields set.
+    ///
+    /// # Errors
+    /// [`RebaseError::Db`].
+    pub fn carry_attachment_staging(&mut self) -> Result<usize, RebaseError> {
+        if self.staging_carried {
+            return Ok(0);
+        }
+        let images: Vec<(&'static str, TableImage)> = {
+            let live = self.live.lock();
+            if live.state != WorkerState::Healthy {
+                return Err(DbError::WorkerUnavailable(live.state).into());
+            }
+            let tx = live.conn.unchecked_transaction()?;
+            OVERLAID
+                .iter()
+                .filter(|spec| spec.table == "attachment_staging" || spec.table == "sync_artifacts")
+                .map(|spec| Ok((spec.table, read_table(&tx, spec)?)))
+                .collect::<Result<_, rusqlite::Error>>()?
+        };
+        let mut carried: Vec<(&'static str, Vec<Value>)> = Vec::new();
+        {
+            let guard = self.worker.lock();
+            let tx = guard.conn.unchecked_transaction()?;
+            for (name, table) in &images {
+                let name: &'static str = name;
+                let staged_columns: Vec<usize> = table
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.starts_with("staged_"))
+                    .map(|(i, _)| i)
+                    .collect();
+                let staged_marker = table.column("staged_storage_id");
+                let insert = format!(
+                    "INSERT INTO {} ({}) VALUES ({})",
+                    quote(name),
+                    table
+                        .columns
+                        .iter()
+                        .map(|c| quote(c))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    (1..=table.columns.len())
+                        .map(|i| format!("?{i}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                for row in &table.rows {
+                    // A sync_artifacts row is carried only for the staging it holds.
+                    if name == "sync_artifacts"
+                        && staged_marker.is_none_or(|i| matches!(row[i], Value::Null))
+                    {
+                        continue;
+                    }
+                    let key = table.key_of(row);
+                    match row_by_key(&tx, table, &key)? {
+                        None => {
+                            tx.execute(&insert, params_from_iter(row.iter()))?;
+                            carried.push((name, key));
+                        }
+                        Some(existing) if name == "sync_artifacts" => {
+                            // The scratch row is the base's: the staged fields are what it lacks.
+                            let lacks =
+                                staged_marker.is_some_and(|i| matches!(existing[i], Value::Null));
+                            if lacks {
+                                let set = staged_columns
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(n, &i)| {
+                                        format!("{} = ?{}", quote(&table.columns[i]), n + 1)
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let predicate = table
+                                    .pk
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(n, &i)| {
+                                        format!(
+                                            "{} = ?{}",
+                                            quote(&table.columns[i]),
+                                            staged_columns.len() + n + 1
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(" AND ");
+                                let values = staged_columns
+                                    .iter()
+                                    .map(|&i| row[i].clone())
+                                    .chain(key.iter().cloned());
+                                tx.execute(
+                                    &format!("UPDATE {} SET {set} WHERE {predicate}", quote(name)),
+                                    params_from_iter(values),
+                                )?;
+                                carried.push((name, key));
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            tx.commit()?;
+        }
+        self.staging_carried = true;
+        let count = carried.len();
+        for (table, key) in carried {
+            let keys = self.inherited.entry(table).or_default();
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        Ok(count)
+    }
+
     /// Carry the live vault's stable class-3 state onto the rebuilt scratch vault, once, after
     /// [`Scratch::rebase_local`]. The whole overlay is one transaction: if any reference does not
     /// hold, nothing is written and the typed [`RebaseError::BlockedLocalState`] names why.

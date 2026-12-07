@@ -369,6 +369,19 @@ pub fn advance(
             params![to.as_str(), now],
         )
         .map_err(unavailable)?;
+        // A genesis that ends without the vault arming leaves nothing that can replay a Create or
+        // seal its artifact, so the staging kept for the gap goes with the state, in the caller's
+        // transaction (`write_sync_state`). The blobs it named are the sweep's.
+        if matches!(
+            to,
+            GenesisState::VaultKnown | GenesisState::GenesisResumeLost
+        ) {
+            conn.execute(
+                "DELETE FROM attachment_staging WHERE create_applied = 1",
+                [],
+            )
+            .map_err(unavailable)?;
+        }
     }
     Ok(to)
 }

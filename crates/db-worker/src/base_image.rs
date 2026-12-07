@@ -404,7 +404,51 @@ impl DbWorker {
         self.capture_base_image(Capture::Advance, head_seq)
     }
 
+    /// A capture clears the retained attachment staging of every applied `CreateAttachment` in its
+    /// first critical section, before the copy is streamed, so the image does not carry the wrapped
+    /// key of an attachment removed since (`personal-cfo-5ymg8.6`, ADR 0074 Addendum L). If the
+    /// capture then fails the old base is still the rollback target and still needs those rows, so
+    /// they are put back; if it succeeds, a blob only they named is reclaimed.
     fn capture_base_image(&self, mode: Capture, seq: i64) -> Result<BaseCapture, BaseImageError> {
+        let mut cleared = Vec::new();
+        let result = self.capture_base_image_inner(mode, seq, &mut cleared);
+        if cleared.is_empty() {
+            return result;
+        }
+        let guard = self.lock();
+        match &result {
+            Err(_) => {
+                for (id, fields) in &cleared {
+                    // Best effort: a row that cannot be put back is reported by the next replay.
+                    let _ = crate::attachments::retain_applied_staging(&guard.conn, *id, fields);
+                }
+            }
+            Ok(_) => {
+                let dir = crate::attachments::blobs_dir(&self.path);
+                if let Ok(keep) = self.blob_keep() {
+                    for (_, fields) in &cleared {
+                        let _ = crate::attachments::remove_if_unnamed(
+                            &dir,
+                            &guard.conn,
+                            &keep,
+                            &fields.storage_id,
+                        );
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn capture_base_image_inner(
+        &self,
+        mode: Capture,
+        seq: i64,
+        cleared: &mut Vec<(
+            core_ledger::AttachmentId,
+            crate::sync_artifacts::StagedAttachment,
+        )>,
+    ) -> Result<BaseCapture, BaseImageError> {
         if seq < 0 {
             return Err(BaseImageError::NegativeSeq);
         }
@@ -473,6 +517,10 @@ impl DbWorker {
             }
             #[cfg(test)]
             observe::at("checked");
+
+            // Every applied Create is in the state about to be copied (the outbox is empty), so the
+            // staging kept for a replay of it goes before the copy: the image never carries it.
+            *cleared = crate::attachments::take_applied_staging(conn)?;
 
             // The checkpoint copies every committed frame into the main file only when no reader
             // holds an older snapshot; a busy result would leave frames behind, so the copy is

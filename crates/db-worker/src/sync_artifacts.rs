@@ -400,6 +400,57 @@ pub fn take_staged(
     Ok(Some(staged))
 }
 
+/// The staged crypto fields of the attachment `logical_id`, from whichever epoch holds them (the
+/// newest epoch first, then the artifact id): what a `CreateAttachment`'s apply creates the row
+/// from on a device that received the bytes from a peer. A device does not know the epoch the
+/// artifact was published in, so the lookup is by the logical id the command names.
+///
+/// # Errors
+/// [`MappingError`].
+pub fn staged_for_logical(
+    conn: &Connection,
+    logical_id: &[u8; 16],
+) -> Result<Option<StagedAttachment>, MappingError> {
+    let rows: Vec<(i64, Vec<u8>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT key_epoch, sync_artifact_id FROM sync_artifacts
+              WHERE kind = 1 AND logical_id = ?1 AND staged_storage_id IS NOT NULL
+              ORDER BY key_epoch DESC, sync_artifact_id",
+        )?;
+        let rows = stmt.query_map(params![logical_id.as_slice()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (epoch, id) in rows {
+        let epoch = u64::try_from(epoch).map_err(|_| MappingError::Corrupt)?;
+        if let Some(staged) = lookup(conn, epoch, &fixed(&id)?)?.and_then(|stored| stored.staged) {
+            return Ok(Some(staged));
+        }
+    }
+    Ok(None)
+}
+
+/// Clear the staged crypto fields of every artifact of the attachment `logical_id`, in every epoch
+/// (an attachment re-published after a rotation is staged once per epoch it was fetched in).
+/// Returns how many rows held staging.
+///
+/// # Errors
+/// [`MappingError`].
+pub fn clear_staged_for_logical(
+    conn: &Connection,
+    logical_id: &[u8; 16],
+) -> Result<usize, MappingError> {
+    Ok(conn.execute(
+        "UPDATE sync_artifacts
+            SET staged_storage_id = NULL, staged_wrapped_content_key = NULL,
+                staged_content_key_nonce = NULL, staged_content_nonce = NULL,
+                staged_content_alg = NULL, staged_plaintext_size = NULL, staged_mime_type = NULL
+          WHERE kind = 1 AND logical_id = ?1 AND staged_storage_id IS NOT NULL",
+        params![logical_id.as_slice()],
+    )?)
+}
+
 fn clear_staged(
     conn: &Connection,
     key_epoch: u64,
