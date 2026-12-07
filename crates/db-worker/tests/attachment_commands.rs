@@ -355,6 +355,23 @@ fn a_peer_applies_the_origins_create_and_link_to_the_same_write_set() {
     peer.materialize_attachment(1, &published.hash, &artifact)
         .unwrap();
 
+    let staged_fields = |worker: &DbWorker| -> i64 {
+        worker
+            .read_connection()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sync_artifacts WHERE staged_storage_id IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        staged_fields(&peer),
+        1,
+        "the materialized artifact is staged"
+    );
+
     for command in &local {
         let logged: Vec<u8> = origin
             .conn()
@@ -373,6 +390,11 @@ fn a_peer_applies_the_origins_create_and_link_to_the_same_write_set() {
         );
     }
     assert_eq!(peer.read_attachment_bytes(id).unwrap(), PDF);
+    assert_eq!(
+        staged_fields(&peer),
+        0,
+        "the Create consumed the peer's staged fields: they live in the attachments row now"
+    );
     let key_material = |worker: &DbWorker| -> (String, Vec<u8>) {
         worker
             .read_connection()
@@ -389,4 +411,174 @@ fn a_peer_applies_the_origins_create_and_link_to_the_same_write_set() {
         key_material(&peer).1,
         "each device wraps the content key under its own DEK"
     );
+}
+
+/// A push can follow the removal of a document whose attach was never pushed: the log still carries
+/// the Create, so the artifact is produced from the retained staging, which names the blob the
+/// removal kept (ADR 0074 Addendum L).
+#[test]
+fn a_producer_seals_the_artifact_of_an_attach_whose_document_was_removed_before_its_push() {
+    let vault = Vault::new();
+    let transaction = plant_transaction(&vault.worker);
+    vault.worker.initialize_base_image(0).unwrap();
+    let id = vault
+        .worker
+        .attach_document(
+            PDF,
+            Some("application/pdf"),
+            None,
+            "transaction",
+            transaction,
+        )
+        .unwrap();
+    vault
+        .worker
+        .unlink_attachment(id, "transaction", transaction)
+        .unwrap();
+    assert_eq!(
+        vault.count("SELECT COUNT(*) FROM attachments"),
+        0,
+        "the row is gone and only the staging remains"
+    );
+
+    let (service, key) = (FakeService::default(), key_of(1, 0));
+    vault
+        .worker
+        .produce_attachment_artifact(&service, &key, id.as_uuid().as_bytes())
+        .expect("the retained staging is the producer's source");
+    assert_eq!(
+        vault.count("SELECT COUNT(*) FROM sync_artifacts WHERE kind = 1"),
+        1,
+        "the artifact is recorded under its mapping"
+    );
+}
+
+/// A capture that fails after it took the applied staging puts the rows back: the old base is still
+/// the rollback target and still needs them.
+#[test]
+fn a_failed_capture_puts_the_applied_staging_back() {
+    let vault = Vault::new();
+    let transaction = plant_transaction(&vault.worker);
+    vault.worker.initialize_base_image(0).unwrap();
+    vault
+        .worker
+        .attach_document(PDF, None, None, "transaction", transaction)
+        .unwrap();
+    assert_eq!(vault.staging(), vec![1]);
+    vault.conn().execute("DELETE FROM sync_outbox", []).unwrap();
+
+    // The capture's temporary copy cannot be written: a directory stands where the file goes. The
+    // refusal comes after the staging was taken and before the copy.
+    let temp = db_worker::base_image::base_image_temp_path(&vault.path);
+    fs::create_dir_all(&temp).unwrap();
+    assert!(
+        vault.worker.advance_base_image(1).is_err(),
+        "the capture fails"
+    );
+    assert_eq!(
+        vault.staging(),
+        vec![1],
+        "the old base still needs the rows, so they are back"
+    );
+
+    // Once the obstacle is gone the same capture succeeds and clears them for good.
+    fs::remove_dir_all(&temp).unwrap();
+    vault.worker.advance_base_image(1).unwrap();
+    assert!(vault.staging().is_empty());
+}
+
+/// A staging whose Create was never issued (a crash between the import's two steps) names a blob no
+/// row will ever claim; the unlock sweep deletes it, and leaves one that a row names.
+#[test]
+fn the_sweep_deletes_a_staging_no_create_ever_claimed_and_keeps_an_applied_one() {
+    let vault = Vault::new();
+    let transaction = plant_transaction(&vault.worker);
+    vault.worker.initialize_base_image(0).unwrap();
+    vault
+        .worker
+        .attach_document(PDF, None, None, "transaction", transaction)
+        .unwrap();
+    vault
+        .conn()
+        .execute(
+            "INSERT INTO attachment_staging
+               (attachment_id, storage_id, wrapped_content_key, content_key_nonce, content_nonce,
+                content_alg, plaintext_size, mime_type, create_applied)
+             SELECT randomblob(16), storage_id, wrapped_content_key, content_key_nonce,
+                    content_nonce, content_alg, plaintext_size, mime_type, 0
+               FROM attachment_staging",
+            [],
+        )
+        .unwrap();
+    let mut before = vault.staging();
+    before.sort_unstable();
+    assert_eq!(before, vec![0, 1], "an orphan and an applied row");
+
+    vault.worker.sweep_orphan_blobs().unwrap();
+    assert_eq!(
+        vault.staging(),
+        vec![1],
+        "the orphan went, the applied row stays"
+    );
+}
+
+/// An import whose Create fails to apply names nothing: its staging goes and so does the blob it
+/// pinned, so the next import of the same bytes starts clean.
+#[test]
+fn an_import_whose_create_fails_leaves_no_staging_and_no_blob() {
+    let vault = Vault::new();
+    vault
+        .conn()
+        .execute_batch(
+            "CREATE TRIGGER refuse_attachments BEFORE INSERT ON attachments
+             BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;",
+        )
+        .unwrap();
+    let result = vault.worker.import_attachment(PDF, None, None);
+    assert!(result.is_err(), "the Create did not apply");
+    assert_eq!(vault.count("SELECT COUNT(*) FROM attachments"), 0);
+    assert!(
+        vault.staging().is_empty(),
+        "nothing names the staging the import wrote"
+    );
+    assert_eq!(vault.blob_count(), 0, "and nothing names the blob");
+}
+
+/// Bytes whose blob only the base image names are stored again under the base image's row: the new
+/// attachment reuses its key material and the file is never overwritten under a new key, so a
+/// rollback to the base stays readable.
+#[test]
+fn an_import_of_bytes_only_the_base_image_names_reuses_its_key_material() {
+    let vault = Vault::new();
+    let transaction = plant_transaction(&vault.worker);
+    let first = vault.worker.import_attachment(PDF, None, None).unwrap();
+    vault
+        .worker
+        .link_attachment(first, "transaction", transaction)
+        .unwrap();
+    let wrapped = |vault: &Vault| -> Vec<u8> {
+        vault
+            .conn()
+            .query_row("SELECT wrapped_content_key FROM attachments", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let original = wrapped(&vault);
+    vault.worker.initialize_base_image(0).unwrap();
+    vault
+        .worker
+        .unlink_attachment(first, "transaction", transaction)
+        .unwrap();
+    assert_eq!(vault.count("SELECT COUNT(*) FROM attachments"), 0);
+    assert_eq!(vault.blob_count(), 1, "the base image still names the blob");
+
+    let second = vault.worker.import_attachment(PDF, None, None).unwrap();
+    assert_ne!(first.as_uuid(), second.as_uuid());
+    assert_eq!(
+        wrapped(&vault),
+        original,
+        "the base image's row is the holder: its key material, not a new one"
+    );
+    assert_eq!(vault.worker.read_attachment_bytes(second).unwrap(), PDF);
 }

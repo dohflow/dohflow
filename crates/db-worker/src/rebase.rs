@@ -8,7 +8,10 @@
 //!
 //! ```text
 //! rollback_to(base_seq) -> Scratch
-//! Scratch::apply_pulled(envelopes)   server envelopes in seq order, each write-set hash verified
+//! Scratch::apply_pulled(envelopes)   first the live vault's attachment staging is carried onto the
+//!                                    scratch vault (`Scratch::carry_attachment_staging`, once, by
+//!                                    this call and so by `replay` and `reconcile_and_replay`), then
+//!                                    server envelopes in seq order, each write-set hash verified
 //! plan(outbox, touched)              untouched? -> replay, otherwise queue the correlation group
 //! Scratch::execute(plan)             replay the planned commands, queue the rest
 //! ```
@@ -354,6 +357,13 @@ pub struct Scratch<'a> {
     pulled_commands: Vec<effects::PulledCommand>,
     /// Whether the pulled commands' class-3 effects were run.
     effects_applied: bool,
+    /// Whether this scratch vault is a rollback of the live vault, so that the live vault's
+    /// attachment staging is carried onto it before the first command applies (B2). A scratch vault
+    /// built from another image ([`DbWorker::scratch_from_image`]) is not the live vault's rollback
+    /// and carries none.
+    carry_staging: bool,
+    /// Whether the attachment staging was carried.
+    staging_carried: bool,
     /// The scratch vault as it stood after the pulled envelopes and before the local commands: the
     /// file that becomes the new base image.
     new_base: Option<PathBuf>,
@@ -394,7 +404,10 @@ impl DbWorker {
                 base_seq,
             });
         }
-        self.scratch_from(&base_image_path(&self.path), base_seq, scratch_path)
+        let mut scratch =
+            self.scratch_from(&base_image_path(&self.path), base_seq, scratch_path)?;
+        scratch.carry_staging = true;
+        Ok(scratch)
     }
 
     /// A scratch vault built from a base image **other than this vault's own** (the genesis gap's
@@ -508,6 +521,8 @@ impl DbWorker {
             overlaid: false,
             pulled_commands: Vec::new(),
             effects_applied: false,
+            carry_staging: false,
+            staging_carried: false,
             new_base: None,
         })
     }
@@ -626,6 +641,12 @@ impl Scratch<'_> {
         envelopes: &[PulledEnvelope<'_>],
         own: &BTreeMap<Uuid, i64>,
     ) -> Result<(), RebaseError> {
+        // Before the first command applies, from either entry point (`replay`,
+        // `reconcile_and_replay`) and from a driver that calls this directly: a pulled Create, or
+        // this device's own replayed one, finds its staged fields only if they are already here.
+        if self.carry_staging {
+            self.carry_attachment_staging()?;
+        }
         for envelope in envelopes {
             let expected = u64::try_from(self.head_seq + 1).unwrap_or(u64::MAX);
             if envelope.seq != expected {
