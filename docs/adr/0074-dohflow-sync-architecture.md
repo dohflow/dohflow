@@ -1671,13 +1671,18 @@ artifact the log binds, so every replica disagrees the same way). No staging and
 `DbError::ArtifactMissing`: an infrastructure-side failure that is retried and never queued or named by a
 void. The import path never reaches it, because it stages before it dispatches.
 
-**What apply does with the staging afterwards.** On a vault with a `sync_base` row it keeps the staging as an
-`attachment_staging` row marked `create_applied = 1`: a rebase rolls back to the base image and replays the
-Create, a push seals the artifact from the staging after the document may have been removed, and a pulled
-re-apply over a lagging base must find the fields again. Capturing a new base clears the rows whose Create the
-base includes, and restores them if the capture fails. On a vault with no base row nothing can replay the
-command, so apply deletes the staging in the same transaction and the `attachments` row is the only long-lived
-copy of the key. A key rotation re-wraps and re-addresses the staging, and the blob sweep counts it as a name,
+**What apply does with the staging afterwards.** On a vault with a `sync_base` row, **or** one whose
+`sync_genesis` row is `Persisted`, `Installed` or `Published` (the window in which a Create is a command of the
+genesis gap), it keeps the staging as an `attachment_staging` row marked `create_applied = 1`: a rebase rolls
+back to the base image and replays the Create, arming replays the gap on a scratch copy of the genesis, a push
+seals the artifact from the staging after the document may have been removed, and a pulled re-apply over a
+lagging base must find the fields again. The gap replay's scratch vault carries the live staging before its
+first command applies, and arming keeps the rows. Capturing a new base clears the rows whose Create the base
+includes, and restores them if the capture fails; the first base advance after arming is the first that does. A
+genesis that ends in `VaultKnown` or `GenesisResumeLost` deletes every `create_applied = 1` row in the
+transition's own transaction, since nothing then replays or seals the Create. On a vault with neither a base row
+nor such a genesis nothing can replay the command, so apply deletes the staging in the same transaction and the
+`attachments` row is the only long-lived copy of the key. A key rotation re-wraps and re-addresses the staging, and the blob sweep counts it as a name,
 so a retained row never loses its blob.
 
 **Rebase.** The staging is carried into the rebase scratch vault before the pulled envelopes apply, marked as
