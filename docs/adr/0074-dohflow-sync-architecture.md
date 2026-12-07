@@ -1682,7 +1682,13 @@ includes, and restores them if the capture fails; the first base advance after a
 genesis that ends in `VaultKnown` or `GenesisResumeLost` deletes every `create_applied = 1` row in the
 transition's own transaction, since nothing then replays or seals the Create. On a vault with neither a base row
 nor such a genesis nothing can replay the command, so apply deletes the staging in the same transaction and the
-`attachments` row is the only long-lived copy of the key. A key rotation re-wraps and re-addresses the staging, and the blob sweep counts it as a name,
+`attachments` row is the only long-lived copy of the key.
+
+**The invariant.** Retained staging lives exactly as long as some path can still replay or push its Create.
+Retention starts when the `sync_genesis` row exists (`Persisted`), not when the export's high-water mark is
+recorded, because the export read and the mark write are separate and a Create between them would otherwise be
+missed. Any transition that ends every such path clears the staging in its own transaction: the terminal genesis
+states today, and any future "cancel enable", "turn Sync off" or genesis reset. A key rotation re-wraps and re-addresses the staging, and the blob sweep counts it as a name,
 so a retained row never loses its blob.
 
 **Rebase.** The staging is carried into the rebase scratch vault before the pulled envelopes apply, marked as
