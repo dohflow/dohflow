@@ -75,8 +75,8 @@ columns = ["id:uuid", "category_id:uuid", "alias:text", "created_at:text"]
 
 [[table]]
 name = "change_journal_entries"
-class = "1"
-write_set = "full"
+class = "3"
+write_set = "none"
 primary_key = ["id"]
 columns = ["id:uuid", "item_id:uuid", "entry_kind:text", "actor:text", "payload_json:text", "created_at:text"]
 
@@ -302,8 +302,8 @@ columns = ["id:uuid", "operation_id:uuid", "occurred_at:text", "currency:text", 
 
 [[table]]
 name = "manual_entry_links"
-class = "4"
-write_set = "full"
+class = "2"
+write_set = "none"
 primary_key = ["assumption_event_id"]
 columns = ["assumption_event_id:uuid", "linked_transaction_id:uuid", "matched_on:text", "created_at:text"]
 

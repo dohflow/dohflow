@@ -630,9 +630,9 @@ impl DbWorker {
     /// Skip a staged row without committing it: the Money Inbox "skip" resolution (ADR 0014 §7,
     /// personal-cfo-asqy) and the silent skip of a certain connector duplicate. Marks the row
     /// `skipped`; no ledger write, and nothing replicates. No decision row is written: a `skipped`
-    /// decision names no transaction, and the staged row's status is the record until
-    /// personal-cfo-5ymg8.6 makes the skip a command. Skipping a row that is already skipped does
-    /// nothing. The Money Inbox is not rebuilt.
+    /// decision names no transaction, and the staged row's status is the record, because a skip is
+    /// device-local bookkeeping that never ships (ADR 0073 Addendum L; personal-cfo-5ymg8.6 decided
+    /// it is no command). Skipping a row that is already skipped does nothing. The Money Inbox is not rebuilt.
     ///
     /// # Errors
     /// [`DbError::InvalidCommand`] for a staged row that does not exist or is already committed;

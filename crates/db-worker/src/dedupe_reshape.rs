@@ -12,7 +12,8 @@
 //!   records `matched` NULL and the reason `user skipped`, and the staged row keeps `commit_status =
 //!   'skipped'`. A skipped row that does carry a matched ledger transaction copies it onto the staged
 //!   row's flag columns when those are empty; one that cannot be placed stays, with NULL keys, and is
-//!   counted. Until `personal-cfo-5ymg8.6` makes the skip a command, `skip_staged` writes no decision.
+//!   counted. `skip_staged` writes no decision: a skip is device-local and never ships (ADR 0073 Addendum L;
+//!   `personal-cfo-5ymg8.6` decided it is no command).
 //! - **committed** and **merged** rows stay, keyed: `transaction_id` is the staged row's
 //!   `committed_transaction_id` for a decision that named a staged row, and otherwise the transaction
 //!   whose derived decision id the row carries (a decision written by `CommitImportedTransaction` names
