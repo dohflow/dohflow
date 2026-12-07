@@ -13,6 +13,12 @@
 //! keys with the rows the server's envelopes wrote), so it is decided here; whether a command
 //! validates is only known by applying it, so the executor reports invalid commands back and the
 //! plan is recomputed with them (see `Scratch::execute`).
+//!
+//! One exception (ADR 0073 Addendum N): a command whose effect apply decides from the base it lands
+//! on (the restore question's five commands, and a row commit carrying an authorization) is not
+//! judged by the touched predicate, so a local answer that lost to a pulled one is re-applied as a
+//! logged no-op and not queued as a choice. It still queues when it no longer validates, and with its
+//! group when another member of the group queues. See [`OutboxCommand::touch_exempt`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,6 +37,11 @@ pub struct OutboxCommand {
     pub causation_id: Option<Uuid>,
     /// The class-1 rows the command wrote when it was applied locally.
     pub write_set_keys: Vec<RowKey>,
+    /// Whether the command is one whose effect apply decides from the base it lands on (the restore
+    /// question's commands, ADR 0073 Addendum N), so the touched predicate is not consulted for it.
+    /// Derived from the decoded payload each time a rebase is planned and never stored; `false` when
+    /// in doubt.
+    pub touch_exempt: bool,
 }
 
 impl OutboxCommand {
@@ -38,6 +49,15 @@ impl OutboxCommand {
     #[must_use]
     pub fn untouched(&self, touched: &BTreeSet<RowKey>) -> bool {
         self.write_set_keys.iter().all(|key| !touched.contains(key))
+    }
+
+    /// The untouched predicate the plan reads: true for a command exempt from it (ADR 0073 Addendum
+    /// N), whatever the server's envelopes wrote, and [`OutboxCommand::untouched`] for every other.
+    /// An exempt command is still queued when it no longer validates, and with its group when another
+    /// member of the group queues.
+    #[must_use]
+    pub fn untouched_for_plan(&self, touched: &BTreeSet<RowKey>) -> bool {
+        self.touch_exempt || self.untouched(touched)
     }
 }
 
@@ -165,7 +185,7 @@ pub fn plan(
     let mut roots = Vec::new();
     for command in outbox {
         let own = auto_iff(
-            command.untouched(touched),
+            command.untouched_for_plan(touched),
             !invalid.contains(&command.command_id),
         );
         if let Disposition::Queue { .. } = own {

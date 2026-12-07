@@ -18,6 +18,13 @@ export const commands = {
 	lockVault: () => typedError<VaultStatusDto, IpcError>(__TAURI_INVOKE("lock_vault")),
 	changePassword: (input: ChangePasswordInput) => typedError<VaultStatusDto, IpcError>(__TAURI_INVOKE("change_password", { input })),
 	rotateVaultKey: (input: RotateVaultKeyInput) => typedError<VaultStatusDto, IpcError>(__TAURI_INVOKE("rotate_vault_key", { input })),
+	dohflowAccountSession: () => typedError<DohflowAccountSessionDto, IpcError>(__TAURI_INVOKE("dohflow_account_session")),
+	dohflowAccountStatus: () => typedError<DohflowAccountStatusDto, IpcError>(__TAURI_INVOKE("dohflow_account_status")),
+	dohflowAccountSignInBegin: (input: DohflowAccountSignInBeginInput) => typedError<DohflowAccountSignInBeginDto, IpcError>(__TAURI_INVOKE("dohflow_account_sign_in_begin", { input })),
+	dohflowAccountSignInPoll: () => typedError<DohflowAccountSignInPollDto, IpcError>(__TAURI_INVOKE("dohflow_account_sign_in_poll")),
+	dohflowAccountSignInStop: () => typedError<DohflowAccountSessionDto, IpcError>(__TAURI_INVOKE("dohflow_account_sign_in_stop")),
+	dohflowAccountSignOut: () => typedError<DohflowAccountSignOutDto, IpcError>(__TAURI_INVOKE("dohflow_account_sign_out")),
+	dohflowAccountDevices: () => typedError<DohflowAccountDevicesDto, IpcError>(__TAURI_INVOKE("dohflow_account_devices")),
 	touchIdStatus: () => __TAURI_INVOKE<TouchIdStatusDto>("touch_id_status"),
 	touchIdEnable: (input: TouchIdEnableInput) => typedError<TouchIdEnableDto, IpcError>(__TAURI_INVOKE("touch_id_enable", { input })),
 	touchIdDisable: () => typedError<TouchIdStatusDto, IpcError>(__TAURI_INVOKE("touch_id_disable")),
@@ -1712,6 +1719,143 @@ export type DismissRecurringSuggestionInput = {
 	/**  Idempotency key; blank is replaced with a fresh one. */
 	idempotency_key: string,
 };
+
+/**  One device of the household's list (AC3: list-only, no enroll or revoke). */
+export type DohflowAccountDeviceDto = {
+	device_id: string,
+	device_key_fingerprint: string,
+	enrolled_at: string,
+	revoked_at: string | null,
+	revoked: boolean,
+};
+
+/**  The household's devices, revoked ones included. */
+export type DohflowAccountDevicesDto = {
+	state: DohflowAccountDevicesState,
+	device_limit: number | null,
+	devices: DohflowAccountDeviceDto[],
+};
+
+export type DohflowAccountDevicesState = "not_signed_in" | "no_household" |
+/**  The household has no Sync vault yet: an empty list, not an error. */
+"no_vault_yet" | "listed" | "offline" | "rate_limited" | "server_error" | "session_ended";
+
+/**  The account's household: the PLATFORM's household id (never the in-vault one) and the role. */
+export type DohflowAccountHouseholdDto = {
+	/**  The platform-issued id the support row shows. Not a secret, and never logged. */
+	platform_household_id: string,
+	role: DohflowAccountRole,
+};
+
+/**  The household's plan, dates as ISO-8601 text exactly as the service sent them. */
+export type DohflowAccountPlanDto = {
+	phase: DohflowAccountPlanPhase,
+	term_end: string | null,
+	grace_ends_at: string | null,
+	erase_at: string | null,
+};
+
+/**  The plan phases the client can read. */
+export type DohflowAccountPlanPhase = "none" | "active" | "grace" | "retention" | "erased";
+
+/**  Whether the service could be reached for a read. */
+export type DohflowAccountReach =
+/**  Nothing was asked: signed out, or no session. */
+"not_asked" | "ok" | "offline" | "rate_limited" | "server_error" |
+/**  The service no longer honors the stored session; it has been signed out on this Mac. */
+"session_ended";
+
+/**  A household role. There are exactly two (owner decision 2026-10-30): never a viewer. */
+export type DohflowAccountRole = "primary" | "partner";
+
+export type DohflowAccountServerSignOut = "revoked" | "not_revoked" | "no_token";
+
+/**  The session, from the Keychain and memory only: no network call. */
+export type DohflowAccountSessionDto = {
+	state: DohflowAccountSessionState,
+	/**  Why the Keychain could not be read, as a stable lowercase code, when `state` is `unknown`. */
+	storage_problem: string | null,
+};
+
+/**  Where the session stands. `unknown` is a Keychain that did not answer cleanly: NOT signed out. */
+export type DohflowAccountSessionState = "signed_out" | "signing_in" | "signed_in" | "unknown";
+
+/**  How a sign-in began. */
+export type DohflowAccountSignInBeginDto = {
+	outcome: DohflowAccountSignInBeginOutcome,
+	/**  The code the person compares with the email's. For display only; never logged. */
+	code: string | null,
+	/**  When the link expires, Unix milliseconds. */
+	expires_at_ms: number | null,
+	/**  How long to wait before the first poll. */
+	poll_in_ms: number | null,
+	storage_problem: string | null,
+};
+
+/**  Input to begin a sign-in. The address is personal: `Debug` is redacted. */
+export type DohflowAccountSignInBeginInput = {
+	email: string,
+};
+
+export type DohflowAccountSignInBeginOutcome =
+/**  A link was sent; `code`, `expires_at_ms` and `poll_in_ms` are set. */
+"started" |
+/**  A session already exists: sign out first. */
+"already_signed_in" |
+/**  What was typed is not an email address. Nothing was sent. */
+"invalid_email" |
+/**  The Keychain cannot keep a session, so no link was begun (`storage_problem` says why). */
+"storage_unavailable" | "offline" | "rate_limited" | "refused" | "server_error";
+
+export type DohflowAccountSignInEnding = "completed" | "expired" | "burned" |
+/**  The session was already collected and its answer lost: sign in again. */
+"used" | "invalid" | "rejected" | "stopped" | "timed_out";
+
+/**  What one poll found. */
+export type DohflowAccountSignInPollDto = {
+	outcome: DohflowAccountSignInPollOutcome,
+	retry_in_ms: number | null,
+	created: boolean | null,
+	ending: DohflowAccountSignInEnding | null,
+	storage_problem: string | null,
+	/**  For `storage_failed`: whether the service confirmed it signed the new session out. */
+	revoked: boolean | null,
+};
+
+export type DohflowAccountSignInPollOutcome =
+/**  No sign-in is running. */
+"no_sign_in" |
+/**  Not approved yet: poll again after `retry_in_ms`. */
+"pending" | "offline" | "rate_limited" |
+/**  Signed in and kept. `created` says whether the account is new. */
+"signed_in" |
+/**  Over, and not by success: `ending` says how. */
+"ended" |
+/**  Approved, but the Keychain would not keep the session, so it was signed out at once. */
+"storage_failed";
+
+/**  The result of signing out. Both halves always ran. */
+export type DohflowAccountSignOutDto = {
+	server: DohflowAccountServerSignOut,
+	/**  Whether the Keychain item is gone. `false` means the delete failed. */
+	local_deleted: boolean,
+};
+
+/**
+ *  What the account card reads. Every field but `session` and `reach` is `None` when it is not
+ *  known.
+ */
+export type DohflowAccountStatusDto = {
+	session: DohflowAccountSessionState,
+	storage_problem: string | null,
+	reach: DohflowAccountReach,
+	household: DohflowAccountHouseholdDto | null,
+	plan: DohflowAccountPlanDto | null,
+	waitlist: DohflowAccountWaitlistState | null,
+};
+
+/**  The on-the-list state of the account's own waitlist entry. */
+export type DohflowAccountWaitlistState = "comp_granted" | "on_the_list" | "not_on_the_list";
 
 /**  A rising-spend category contributing to a band drift, on the wire (personal-cfo-5ie.8). */
 export type DriftFactorDto = {

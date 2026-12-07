@@ -484,6 +484,7 @@ mod plan_matrix {
             correlation_id: id(correlation),
             causation_id: causation.map(id),
             write_set_keys: rows.to_vec(),
+            touch_exempt: false,
         }
     }
 
@@ -662,6 +663,62 @@ mod plan_matrix {
                 cause: QueueCause::Closure { root: id(2) },
                 reason: QueueReason::Choose
             }
+        );
+    }
+
+    fn exempt(mut command: OutboxCommand) -> OutboxCommand {
+        command.touch_exempt = true;
+        command
+    }
+
+    #[test]
+    fn a_touched_command_outside_the_exception_still_queues_a_choice() {
+        // The regression: the strict predicate is unchanged for every command not exempted.
+        let rows = [key("accounts", 1)];
+        let outbox = [command(1, 1, None, &rows)];
+        assert_eq!(
+            dispositions(&outbox, &touched(&rows), &[]),
+            vec![CHOOSE_TOUCHED]
+        );
+    }
+
+    #[test]
+    fn an_exempt_command_is_replayed_whatever_the_server_wrote() {
+        let rows = [key("import_dispositions", 1)];
+        let outbox = [exempt(command(1, 1, None, &rows))];
+        assert_eq!(
+            dispositions(&outbox, &touched(&rows), &[]),
+            vec![Disposition::Replay]
+        );
+    }
+
+    #[test]
+    fn an_exempt_command_that_no_longer_validates_still_queues_an_edit() {
+        let rows = [key("import_dispositions", 1)];
+        let outbox = [exempt(command(1, 1, None, &rows))];
+        assert_eq!(
+            dispositions(&outbox, &touched(&rows), &[1]),
+            vec![EDIT_INVALID]
+        );
+    }
+
+    #[test]
+    fn the_closure_still_pulls_an_exempt_command_in_with_a_queued_group_member() {
+        let touched_row = [key("accounts", 1)];
+        let exempt_row = [key("import_dispositions", 1)];
+        let outbox = [
+            exempt(command(1, 7, None, &exempt_row)),
+            command(2, 7, None, &touched_row),
+        ];
+        assert_eq!(
+            dispositions(&outbox, &touched(&touched_row), &[]),
+            vec![
+                Disposition::Queue {
+                    cause: QueueCause::Closure { root: id(2) },
+                    reason: QueueReason::Choose
+                },
+                CHOOSE_TOUCHED,
+            ]
         );
     }
 
@@ -1198,6 +1255,344 @@ mod executor {
             scratch.worker().transaction_display_checksum().unwrap(),
             after_rebase
         );
+    }
+}
+
+// ---- the restore question across a real rebase (personal-cfo-mulij; ADR 0073 Addendum N) ----
+
+mod restore_question_rebase {
+    use super::*;
+    use crate::rebase::{Executed, LocalCommand};
+    use crate::tests::import_identity::FINGERPRINT as FILE_FINGERPRINT;
+    use crate::tests::restore_question::{
+        identity_target, is_voided, own_answer_lost, question, question_id, upload,
+        voided_and_raised, Upload,
+    };
+    use crate::{RestoreAuthorization, RestoreOutcome, RestoreQuestionState};
+
+    fn dismiss_cmd(live: &DbWorker) -> WriteCommand {
+        WriteCommand::DismissRestore {
+            question_id: question_id(live),
+            generation: 1,
+        }
+    }
+
+    fn confirm_cmd(live: &DbWorker) -> WriteCommand {
+        WriteCommand::ConfirmRestore {
+            question_id: question_id(live),
+            file_fingerprint: FILE_FINGERPRINT.to_owned(),
+            generation: 1,
+        }
+    }
+
+    /// Another device, at the base, issues `cmd`; the sealed envelope is what the server sequences.
+    fn sealed_by_another_device(
+        live: &DbWorker,
+        dir: &TempDir,
+        name: &str,
+        cmd: &WriteCommand,
+    ) -> Sealed {
+        let device = live
+            .rollback_to(5, &dir.path().join("rebase").join(name))
+            .unwrap();
+        seal(device.worker(), &meta(), cmd)
+    }
+
+    /// Pull `pulled` (sequenced from 6) onto the base and re-apply every unpushed command of `live`.
+    fn rebase<'a>(
+        live: &'a DbWorker,
+        dir: &TempDir,
+        pulled: &[&Sealed],
+    ) -> (Scratch<'a>, Executed, Vec<LocalCommand>) {
+        let local = live.read_local_commands().unwrap();
+        let mut scratch = live
+            .rollback_to(5, &dir.path().join("rebase").join("scratch.db"))
+            .unwrap();
+        let envelopes: Vec<_> = pulled
+            .iter()
+            .zip(6_u64..)
+            .map(|(sealed, seq)| sealed.pulled(seq))
+            .collect();
+        scratch.apply_pulled(&envelopes).unwrap();
+        let executed = scratch.rebase_local(&local).unwrap();
+        (scratch, executed, local)
+    }
+
+    fn queued(worker: &DbWorker) -> i64 {
+        worker
+            .lock()
+            .conn
+            .query_row("SELECT COUNT(*) FROM outbox_queue", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn rebased_from(worker: &DbWorker, command_id: Uuid) -> Option<Option<i64>> {
+        worker
+            .lock()
+            .conn
+            .query_row(
+                "SELECT rebased_from FROM operation_log WHERE command_id = ?1",
+                [command_id],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    fn transactions(worker: &DbWorker) -> i64 {
+        worker
+            .lock()
+            .conn
+            .query_row("SELECT COUNT(*) FROM ledger_transactions", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_local_confirm_that_loses_to_a_pulled_dismiss_is_replayed_as_a_logged_no_op_and_nothing_queues(
+    ) {
+        let (dir, live) = voided_and_raised();
+        let confirm = confirm_cmd(&live);
+        let local = executor::issue(&live, meta(), confirm.clone());
+        assert!(
+            local.command.touch_exempt,
+            "the executor derives the exemption from the decoded payload"
+        );
+        let dismissal = sealed_by_another_device(&live, &dir, "device-b.db", &dismiss_cmd(&live));
+
+        let (scratch, executed, _) = rebase(&live, &dir, &[&dismissal]);
+        let worker = scratch.worker();
+
+        assert_eq!(executed.replayed.len(), 1, "replayed, not queued");
+        assert_eq!(executed.plan.queued().count(), 0);
+        assert_eq!(queued(worker), 0, "outbox_queue is empty");
+        assert!(
+            matches!(rebased_from(worker, local.meta.command_id), Some(Some(_))),
+            "the loser is in the log, re-applied with rebased_from set"
+        );
+        // The pulled dismissal won: the rows stay voided.
+        assert_eq!(
+            question(worker).and_then(|q| q.2).as_deref(),
+            Some("dismissed")
+        );
+        assert!(is_voided(worker, identity_target(worker, 1)));
+        assert!(
+            own_answer_lost(worker),
+            "and it reads as this device's own loss"
+        );
+    }
+
+    /// A local claim and its two row commits, on top of a batch this device staged, lose to a pulled
+    /// dismissal. Returns the vault, the local commands and the upload.
+    fn local_claim_that_loses() -> (TempDir, DbWorker, Upload, Uuid, i64) {
+        let (dir, live) = voided_and_raised();
+        let account = crate::AccountId::from_uuid(
+            live.lock()
+                .conn
+                .query_row("SELECT id FROM accounts", [], |r| r.get::<_, Uuid>(0))
+                .unwrap(),
+        );
+        let up = upload(&live, account, &[(1, -700), (2, -900)]);
+        let before = transactions(&live);
+        let question = question_id(&live);
+        let claim = meta();
+        let claim_id = claim.command_id;
+        executor::issue(
+            &live,
+            claim.clone(),
+            WriteCommand::ClaimImportAnyway {
+                question_id: question,
+                generation: 1,
+                source_record_id: up.rows[0].record,
+            },
+        );
+        for ordinal in [1, 2] {
+            let mut row_meta = meta();
+            row_meta.correlation_id = claim.correlation_id;
+            row_meta.causation_id = Some(claim.command_id);
+            let local = executor::issue(
+                &live,
+                row_meta,
+                up.commit(
+                    &live,
+                    ordinal,
+                    true,
+                    Some(RestoreAuthorization {
+                        question_id: question,
+                        generation: 1,
+                    }),
+                ),
+            );
+            assert!(local.command.touch_exempt, "an authorized row is exempt");
+        }
+        assert!(
+            transactions(&live) > before,
+            "the claim won here: its rows created transactions"
+        );
+        (dir, live, up, claim_id, before)
+    }
+
+    #[test]
+    fn a_local_claim_and_its_rows_that_lose_to_a_pulled_answer_are_logged_no_ops_and_create_nothing(
+    ) {
+        let (dir, live, _up, claim_id, transactions_at_base) = local_claim_that_loses();
+        let dismissal = sealed_by_another_device(&live, &dir, "device-b.db", &dismiss_cmd(&live));
+
+        let (scratch, executed, local) = rebase(&live, &dir, &[&dismissal]);
+        let worker = scratch.worker();
+
+        assert_eq!(executed.plan.queued().count(), 0, "nothing is queued");
+        assert_eq!(
+            executed.replayed.len(),
+            local.len(),
+            "the batch, its records, the claim and both rows are all re-applied"
+        );
+        assert_eq!(queued(worker), 0);
+        for command in &local {
+            assert!(
+                matches!(rebased_from(worker, command.meta.command_id), Some(Some(_))),
+                "{:?} is in the log with rebased_from",
+                command.cmd
+            );
+        }
+        assert_eq!(
+            transactions(worker),
+            transactions_at_base,
+            "no transaction was created"
+        );
+        assert!(is_voided(worker, identity_target(worker, 1)));
+        assert!(is_voided(worker, identity_target(worker, 2)));
+        assert_eq!(
+            question(worker).and_then(|q| q.2).as_deref(),
+            Some("dismissed")
+        );
+        assert!(own_answer_lost(worker));
+        let _ = claim_id;
+    }
+
+    #[test]
+    fn a_pulled_losing_answer_of_another_device_is_not_read_as_this_devices_own_loss() {
+        let (dir, live) = voided_and_raised();
+        let winner = sealed_by_another_device(&live, &dir, "device-b.db", &dismiss_cmd(&live));
+        // Device C pulled the dismissal before it answered, so its confirm is an applied no-op there
+        // (an empty write set), sequenced after the winner.
+        let loser = {
+            let mut device = live
+                .rollback_to(5, &dir.path().join("rebase").join("device-c.db"))
+                .unwrap();
+            device.apply_pulled(&[winner.pulled(6)]).unwrap();
+            seal(device.worker(), &meta(), &confirm_cmd(&live))
+        };
+
+        let (scratch, executed, _) = rebase(&live, &dir, &[&winner, &loser]);
+        let worker = scratch.worker();
+
+        assert!(executed.replayed.is_empty());
+        assert_eq!(
+            question(worker).and_then(|q| q.2).as_deref(),
+            Some("dismissed")
+        );
+        assert!(
+            !own_answer_lost(worker),
+            "the loser in the log was pulled: it has no outbox row and no rebased_from"
+        );
+        assert!(
+            worker.restore_questions().unwrap().is_empty(),
+            "answered, nothing held here, nothing of this device's lost: not listed"
+        );
+    }
+
+    #[test]
+    fn a_claim_that_won_here_and_lost_on_rebase_reads_as_own_lost_and_settle_skips_its_rows() {
+        let (dir, live, up, _claim_id, _) = local_claim_that_loses();
+        let dismissal = sealed_by_another_device(&live, &dir, "device-b.db", &dismiss_cmd(&live));
+        let (scratch, _executed, _) = rebase(&live, &dir, &[&dismissal]);
+        let worker = scratch.worker();
+
+        // The staging is device-local: the overlay carries it across the rebase, with the rows this
+        // device marked committed when the claim won here, against transactions the rebase never
+        // creates.
+        {
+            let conn = worker.read_connection().unwrap();
+            for row in &up.rows {
+                let staged = crate::ingestion::stage_transaction(
+                    &conn,
+                    &crate::ingestion::NewStagedTransaction {
+                        source_record_id: row.record.as_uuid(),
+                        proposed_account_id: Some(up.account.as_uuid()),
+                        posted_at: "2026-03-04",
+                        transaction_date: None,
+                        amount_minor: row.minor,
+                        currency: "USD",
+                        normalized_merchant: Some("merchant"),
+                        description: Some("COFFEE"),
+                        imported_category: None,
+                        txn_fingerprint: &format!("file|{}|{}", row.ordinal, Uuid::now_v7()),
+                        row_ordinal: i64::from(row.ordinal),
+                    },
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE staged_transactions
+                        SET commit_status = 'committed', committed_transaction_id = ?2
+                      WHERE id = ?1",
+                    rusqlite::params![staged, up.ledger_id(worker, row.ordinal)],
+                )
+                .unwrap();
+            }
+        }
+
+        let listed = worker.restore_questions().unwrap();
+        assert_eq!(listed.len(), 1, "listed: this device's own answer lost");
+        assert!(
+            matches!(
+                listed[0].state,
+                RestoreQuestionState::Answered {
+                    outcome: RestoreOutcome::Dismissed,
+                    own_answer_lost: true,
+                    ..
+                }
+            ),
+            "{:?}",
+            listed[0].state
+        );
+        // What `Kernel::settle_answered_restore_question` runs for an answered question.
+        assert_eq!(
+            worker.skip_dangling_staged_rows(FILE_FINGERPRINT).unwrap(),
+            2,
+            "the claimed rows this device thought it had committed are reset"
+        );
+        let skipped: i64 = worker
+            .lock()
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM staged_transactions WHERE commit_status = 'skipped'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(skipped, 2);
+    }
+
+    #[test]
+    fn the_exemption_is_read_from_the_decoded_payload_and_nothing_else_is_exempt() {
+        let (_dir, live) = voided_and_raised();
+        let account = crate::AccountId::from_uuid(
+            live.lock()
+                .conn
+                .query_row("SELECT id FROM accounts", [], |r| r.get::<_, Uuid>(0))
+                .unwrap(),
+        );
+        let rename = executor::issue(&live, meta(), rename(account, "Renamed"));
+        assert!(!rename.command.touch_exempt, "a scalar Set is not exempt");
+        let up = upload(&live, account, &[(1, -700)]);
+        let plain = executor::issue(&live, meta(), up.commit(&live, 1, true, None));
+        assert!(
+            !plain.command.touch_exempt,
+            "a row commit with no authorization keeps the strict predicate"
+        );
+        for cmd in [dismiss_cmd(&live), confirm_cmd(&live)] {
+            let local = executor::issue(&live, meta(), cmd);
+            assert!(local.command.touch_exempt);
+        }
     }
 }
 

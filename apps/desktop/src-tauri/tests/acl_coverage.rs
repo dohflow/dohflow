@@ -1456,3 +1456,12 @@ fn audit_fails_when_the_update_command_set_reaches_an_isolated_window() {
     });
     assert_reports(&found, "destructive-reach", "agent_report");
 }
+
+#[test]
+fn the_command_inventory_reads_area_command_files_and_nothing_else() {
+    let lib = "macro_rules! app_commands {\n    () => {\n        ipc::commands::alpha,\n        ipc::area_commands::beta,\n        ipc::other_commands::gamma,\n        ipc::dto::not_a_command,\n        ipc::commandsx::nor_this,\n        ipc::commands::,\n    };\n}\npub fn ipc_builder() {}\n";
+    let found: Vec<_> = capability_audit::registered_commands(lib)
+        .into_iter()
+        .collect();
+    assert_eq!(found, ["alpha", "beta", "gamma"]);
+}
