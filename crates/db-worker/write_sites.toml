@@ -60,7 +60,7 @@ class = "1"
 statements = 1
 status = "bus_internal"
 bead = "personal-cfo-0g528.3"
-note = "record_dedupe_decision, reached only from apply/ (CommitImportedTransaction, and the retired CommitStaged's replay). No worker method writes the table: a flag is the staged row's own class-3 columns, and a user skip is the staged row's status until personal-cfo-5ymg8.6 makes it a command."
+note = "record_dedupe_decision, reached only from apply/ (CommitImportedTransaction, and the retired CommitStaged's replay). No worker method writes the table: a flag is the staged row's own class-3 columns, and a user skip is the staged row's status: device-local bookkeeping that never ships (ADR 0073 Addendum L; personal-cfo-5ymg8.6 decided no command)."
 
 [[site]]
 module = "ingestion.rs"
@@ -207,15 +207,6 @@ bead = "personal-cfo-klr.2"
 note = "record_transaction_detail, called from apply/ingestion_cmds.rs."
 
 [[site]]
-module = "manual_entry.rs"
-table = "manual_entry_links"
-class = "4"
-statements = 2
-status = "pending"
-bead = "personal-cfo-5ymg8.6"
-note = "LinkManualEntry writer outside the bus."
-
-[[site]]
 module = "merchant_identity.rs"
 table = "merchant_aliases"
 class = "1"
@@ -232,15 +223,6 @@ statements = 1
 status = "allowed"
 bead = "personal-cfo-5ymg8.5"
 note = "seed_merchants: the canonical merchants are seeded with content-derived ids and the vault's creation time, only in the transaction that creates the vault (seed_new_vault); replicas inherit the rows from the genesis snapshot and never seed. Every other identity is written by MintMerchantAnchors (apply/merchant_cmds.rs)."
-
-[[site]]
-module = "money_inbox.rs"
-table = "change_journal_entries"
-class = "1"
-statements = 1
-status = "bus_internal"
-bead = "personal-cfo-0s0"
-note = "record_snooze / record_dismiss, called only from apply/inbox.rs."
 
 [[site]]
 module = "rekey.rs"

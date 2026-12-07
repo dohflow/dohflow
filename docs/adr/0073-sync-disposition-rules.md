@@ -282,8 +282,8 @@ receives semantic auto-merge treatment.
 | `CloneScenario` | Create | auto; queue-edit if the new scenario id is already in use or the source was deleted |
 | `DeleteScenario` | Toggle | auto iff strict predicate and end state is equal; queue-choose if touched or opposed |
 | `ReinstateScenario` | Toggle | auto iff strict predicate and end state is equal; queue-choose if touched or opposed |
-| `SnoozeInboxItem` | Toggle | auto iff strict predicate and end state is equal; queue-choose if touched or opposed |
-| `DismissInboxItem` | Toggle | auto iff strict predicate and end state is equal; queue-choose if touched or opposed |
+| `SnoozeInboxItem` | Never ships | retired; a device-local soft action on a staging-backed item, decodable and never produced (Addendum O) |
+| `DismissInboxItem` | Never ships | retired; a device-local soft action on a staging-backed item, decodable and never produced (Addendum O) |
 | `ArchiveCategory` | Toggle | auto iff strict predicate and end state is equal; queue-choose if touched or opposed |
 | `ReinstateCategory` | Toggle | auto iff strict predicate and end state is equal; queue-choose if touched or opposed |
 | `VoidTransaction` | Toggle | auto iff strict predicate and end state is equal; queue-choose if touched or opposed |
@@ -777,4 +777,82 @@ derives the state and the desktop app renders it, in later parts.
 as one action. What no-ops a row after a lost claim is the row gate in apply (above), never the metadata.
 
 **Engine-version rule.** The five commands and the `authorization` member apply under `dohflow-engine-6`
+(vault-format C.13).
+
+## Addendum N — The rebase plan applies Addendum M's exception (2026-12-04, `personal-cfo-mulij`)
+
+Section 1's one rule ("auto iff the write set is untouched and the command validates") was written for
+commands whose effect is the same on any base. Addendum M's five commands are the opposite: each one's
+effect is decided by the question or identity row in the base it applies to. When a pulled answer
+resolves a question, it writes that question's row, so a local answer to the same question has a touched
+write set, and the rule queued it as a choice, with its whole correlation group. Addendum M says these
+commands are "auto, never queue-choose" and settle every race by the generation rule. Section 1 and
+Addendum M disagree; **Addendum M is the later and more specific text and governs these commands.** This
+addendum records the exception section 1 needs, and the rebase plan implements it. It is not a new
+disposition and it adds no command.
+
+**The exception.** The rebase plan does not read the touched predicate for:
+
+- `RaiseRestoreQuestion`, `ConfirmRestore`, `DismissRestore`, `ClaimImportAnyway` and
+  `RepointImportIdentities`; and
+- a `CommitImportedTransaction` that carries an `authorization`.
+
+For those commands, "untouched" is not consulted: they are re-applied on the new base, in local order and
+under their original command id and metadata, and apply's own re-evaluation decides the outcome. A
+`ConfirmRestore`, `DismissRestore` or `ClaimImportAnyway` whose question is no longer pending at the
+carried generation is an applied no-op (the generation rule); an authorized row whose question is no
+longer resolved `import_anyway` at that generation for the row's own batch is the no-op of a voided
+identity (the row gate); a raise or a repoint re-checks its conditions. Each stays in the operation log
+with `rebased_from` set, so the device's own loss remains derivable on read (Addendum M, "No silent
+drop"). Nothing is queued for it and no transaction is created by a no-op.
+
+**What does not change.**
+
+- **Invalid still queues.** A command of the exception that no longer validates on the new base (a
+  `PayloadInvalid` or `ReferenceMissing` refusal) queues as an edit, as section 1 says; the exception
+  removes only the Touched cause.
+- **The closure rule is unchanged.** If a command outside the exception queues, the commands of its
+  correlation group and its causal descendants queue with it, an exempt command included. A claim and its
+  rows share a correlation id; the rows that carry an `authorization` are exempt, and a row of the same
+  claim that does not (a row over an identity no question governs) is an ordinary command whose write set
+  is the transaction ids derived from its own batch, which another device's batch cannot touch.
+- **Every other command** keeps the strict predicate, including a touched write set that would end in an
+  equal state.
+- **No apply, engine or format change.** What apply does with each command is unchanged, so
+  `ENGINE_VERSION` and the engine pins stay as they are (Addendum M's `dohflow-engine-6` rule), and no
+  migration or vault-format change is needed. The exception is a property of the plan, which reads the
+  command's variant (and, for a commit, whether `authorization` is set) from the decoded outbox payload.
+- **Derived, not stored.** The exemption is computed from the outbox payload each time a rebase is
+  planned and is never persisted, so there is no outbox column and no schema change.
+- **Fail safe.** A command whose payload the plan cannot decode, or whose variant it cannot read, is not
+  exempt: the strict predicate applies to it, as it does to every command outside the exception.
+
+## Addendum O — Snooze and dismiss are device-local and retired (2026-12-05, `personal-cfo-5ymg8.6`, slice A)
+
+`SnoozeInboxItem` and `DismissInboxItem` move from Toggle to **Never ships**, retired the way `SkipStaged`
+was. That makes **Toggle 23** and **Never ships 4**; the 89 appendix rows and the other counts
+(**Create 15**, **Set 31**, **Base-dependent 13**, **Reshape first 3**) are unchanged. The counts of the
+original text above are not edited: this addendum carries the current ones.
+
+**Why they never ship.** The Money Inbox stores exactly one item kind, the imported item built from a
+flagged staging row, and its id is that staged row's id (class 3). Every other kind is computed on read and a
+snooze or dismiss of one matches nothing stored. So the only thing a snooze or dismiss ever hides is an item
+that exists on one device: no other device has the staging row, and no class-1 or class-1b logical reference
+for it exists (a flagged row has no transaction and no import identity yet). A replicated snooze would hide
+nothing anywhere else.
+
+**What changes.** The two variants stay in the enum so a log written before decodes and replays as it did, and
+nothing produces them. The soft actions are `DbWorker::snooze_inbox_item` and `dismiss_inbox_item`, which
+write the device-local `change_journal_entries` row (class 3, ADR 0074 Addendum K) and rebuild the inbox;
+they write no operation-log entry and nothing replicates. A retired command replayed from an old log (on the
+issuing device after a rebase, or on a replica applying history) writes the same journal row, which on a
+replica matches no item and is inert; the pulled-effect registry classes both as `SurvivesOverlay`. Their
+ids stay derived in apply (`change-journal`), so a replay is byte for byte what it was.
+
+**The refusal of an unstored item** (`personal-cfo-g3m.32` AC4) belongs in the worker methods, which read the
+class-2 read model on the device that stored the item. It cannot live in apply: a replica applying the same
+history would evaluate it against a read model that does not hold the item and refuse an honest envelope.
+
+**Engine-version rule.** The retired variants' write set no longer contains a journal row, which changes what
+a logged payload does to the captured write set, so the engine moves to `dohflow-engine-7`
 (vault-format C.13).

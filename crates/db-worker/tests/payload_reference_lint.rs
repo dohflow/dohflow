@@ -4,8 +4,8 @@
 //! the table it points at; the table's class comes from the CLASS-0 manifest (`table_classes.toml`).
 //!
 //! * A field that points at a class-3 table (a staging row) FAILS, naming the field, unless the
-//!   variant is on the explicit retired list: `CommitStaged` and `SkipStaged` are decodable history
-//!   that nothing produces.
+//!   variant is on the explicit retired list: `CommitStaged`, `SkipStaged`, `SnoozeInboxItem` and
+//!   `DismissInboxItem` are decodable history that nothing produces.
 //! * A field that points at a class-2 or class-4 table FAILS unless it is a named known gap with the
 //!   bead that closes it; a stale entry fails too.
 //! * A field with an id type or a `Uuid` that no mapping covers FAILS, so a new reference has to be
@@ -58,8 +58,9 @@ const FIELD_TARGET: &[(&str, &str)] = &[
     ("ConfirmRestore.question_id", "import_dispositions"),
     ("DismissRestore.question_id", "import_dispositions"),
     ("ClaimImportAnyway.question_id", "import_dispositions"),
-    ("SnoozeInboxItem.item_id", "money_inbox_read_model"),
-    ("DismissInboxItem.item_id", "money_inbox_read_model"),
+    // Retired: the item id of a staging-backed Money Inbox item is a staged row's id.
+    ("SnoozeInboxItem.item_id", "staged_transactions"),
+    ("DismissInboxItem.item_id", "staged_transactions"),
     ("ApplyScenario.scenario_id", "scenarios"),
     ("RevertScenarioApply.scenario_id", "scenarios"),
     ("RevertScenarioApplyConfirmed.scenario_id", "scenarios"),
@@ -112,15 +113,21 @@ const FIELD_TARGET: &[(&str, &str)] = &[
 
 /// Variants retired from production: decodable history that nothing produces, so a staging
 /// reference in their payload never crosses the service boundary. By variant name, on purpose.
-const RETIRED: &[&str] = &["CommitStaged", "SkipStaged"];
+const RETIRED: &[&str] = &[
+    "CommitStaged",
+    "SkipStaged",
+    // Their item id names a Money Inbox item, which is a class-2 row built from a device-local staging
+    // row; a snooze or dismiss is device-local bookkeeping now (personal-cfo-5ymg8.6).
+    "SnoozeInboxItem",
+    "DismissInboxItem",
+];
 
 /// Reference fields that point at a class-2 or class-4 table today, each with the bead that closes
 /// it. An entry whose field no longer points at such a table fails as stale.
 const KNOWN_GAPS: &[(&str, &str)] = &[
-    // Snooze and dismiss name a Money Inbox item, which is a class-2 projection row; for an
-    // imported item the id is a staging row's id. The fix is to key them on the underlying entity.
-    ("SnoozeInboxItem.item_id", "personal-cfo-5ymg8.6"),
-    ("DismissInboxItem.item_id", "personal-cfo-5ymg8.6"),
+    // Empty since personal-cfo-5ymg8.6: snooze and dismiss, the last two, are retired (device-local
+    // bookkeeping about a staging-backed item, ADR 0073 Addendum O), so no live payload references a
+    // class-2 or class-4 table.
 ];
 
 /// A field name that says the payload carries a device-local staging id, a storage id or a

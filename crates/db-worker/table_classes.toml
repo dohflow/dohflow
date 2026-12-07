@@ -171,9 +171,12 @@ note = "Canonical credit-card statement intent; replicated through the command b
 
 [[table]]
 table = "change_journal_entries"
-class = "1"
-owner_bead = "personal-cfo-0s0"
-note = "Canonical SnoozeInboxItem and DismissInboxItem change journal; replicated through the command bus."
+class = "3"
+owner_bead = "personal-cfo-5ymg8.6"
+note = "Device-local snooze and dismiss journal for Money Inbox items. The only stored inbox item is the staging-backed imported one, whose id is a staged row's, so no other device has the item; the soft actions are worker methods, not commands (SnoozeInboxItem and DismissInboxItem are retired, ADR 0073 Addendum O). A retired command replayed from an old log writes a row here too. Corrected from class 1 by ADR 0074 Addendum K. Never replicated, exported or snapshotted."
+rebase_phase = "stable"
+rebase_preservation = "preserve every row byte for byte across the swap; an entry whose item no longer exists matches nothing and is inert"
+reference_validation = "none: item_id names a staged row that may no longer exist on this device"
 
 [[table]]
 table = "attachments"
@@ -646,9 +649,9 @@ note = "Merchant identities; the genesis seed and MintMerchantAnchors write them
 
 [[table]]
 table = "manual_entry_links"
-class = "4"
-owner_bead = "personal-cfo-5ymg8"
-note = "Current manual-entry link writer is direct; ADR 0074 and SYNC-2 decide class-1 routing so the link remains explainable on every device."
+class = "2"
+owner_bead = "personal-cfo-5ymg8.6"
+note = "Derived one-off entry matcher: rebuilt locally by manual_entry::rebuild_links inside the recurring-instance rebuild from the active manual entries (class-1 assumption events) and the ledger, with the instance-claim exclusion reading recurring_event_instances (class 2) and today, so never shipped. No user decision is stored here (no command or worker method writes a link from user input); a decision must never be stored here, because a rebuild deletes it. Corrected from class 4 by ADR 0074 Addendum K."
 
 [[table]]
 table = "transaction_categorizations"
