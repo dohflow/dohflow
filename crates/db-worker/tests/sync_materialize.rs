@@ -650,12 +650,16 @@ fn parts() -> [BatchPartRef; 2] {
             ciphertext_sha256: HASH,
             index: 0,
             count: 2,
+            plaintext_sha256: [0x70; 32],
+            logical_metadata: b"{}".to_vec(),
         },
         BatchPartRef {
             artifact_id: ART2,
             ciphertext_sha256: [0x62; 32],
             index: 1,
             count: 2,
+            plaintext_sha256: [0x70; 32],
+            logical_metadata: b"{}".to_vec(),
         },
     ]
 }
@@ -836,12 +840,16 @@ fn parts_v2() -> [BatchPartRef; 2] {
             ciphertext_sha256: [0x63; 32],
             index: 0,
             count: 2,
+            plaintext_sha256: [0x70; 32],
+            logical_metadata: b"{}".to_vec(),
         },
         BatchPartRef {
             artifact_id: ART4,
             ciphertext_sha256: [0x64; 32],
             index: 1,
             count: 2,
+            plaintext_sha256: [0x70; 32],
+            logical_metadata: b"{}".to_vec(),
         },
     ]
 }
@@ -924,6 +932,8 @@ fn a_record_id_reused_by_a_batch_that_is_not_live_ends_the_same_on_both_replicas
         ciphertext_sha256: [0x63; 32],
         index: 0,
         count: 1,
+        plaintext_sha256: [0x70; 32],
+        logical_metadata: b"{}".to_vec(),
     }];
     let state = |vault: &Vault| class_one_state(&vault.worker.read_connection().unwrap());
     let (tailing_before, bootstrapped_before) = (state(&tailing), state(&bootstrapped));

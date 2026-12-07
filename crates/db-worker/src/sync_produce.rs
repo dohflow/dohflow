@@ -54,7 +54,7 @@ use vault_crypto::sync_envelope::EpochKey;
 
 use crate::attachments::crypto_fields;
 use crate::sync_artifacts::{
-    self, ArtifactKind as MappedKind, Descriptor, Mapping, MappingError, StoredMapping,
+    self, ArtifactKind as MappedKind, Descriptor, Mapping, MappingError, Origin, StoredMapping,
 };
 use crate::sync_materialize::{load_batch, load_records, load_runs, MaterializeError};
 use crate::{DbError, DbWorker, WorkerState};
@@ -211,8 +211,8 @@ pub(crate) fn closure_sources_in(
     })
 }
 
-/// The descriptor-bearing mappings of one logical object: what this device itself sealed (a
-/// receiver's row has no descriptor and is never re-sealed from).
+/// The mappings of one logical object that THIS device sealed (origin `produced`): the only rows it
+/// ever re-seals from. A received row carries a descriptor too, so presence of one says nothing.
 fn sealed_by_this_device(
     conn: &rusqlite::Connection,
     key: &EpochKey,
@@ -222,9 +222,26 @@ fn sealed_by_this_device(
     Ok(
         sync_artifacts::lookup_logical(conn, key.key_epoch(), attachment, logical_id)?
             .into_iter()
-            .filter(|stored| stored.descriptor.is_some())
+            .filter(|stored| stored.origin == Origin::Produced)
             .collect(),
     )
+}
+
+/// An attachment's logical metadata as canonical JSON, keys ascending (C.9): its id, and its media
+/// type if it has one. The one place that writes it: a first seal and a cutover's local-copy check
+/// both build it here.
+pub(crate) fn attachment_logical_metadata(
+    attachment_id: &[u8; 16],
+    mime_type: Option<&str>,
+) -> Result<String, ProduceError> {
+    let id = uuid::Uuid::from_bytes(*attachment_id).hyphenated();
+    Ok(match mime_type {
+        Some(mime) => format!(
+            r#"{{"attachment_id":"{id}","mime_type":{}}}"#,
+            serde_json::to_string(mime).map_err(|_| ProduceError::BadMetadata)?
+        ),
+        None => format!(r#"{{"attachment_id":"{id}"}}"#),
+    })
 }
 
 impl DbWorker {
@@ -391,19 +408,7 @@ impl DbWorker {
             (None, None)
         } else {
             let raw = vault_crypto::raw_of_hex(&storage_id).ok_or(ProduceError::BadStorageId)?;
-            // Canonical JSON, keys ascending (C.9): the attachment's id, and its media type if it
-            // has one.
-            let metadata = match &mime_type {
-                Some(mime) => format!(
-                    r#"{{"attachment_id":"{}","mime_type":{}}}"#,
-                    uuid::Uuid::from_bytes(*attachment_id).hyphenated(),
-                    serde_json::to_string(mime).map_err(|_| ProduceError::BadMetadata)?
-                ),
-                None => format!(
-                    r#"{{"attachment_id":"{}"}}"#,
-                    uuid::Uuid::from_bytes(*attachment_id).hyphenated()
-                ),
-            };
+            let metadata = attachment_logical_metadata(attachment_id, mime_type.as_deref())?;
             (
                 Some(first_attachment_artifact_id(key, &raw, attachment_id)),
                 Some(metadata),
@@ -435,18 +440,50 @@ impl DbWorker {
         item: &ToSeal<'_>,
         put: PutSealed<'_>,
     ) -> Result<ProducedArtifact, ProduceError> {
-        let earlier = item.stored.and_then(|held| {
-            held.descriptor
-                .as_ref()
-                .map(|descriptor| (held, descriptor))
-        });
-        let (id, metadata, fixity) = match earlier {
-            Some((held, descriptor)) => (
+        let earlier = item
+            .stored
+            .filter(|held| held.origin == Origin::Produced)
+            .and_then(|held| {
+                held.descriptor
+                    .as_ref()
+                    .map(|descriptor| (held, descriptor))
+            });
+        // A first seal at an address where a RECEIVED row already holds a digest is judged against
+        // that digest, from the row's STORED metadata and never the live rows': a different
+        // plaintext there would be published keystream reuse under a zero nonce (C.9). Only the batch
+        // path can reach this (an attachment mapped to a received row is refused earlier), so this is
+        // defense in depth.
+        let received = match earlier {
+            Some(_) => None,
+            None => {
+                let first = item.first_id.ok_or(ProduceError::AttachmentNotFound)?;
+                let conn = self
+                    .read_connection()
+                    .map_err(|e| ProduceError::Rows(e.into()))?;
+                sync_artifacts::lookup(&conn, key.key_epoch(), first.as_bytes())?
+                    .filter(|held| held.origin == Origin::Received)
+            }
+        };
+        let (id, metadata, fixity) = match (earlier, received.as_ref()) {
+            (Some((held, descriptor)), _) => (
                 ArtifactId::from_derived(held.mapping.artifact_id),
                 descriptor.logical_metadata.as_slice(),
                 Fixity::Expected(descriptor.transport_plaintext_sha256),
             ),
-            None => (
+            (None, Some(held)) => {
+                let id = ArtifactId::from_derived(held.mapping.artifact_id);
+                // A received row with no digest cannot prove it holds this plaintext: refuse.
+                let descriptor = held
+                    .descriptor
+                    .as_ref()
+                    .ok_or(ProduceError::ArtifactDescriptorChanged(id))?;
+                (
+                    id,
+                    descriptor.logical_metadata.as_slice(),
+                    Fixity::Expected(descriptor.transport_plaintext_sha256),
+                )
+            }
+            (None, None) => (
                 item.first_id.ok_or(ProduceError::AttachmentNotFound)?,
                 item.metadata.ok_or(ProduceError::AttachmentNotFound)?,
                 Fixity::First,

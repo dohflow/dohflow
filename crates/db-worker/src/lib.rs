@@ -103,6 +103,8 @@ mod staged_import;
 pub mod sync_artifacts;
 pub mod sync_bootstrap;
 pub mod sync_bootstrap_artifacts;
+pub mod sync_cutover_closure;
+pub mod sync_cutover_source;
 pub mod sync_enable;
 pub mod sync_genesis;
 pub mod sync_genesis_gap;
@@ -1955,6 +1957,9 @@ pub struct DbWorker {
     runner_gate: Mutex<()>,
     /// Serializes base image captures (personal-cfo-bxsbz.3): one at a time owns the temp file.
     base_gate: Mutex<()>,
+    /// Serializes cutover exports (personal-cfo-1cltt.6): one at a time owns the scratch vault, and a
+    /// key rotation takes the gate to remove a scratch before it re-encrypts the Sync images.
+    cutover_gate: Mutex<()>,
     path: PathBuf,
     key: KeyMaterial,
     /// Held for the worker's lifetime so the OS releases vault ownership on a
@@ -2210,6 +2215,7 @@ impl DbWorker {
             }),
             runner_gate: Mutex::new(()),
             base_gate: Mutex::new(()),
+            cutover_gate: Mutex::new(()),
             path,
             key,
             _runner_lock: runner_lock,
