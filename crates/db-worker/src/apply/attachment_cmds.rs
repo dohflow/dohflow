@@ -104,7 +104,8 @@ pub(crate) fn apply_create(
 }
 
 /// What happens to the staging a Create consumed (see the module doc): kept as an applied
-/// `attachment_staging` row on an armed vault, deleted otherwise; the peer's `sync_artifacts`
+/// `attachment_staging` row where [`keeps_applied_staging`] says so (armed, or a live genesis), deleted
+/// otherwise; the peer's `sync_artifacts`
 /// staging is always cleared (on an armed vault it moved into `attachment_staging`).
 ///
 /// Also run after the overlay for a pulled Create (`rebase/effects.rs`), so it is idempotent.
@@ -113,7 +114,7 @@ pub(crate) fn settle_staging(
     id: AttachmentId,
     staged: &StagedAttachment,
 ) -> Result<(), DbError> {
-    if is_armed(tx)? {
+    if keeps_applied_staging(tx)? {
         attachments::retain_applied_staging(tx, id, staged)?;
     } else {
         attachments::delete_staging(tx, id)?;
@@ -134,6 +135,31 @@ pub(crate) fn settle_after_overlay(tx: &Connection, id: AttachmentId) -> Result<
         settle_staging(tx, id, &staged)?;
     }
     Ok(())
+}
+
+/// Whether the staging of an applied Create is kept, because something can still replay the Create or
+/// seal its artifact: the vault is armed (a `sync_base` row), **or** a genesis is persisted and not
+/// terminal (`sync_genesis` in `Persisted`, `Installed` or `Published`). In that window the vault is
+/// not armed, yet a Create taken in it is a command of the genesis gap, which arming replays on a
+/// scratch copy of the genesis and the producer seals after arming; both read the staging, and
+/// nothing else keeps those fields (ADR 0074 Addendum L). A vault with neither deletes the staging at
+/// apply. A terminal genesis state (`VaultKnown`, `GenesisResumeLost`) clears the rows it kept
+/// (`sync_genesis::advance`).
+pub(crate) fn keeps_applied_staging(conn: &Connection) -> Result<bool, DbError> {
+    if is_armed(conn)? {
+        return Ok(true);
+    }
+    let state: Option<String> = conn
+        .query_row(
+            "SELECT state FROM sync_genesis WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(matches!(
+        state.as_deref(),
+        Some("Persisted" | "Installed" | "Published")
+    ))
 }
 
 /// Whether Sync is enabled on this vault: a `sync_base` row exists (`sync_state::applied_base_seq`).

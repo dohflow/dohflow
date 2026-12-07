@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use artifacts::{key_of, opened, publish_attachment, FakeService};
 use common::{meta, plant_transaction};
 use core_ledger::AttachmentId;
+use db_worker::sync_genesis;
 use db_worker::{verify_rekeyed_copy, DbError, DbWorker, WriteCommand};
 use rusqlite::Connection;
 use vault_crypto::{derive_kek, generate_dek, generate_salt, unwrap_dek, wrap_dek, Dek, Profile};
@@ -581,4 +582,79 @@ fn an_import_of_bytes_only_the_base_image_names_reuses_its_key_material() {
         "the base image's row is the holder: its key material, not a new one"
     );
     assert_eq!(vault.worker.read_attachment_bytes(second).unwrap(), PDF);
+}
+
+/// Where a vault keeps the staging of an applied Create is decided by what can still use it: an armed
+/// vault (a `sync_base` row) or a genesis that is persisted and not terminal. A vault with neither, or
+/// whose genesis ended without arming, deletes it at apply.
+#[test]
+fn the_staging_is_kept_while_a_genesis_is_live_and_deleted_otherwise() {
+    for (state, kept) in [
+        (None, false),
+        (Some("Persisted"), true),
+        (Some("Installed"), true),
+        (Some("Published"), true),
+        (Some("VaultKnown"), false),
+        (Some("GenesisResumeLost"), false),
+    ] {
+        let vault = Vault::new();
+        if let Some(state) = state {
+            insert_genesis(&vault, state);
+        }
+        let transaction = plant_transaction(&vault.worker);
+        vault
+            .worker
+            .attach_document(PDF, None, None, "transaction", transaction)
+            .unwrap();
+        assert_eq!(
+            vault.staging(),
+            if kept { vec![1] } else { vec![] },
+            "genesis state {state:?}"
+        );
+        assert_eq!(vault.count("SELECT COUNT(*) FROM attachments"), 1);
+    }
+}
+
+/// A genesis that ends without the vault arming (the service already knows the vault, or holds a
+/// snapshot this device can no longer send) leaves nothing that can replay a Create or seal its
+/// artifact: the staging kept for the gap goes with the state, in the same transaction.
+#[test]
+fn a_genesis_that_ends_terminal_clears_the_staging_it_kept() {
+    for terminal in [
+        sync_genesis::GenesisState::VaultKnown,
+        sync_genesis::GenesisState::GenesisResumeLost,
+    ] {
+        let vault = Vault::new();
+        insert_genesis(&vault, "Installed");
+        let transaction = plant_transaction(&vault.worker);
+        vault
+            .worker
+            .attach_document(PDF, None, None, "transaction", transaction)
+            .unwrap();
+        assert_eq!(vault.staging(), vec![1], "kept under a live genesis");
+
+        vault
+            .worker
+            .write_sync_state(|tx| sync_genesis::advance(tx, terminal, "2026-12-07T00:00:00Z"))
+            .unwrap();
+        assert!(vault.staging().is_empty(), "{terminal:?} clears the rows");
+        assert_eq!(
+            vault.count("SELECT COUNT(*) FROM attachments"),
+            1,
+            "the attachment row itself is untouched"
+        );
+    }
+}
+
+/// A `sync_genesis` row in `state`, with records the staging rule never reads.
+fn insert_genesis(vault: &Vault, state: &str) {
+    vault
+        .conn()
+        .execute(
+            "INSERT INTO sync_genesis
+               (singleton, vault_id, membership_record, epoch_record, state, persisted_at, updated_at)
+             VALUES (1, randomblob(16), x'01', x'01', ?1, 'now', 'now')",
+            [state],
+        )
+        .unwrap();
 }
