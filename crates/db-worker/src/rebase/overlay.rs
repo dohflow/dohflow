@@ -198,6 +198,14 @@ const OVERLAID: &[Spec] = &[
         kind: Kind::Keyed,
         refs: &[],
     },
+    // The snooze and dismiss journal (personal-cfo-5ymg8.6): device-local, "preserve every row byte for
+    // byte". An entry whose item is gone matches nothing, so it has no reference to validate.
+    Spec {
+        table: "change_journal_entries",
+        filter: None,
+        kind: Kind::Keyed,
+        refs: &[],
+    },
     // The Sync device-local state of 1cltt (the counter register, the genesis, the saved snapshot
     // record) and of 0g528 (the artifact mapping, the notices): each is "preserve every row byte for
     // byte" in the manifest, so the live row replaces the base copy. A counter never goes back (a
