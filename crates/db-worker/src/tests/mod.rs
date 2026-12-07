@@ -6499,8 +6499,8 @@ fn skip_clears_a_flagged_duplicate_without_a_ledger_write() {
         )
         .unwrap();
     assert_eq!(status, "skipped");
-    // The skip is the staged row's status alone (no `skipped` decision row until
-    // personal-cfo-5ymg8.6 makes the skip a command), and the flag it answered stays on the row.
+    // The skip is the staged row's status alone (no `skipped` decision row: a skip is device-local and
+    // never ships, ADR 0073 Addendum L), and the flag it answered stays on the row.
     let (reason, decisions): (Option<String>, i64) = conn
         .query_row(
             "SELECT flag_reason, (SELECT COUNT(*) FROM dedupe_decisions WHERE decision = 'skipped')

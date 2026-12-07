@@ -356,13 +356,13 @@ const DISPOSITIONS: &[Disposition] = &[
     ),
     d(
         "SnoozeInboxItem",
-        Shape::Toggle,
-        "auto iff strict predicate and end state is equal; queue-choose if touched or opposed",
+        Shape::NeverShips,
+        "retired; a device-local soft action on a staging-backed item, decodable and never produced (Addendum O)",
     ),
     d(
         "DismissInboxItem",
-        Shape::Toggle,
-        "auto iff strict predicate and end state is equal; queue-choose if touched or opposed",
+        Shape::NeverShips,
+        "retired; a device-local soft action on a staging-backed item, decodable and never produced (Addendum O)",
     ),
     d(
         "ArchiveCategory",
@@ -638,11 +638,11 @@ fn disposition_appendix_covers_every_write_command_variant() {
     let shape_count = |shape| DISPOSITIONS.iter().filter(|row| row.shape == shape).count();
     assert_eq!(shape_count(Shape::Create), 15);
     assert_eq!(shape_count(Shape::Set), 31);
-    assert_eq!(shape_count(Shape::Toggle), 25);
+    assert_eq!(shape_count(Shape::Toggle), 23);
     assert_eq!(shape_count(Shape::BaseDependent), 13);
     assert_eq!(shape_count(Shape::TombstoneFirst), 0);
     assert_eq!(shape_count(Shape::ReshapeFirst), 3);
-    assert_eq!(shape_count(Shape::NeverShips), 2);
+    assert_eq!(shape_count(Shape::NeverShips), 4);
 
     println!("| WriteCommand variant | Shape | Default disposition |");
     println!("| --- | --- | --- |");
