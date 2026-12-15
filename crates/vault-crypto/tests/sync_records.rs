@@ -14,7 +14,9 @@ use sync_core::membership::{
 };
 use vault_crypto::sync_envelope::{aead_key, ObjectType};
 use vault_crypto::sync_keys::{epoch_key_commitment, tag_key_commitment, DeviceKeys};
-use vault_crypto::sync_records::{accept_records, create_genesis, AcceptError};
+use vault_crypto::sync_records::{
+    accept_records, create_genesis, create_key_changing, AcceptError, BuildError, RevokeTarget,
+};
 use vault_crypto::SecretBytes;
 
 fn decode(record: &[u8]) -> EpochBody {
@@ -540,4 +542,128 @@ fn no_debug_output_of_an_accepted_walk_shows_key_bytes() {
             "key bytes {byte:#04x} in hex-array form: {shown}"
         );
     }
+}
+
+// ---- the records of a key-changing epoch (personal-cfo-1cltt.6, C1) --------------------------------
+
+/// The verified state of the shared test chain (A and B authorized, C revoked, epoch 3 in force).
+fn current(c: &Chain) -> VerifiedState {
+    accept_all(c, &c.a.keys).unwrap().state
+}
+
+#[test]
+fn a_cutover_revokes_one_member_and_seals_a_fresh_key_to_the_rest() {
+    let c = chain();
+    let state = current(&c);
+    let tag = tag_secret(0x77);
+    let made = create_key_changing(
+        &state,
+        &c.a.keys,
+        Some(&RevokeTarget { device_id: c.b.id }),
+        &tag,
+        1_000,
+    )
+    .unwrap();
+    let membership = made.membership.as_ref().expect("a cutover names a revoke");
+    let epoch = decode(&made.epoch);
+    assert_eq!(epoch.reason, Reason::Cutover);
+    assert_eq!(epoch.key_epoch, 4);
+    assert_eq!(epoch.membership_head, id_of(membership));
+    assert_eq!(epoch.prev_epoch_id, Some(id_of(&c.epochs[4])));
+    let listed: Vec<_> = epoch.recipients.iter().map(|r| r.device_id).collect();
+    assert_eq!(listed, [c.a.id], "only the remaining member is listed");
+    // The sealer installs the new key by accepting its own records, and the revoked device gets
+    // nothing from them.
+    let mine = accept_records(&state, &[membership], &[&made.epoch], &c.a.keys).unwrap();
+    assert_eq!(mine.installs.len(), 1);
+    assert_eq!(mine.installs[0].epoch_key.key_epoch(), 4);
+    let theirs = accept_records(&state, &[membership], &[&made.epoch], &c.b.keys).unwrap();
+    assert!(theirs.installs.is_empty());
+}
+
+#[test]
+fn a_rotation_changes_no_membership_and_lists_every_member() {
+    let c = chain();
+    let state = current(&c);
+    let made = create_key_changing(&state, &c.a.keys, None, &tag_secret(0x77), 1_000).unwrap();
+    assert!(made.membership.is_none());
+    let epoch = decode(&made.epoch);
+    assert_eq!(epoch.reason, Reason::Rotation);
+    assert_eq!(epoch.key_epoch, 4);
+    assert_eq!(epoch.membership_head, id_of(&c.memberships[3]));
+    let mut listed: Vec<_> = epoch.recipients.iter().map(|r| r.device_id).collect();
+    listed.sort_unstable();
+    assert_eq!(listed, [c.a.id, c.b.id]);
+    let a = accept_records(&state, &[], &[&made.epoch], &c.a.keys).unwrap();
+    let b = accept_records(&state, &[], &[&made.epoch], &c.b.keys).unwrap();
+    assert_eq!(
+        aead_key(
+            &a.installs[0].epoch_key,
+            &c.a.fingerprint(),
+            ObjectType::Envelope
+        )
+        .expose(),
+        aead_key(
+            &b.installs[0].epoch_key,
+            &c.a.fingerprint(),
+            ObjectType::Envelope
+        )
+        .expose(),
+        "both members hold the one new key"
+    );
+}
+
+#[test]
+fn every_attempt_seals_a_fresh_key_never_the_one_of_a_failed_attempt() {
+    let c = chain();
+    let state = current(&c);
+    let tag = tag_secret(0x77);
+    let first = create_key_changing(&state, &c.a.keys, None, &tag, 1_000).unwrap();
+    let second = create_key_changing(&state, &c.a.keys, None, &tag, 1_000).unwrap();
+    assert_ne!(
+        decode(&first.epoch).key_commitment_ke,
+        decode(&second.epoch).key_commitment_ke,
+        "a retry after a lost compare-and-swap commits to a new key"
+    );
+    assert_eq!(
+        decode(&first.epoch).key_commitment_s,
+        decode(&second.epoch).key_commitment_s,
+        "S is carried unchanged"
+    );
+}
+
+#[test]
+fn a_cutover_that_cannot_be_sealed_by_its_own_device_is_refused() {
+    let c = chain();
+    let state = current(&c);
+    let tag = tag_secret(0x77);
+    assert_eq!(
+        create_key_changing(
+            &state,
+            &c.a.keys,
+            Some(&RevokeTarget { device_id: c.a.id }),
+            &tag,
+            1_000
+        )
+        .unwrap_err(),
+        BuildError::SealerNotRecipient,
+        "a device that revokes itself holds no new key and cannot seal the snapshot"
+    );
+    assert_eq!(
+        create_key_changing(
+            &state,
+            &c.a.keys,
+            Some(&RevokeTarget { device_id: c.c.id }),
+            &tag,
+            1_000
+        )
+        .unwrap_err(),
+        BuildError::RevokeTargetNotMember,
+        "C is already revoked"
+    );
+    assert_eq!(
+        create_key_changing(&state, &dev(0xee).keys, None, &tag, 1_000).unwrap_err(),
+        BuildError::SealerNotRecipient,
+        "a stranger is not a member"
+    );
 }
