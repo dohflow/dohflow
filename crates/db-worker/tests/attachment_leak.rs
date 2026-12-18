@@ -5,12 +5,13 @@
 //! never appear at rest (the SQLCipher DB, the ciphertext blobs, the envelope) or
 //! in the OS temp dir — including after a simulated crash (an unclean drop).
 
+mod common;
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use db_worker::DbWorker;
-use uuid::Uuid;
 use vault_crypto::generate_dek;
 
 /// A canary embedded in each plaintext document; it must never appear at rest.
@@ -71,10 +72,10 @@ fn count_files(dir: &Path) -> usize {
 fn attachments_never_leak_plaintext_at_rest_or_in_temp() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("vault.db");
-    let entity = Uuid::from_bytes([7u8; 16]);
 
     let temp_before = temp_entries();
     let worker = DbWorker::open_with_raw_key(&db_path, generate_dek().unwrap()).unwrap();
+    let entity = common::plant_transaction(&worker);
 
     let pdf = planted_pdf();
     let png = planted_png();
@@ -147,13 +148,15 @@ fn crypto_shred_on_last_unlink_makes_bytes_unrecoverable() {
     let db_path = dir.path().join("vault.db");
     let worker = DbWorker::open_with_raw_key(&db_path, generate_dek().unwrap()).unwrap();
     let blobs = dir.path().join("blobs");
-    let txn = Uuid::from_bytes([1u8; 16]);
-    let bill = Uuid::from_bytes([2u8; 16]);
+    let txn = common::plant_transaction(&worker);
+    let other_txn = common::plant_transaction(&worker);
 
     let bytes = planted_pdf();
     let id = worker.import_attachment(&bytes, None, None).unwrap();
     worker.link_attachment(id, "transaction", txn).unwrap();
-    worker.link_attachment(id, "bill", bill).unwrap();
+    worker
+        .link_attachment(id, "transaction", other_txn)
+        .unwrap();
     assert_eq!(count_files(&blobs), 1);
 
     // One of two links removed: still referenced — blob survives, bytes readable.
@@ -163,7 +166,9 @@ fn crypto_shred_on_last_unlink_makes_bytes_unrecoverable() {
 
     // Last link removed: crypto-shred — the row (and the only wrapped key) is
     // deleted, the blob is unlinked, and the bytes are unrecoverable.
-    worker.unlink_attachment(id, "bill", bill).unwrap();
+    worker
+        .unlink_attachment(id, "transaction", other_txn)
+        .unwrap();
     assert_eq!(
         count_files(&blobs),
         0,

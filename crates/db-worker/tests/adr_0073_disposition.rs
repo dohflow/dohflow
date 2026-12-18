@@ -502,6 +502,21 @@ const DISPOSITIONS: &[Disposition] = &[
         Shape::BaseDependent,
         "auto after re-evaluation; apply checks every condition against the base and an identity on an active transaction is not touched (Addendum M)",
     ),
+    d(
+        "CreateAttachment",
+        Shape::Create,
+        "auto: a row with this id and the same fields is a redelivery and a no-op, other fields are `PayloadInvalid`, and bytes this device has not received yet are an infrastructure retry that never queues (Addendum P)",
+    ),
+    d(
+        "LinkAttachment",
+        Shape::Set,
+        "auto; set-like, a link already there is a no-op; `ReferenceMissing` (queue-edit) when the attachment or the entity is gone (Addendum P)",
+    ),
+    d(
+        "UnlinkAttachment",
+        Shape::Toggle,
+        "auto; removes the link and the attachment with its last link, and a link that is not there is a no-op (Addendum P)",
+    ),
 ];
 
 const fn d(variant: &'static str, shape: Shape, outcome: &'static str) -> Disposition {
@@ -608,7 +623,7 @@ fn disposition_appendix_covers_every_write_command_variant() {
     let variants = write_command_variants();
     assert_eq!(
         variants.len(),
-        89,
+        92,
         "the ADR count must track the current enum"
     );
     assert_eq!(
@@ -636,9 +651,9 @@ fn disposition_appendix_covers_every_write_command_variant() {
     }
 
     let shape_count = |shape| DISPOSITIONS.iter().filter(|row| row.shape == shape).count();
-    assert_eq!(shape_count(Shape::Create), 15);
-    assert_eq!(shape_count(Shape::Set), 31);
-    assert_eq!(shape_count(Shape::Toggle), 23);
+    assert_eq!(shape_count(Shape::Create), 16);
+    assert_eq!(shape_count(Shape::Set), 32);
+    assert_eq!(shape_count(Shape::Toggle), 24);
     assert_eq!(shape_count(Shape::BaseDependent), 13);
     assert_eq!(shape_count(Shape::TombstoneFirst), 0);
     assert_eq!(shape_count(Shape::ReshapeFirst), 3);

@@ -851,6 +851,31 @@ pub fn samples() -> Vec<(&'static str, WriteCommand)> {
                 file_fingerprint: REPOINT_FINGERPRINT.to_owned(),
             },
         ),
+        (
+            "create_attachment",
+            WriteCommand::CreateAttachment {
+                attachment_id: core_ledger::AttachmentId::from_uuid(u(0xa77)),
+                original_filename: Some("receipt.pdf".to_owned()),
+                mime_type: Some("application/pdf".to_owned()),
+                size_bytes: 2048,
+            },
+        ),
+        (
+            "link_attachment",
+            WriteCommand::LinkAttachment {
+                attachment_id: core_ledger::AttachmentId::from_uuid(u(0xa77)),
+                entity_kind: "transaction".to_owned(),
+                entity_id: u(10),
+            },
+        ),
+        (
+            "unlink_attachment",
+            WriteCommand::UnlinkAttachment {
+                attachment_id: core_ledger::AttachmentId::from_uuid(u(0xa77)),
+                entity_kind: "transaction".to_owned(),
+                entity_id: u(10),
+            },
+        ),
     ]
 }
 

@@ -55,6 +55,9 @@ const FIELD_TARGET: &[(&str, &str)] = &[
         "CommitImportedTransaction.authorization.question_id",
         "import_dispositions",
     ),
+    // The attachable entities of `apply/attachment_cmds.rs` `ATTACHABLE`: today only a transaction.
+    ("LinkAttachment.entity_id", "ledger_transactions"),
+    ("UnlinkAttachment.entity_id", "ledger_transactions"),
     ("ConfirmRestore.question_id", "import_dispositions"),
     ("DismissRestore.question_id", "import_dispositions"),
     ("ClaimImportAnyway.question_id", "import_dispositions"),

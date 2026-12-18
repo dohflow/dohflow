@@ -433,7 +433,11 @@ pub fn replay_and_prove_with(
     expected_high_water: u64,
     between: &mut dyn FnMut(),
 ) -> Result<Vec<Vec<u8>>, GapError> {
-    let scratch = live.scratch_from_image(image, 0, scratch_path)?;
+    let mut scratch = live.scratch_from_image(image, 0, scratch_path)?;
+    // The genesis image holds no staging of the gap's attachments: carry the live vault's, keyed byte
+    // for byte, before the first gap command applies, so a `CreateAttachment` finds its fields
+    // (`personal-cfo-5ymg8.6`). The live vault is only read.
+    scratch.carry_attachment_staging()?;
     let worker = scratch.worker();
     let mut keys = Vec::with_capacity(gap.len());
     for command in gap {

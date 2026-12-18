@@ -780,7 +780,9 @@ mod tests {
         apply(&mut conn, MIGRATIONS).unwrap();
         let (rows, flagged) = (decisions(&conn), flags(&conn));
 
-        assert_eq!(migrate_down(&mut conn, 77).unwrap(), 2);
+        // 80 (the attachment staging), 79 (the cutover attempt's artifacts) and 78 (this reshape)
+        // revert together.
+        assert_eq!(migrate_down(&mut conn, 77).unwrap(), 3);
         // The old shape: a flag is a decision again (its id is the staged row's), and a committed
         // row names the staged row that committed its transaction.
         let (staged_flagged, with_staged): (i64, i64) = conn

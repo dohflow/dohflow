@@ -3067,6 +3067,46 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         rebuilds_read_models: false,
         foreign_keys_off: false,
     },
+    // Version 80 (personal-cfo-5ymg8.6, slice B; provisional: renumbered if another migration lands
+    // first): `attachment_staging`, the ORIGIN's local copy of an attachment's crypto fields, keyed
+    // by the attachment id. It is class 3: never replicated, exported or snapshotted. The attach
+    // commands make an attachment's row (`attachments`, class 1) a product of `apply`, which reads
+    // the receiver-local fields (storage id, wrapped content key, nonces, algorithm) from a staging
+    // row, the same fields `sync_artifacts.staged_*` holds for a peer's attachment; this table is
+    // where the origin puts them, because an unarmed vault has no epoch and an armed origin's
+    // artifact address is only recorded at its first seal (a `sync_artifacts` row cannot serve it).
+    // `create_applied` records that the attach's `CreateAttachment` has applied: on a vault with a
+    // base image the row is then RETAINED (it keeps the wrapped key and pins the blob) until the
+    // base image passes the Create, so a rebase, a push and a pulled re-apply over a lagging base all
+    // still find the material even after the attachment was removed; a vault without a base image
+    // deletes the row in the transaction that applies the Create. While it exists it is
+    // re-wrapped and re-addressed by a key rotation, like an `attachments` row (ADR 0083).
+    //
+    // The migration creates a table and writes no row, so it is not a class-1 backfill and has no
+    // armed-vault refusal (N5: nothing to refuse; it is deliberately absent from
+    // `CLASS_1_WRITING_MIGRATIONS`).
+    Migration {
+        version: 80,
+        name: "attachment_staging",
+        up: "CREATE TABLE attachment_staging (
+                 attachment_id         BLOB    PRIMARY KEY CHECK (length(attachment_id) = 16),
+                 storage_id            TEXT    NOT NULL,
+                 wrapped_content_key   BLOB    NOT NULL,
+                 content_key_nonce     BLOB    NOT NULL,
+                 content_nonce         BLOB    NOT NULL,
+                 content_alg           TEXT    NOT NULL,
+                 plaintext_size        INTEGER NOT NULL CHECK (plaintext_size >= 0),
+                 mime_type             TEXT,
+                 create_applied        INTEGER NOT NULL DEFAULT 0 CHECK (create_applied IN (0, 1))
+             );
+             CREATE INDEX idx_attachment_staging_storage ON attachment_staging (storage_id);",
+        down: Some(
+            "DROP INDEX idx_attachment_staging_storage;
+             DROP TABLE attachment_staging;",
+        ),
+        rebuilds_read_models: false,
+        foreign_keys_off: false,
+    },
 ];
 
 /// The migrations that write class-1 rows outside a command (a backfill): `(version, what it writes)`.
@@ -4683,10 +4723,11 @@ mod tests {
         );
         assert!(origin.is_ok(), "an unchanged cursor is not a move back");
 
-        // 70 to 79 (`sync_artifacts`, `sync_notices`, the outbox rebuild, the genesis identity, the
+        // 70 to 80 (`sync_artifacts`, `sync_notices`, the outbox rebuild, the genesis identity, the
         // artifact descriptor, the live closure, shared blobs, import identities, the dedupe
-        // decisions' new shape, the cutover attempt's artifacts) sit above 69: stepping to 68 reverts all eleven.
-        assert_eq!(migrate_down(&mut conn, 68).unwrap(), 11);
+        // decisions' new shape, the cutover attempt's artifacts, the attachment staging) sit above
+        // 69: stepping to 68 reverts all twelve.
+        assert_eq!(migrate_down(&mut conn, 68).unwrap(), 12);
         assert!(
             objects(&conn).is_empty(),
             "down drops both tables and every trigger"
@@ -4725,10 +4766,11 @@ mod tests {
                 "sync_artifacts"
             ]
         );
-        // 71 to 78 (`sync_notices`, the outbox rebuild, the genesis identity, the artifact
+        // 71 to 80 (`sync_notices`, the outbox rebuild, the genesis identity, the artifact
         // descriptor, the live closure, shared blobs, import identities, the dedupe decisions' new
-        // shape) sit above 70: stepping to 69 reverts all nine.
-        assert_eq!(migrate_down(&mut conn, 69).unwrap(), 10);
+        // shape, the cutover attempt's artifacts, the attachment staging) sit above 70: stepping to
+        // 69 reverts all eleven.
+        assert_eq!(migrate_down(&mut conn, 69).unwrap(), 11);
         assert!(objects(&conn).is_empty());
         apply(&mut conn, MIGRATIONS).unwrap();
         let rows: i64 = conn
@@ -4854,10 +4896,11 @@ mod tests {
         assert!(insert("something_else", 16, 3).is_err());
         assert!(insert("import_discarded", 15, 3).is_err());
         assert!(insert("import_discarded", 16, -1).is_err());
-        // 72 to 78 (the outbox rebuild, the genesis identity, the artifact descriptor, the live
-        // closure, shared blobs, import identities, the dedupe decisions' new shape) sit above 71:
-        // stepping to 70 reverts all eight.
-        assert_eq!(migrate_down(&mut conn, 70).unwrap(), 9);
+        // 72 to 80 (the outbox rebuild, the genesis identity, the artifact descriptor, the live
+        // closure, shared blobs, import identities, the dedupe decisions' new shape, the cutover
+        // attempt's artifacts, the attachment staging) sit above 71: stepping to 70 reverts all
+        // ten.
+        assert_eq!(migrate_down(&mut conn, 70).unwrap(), 10);
         let left: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%sync_notices%'",
@@ -4935,9 +4978,10 @@ mod tests {
         outbox_insert(&conn, 1, "Bound", "zeroblob(1)", "6", "zeroblob(2)").unwrap();
         outbox_insert(&conn, 2, "Pending", "NULL", "NULL", "NULL").unwrap();
 
-        // 73 to 78 (the genesis identity, the artifact descriptor, the live closure, shared blobs,
-        // import identities, the dedupe decisions' new shape) sit above 72: step past them first.
-        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 7);
+        // 73 to 80 (the genesis identity, the artifact descriptor, the live closure, shared blobs,
+        // import identities, the dedupe decisions' new shape, the cutover attempt's artifacts, the
+        // attachment staging) sit above 72: step past them first.
+        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 8);
         assert_eq!(migrate_down(&mut conn, 71).unwrap(), 1);
 
         let rows: i64 = conn
@@ -4986,7 +5030,7 @@ mod tests {
         outbox_insert(&conn, 1, "Bound", "zeroblob(1)", "6", "NULL").unwrap();
         outbox_insert(&conn, 2, "Pending", "NULL", "NULL", "NULL").unwrap();
 
-        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 7);
+        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 8);
         assert!(migrate_down(&mut conn, 71).is_err());
 
         let applied: i64 = conn
@@ -5088,9 +5132,10 @@ mod tests {
         )
         .is_ok());
 
-        // 75 to 78 (the live closure, shared blobs, import identities, the dedupe decisions' new
-        // shape) sit above 74: stepping to 73 reverts all five.
-        assert_eq!(migrate_down(&mut conn, 73).unwrap(), 6);
+        // 75 to 80 (the live closure, shared blobs, import identities, the dedupe decisions' new
+        // shape, the cutover attempt's artifacts, the attachment staging) sit above 74: stepping to
+        // 73 reverts all seven.
+        assert_eq!(migrate_down(&mut conn, 73).unwrap(), 7);
         let columns: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sync_artifacts')
@@ -5186,7 +5231,7 @@ mod tests {
     fn v76_lets_rows_share_a_blob_and_carries_every_row_over() {
         let mut conn = Connection::open_in_memory().unwrap();
         // Up to 75: the unique constraint is still there.
-        apply(&mut conn, &MIGRATIONS[..MIGRATIONS.len() - 4]).unwrap();
+        apply(&mut conn, &MIGRATIONS[..75]).unwrap();
         let attach = |conn: &Connection, id: u8, sid: &str| {
             conn.execute(
                 "INSERT INTO attachments (id, storage_id, wrapped_content_key, content_key_nonce,
@@ -5306,7 +5351,7 @@ mod tests {
             .unwrap();
         assert_eq!(leftover, 0, "the refusal leaves no temporary table");
         conn.execute("DELETE FROM sync_artifacts", []).unwrap();
-        // The refused attempts stepped 78 and 77 down first, so only 76 is left to revert.
+        // The refused attempts stepped 80, 79, 78 and 77 down first, so only 76 is left to revert.
         assert_eq!(migrate_down(&mut conn, 75).unwrap(), 1);
         assert_eq!(count(&conn), 1);
         let duplicate = conn.execute(
@@ -5417,7 +5462,7 @@ mod tests {
             .unwrap();
         assert_eq!(index, 1);
 
-        assert_eq!(migrate_down(&mut conn, 74).unwrap(), 5);
+        assert_eq!(migrate_down(&mut conn, 74).unwrap(), 6);
         let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'sync_live_closure%'",
@@ -5611,5 +5656,191 @@ mod tests {
         conn.execute_batch("UPDATE household_members SET deleted_at = 't'")
             .unwrap();
         conn.execute(insert, []).unwrap();
+    }
+
+    /// Every table's rows (the tracker aside), each table in a stable order, to compare a vault
+    /// before and after a migration.
+    fn all_rows(
+        conn: &Connection,
+    ) -> std::collections::BTreeMap<String, Vec<Vec<rusqlite::types::Value>>> {
+        let tables: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master
+                  WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations'
+                  ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        tables
+            .into_iter()
+            .map(|table| {
+                let mut stmt = conn.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+                let width = stmt.column_count();
+                let mut rows: Vec<Vec<rusqlite::types::Value>> = stmt
+                    .query_map([], |r| (0..width).map(|i| r.get(i)).collect())
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                rows.sort_by_key(|row| format!("{row:?}"));
+                (table, rows)
+            })
+            .collect()
+    }
+
+    /// Every schema object (`type`, `name`), including the automatic indexes.
+    fn schema_objects(conn: &Connection) -> std::collections::BTreeSet<(String, String)> {
+        conn.prepare("SELECT type, name FROM sqlite_master")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// A vault at the SHIPPED schema 79 (`sync_cutover_artifacts`) with synthetic rows in every table
+    /// version 80 sits next to: attachments (two share a blob) with links, `sync_artifacts` rows of
+    /// every origin, and a cutover attempt's row of each kind.
+    fn seed_the_shipped_79_vault(conn: &Connection) {
+        conn.execute_batch(
+            "INSERT INTO attachments (id, storage_id, wrapped_content_key, content_key_nonce,
+                 content_nonce, content_alg, plaintext_size, mime_type, original_filename,
+                 ref_count, created_at)
+             VALUES (x'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', 'blob-one', x'aa', x'01', x'02',
+                     'AES-256-GCM', 5, 'text/plain', 'one.txt', 1, 't'),
+                    (x'a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2', 'blob-shared', x'ab', x'03', x'04',
+                     'AES-256-GCM', 6, NULL, NULL, 1, 't'),
+                    (x'a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3', 'blob-shared', x'ac', x'05', x'06',
+                     'AES-256-GCM', 7, 'image/png', 'three.png', 0, 't');
+             INSERT INTO attachment_links (attachment_id, entity_kind, entity_id, created_at)
+             VALUES (x'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', 'transaction',
+                     x'e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1', 't'),
+                    (x'a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2', 'transaction',
+                     x'e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2', 't');
+             -- Produced here, with its descriptor.
+             INSERT INTO sync_artifacts
+                 (key_epoch, sync_artifact_id, ciphertext_sha256, kind, logical_id,
+                  transport_plaintext_sha256, logical_metadata, origin)
+             VALUES (1, x'0000000000000000000000000000000000000000000000000000000000000001', zeroblob(32), 1, x'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1',
+                     zeroblob(32), x'01', 'produced');
+             -- Received, with the descriptor the receiver now stores, and its staged crypto fields.
+             INSERT INTO sync_artifacts
+                 (key_epoch, sync_artifact_id, ciphertext_sha256, kind, logical_id,
+                  transport_plaintext_sha256, logical_metadata, origin,
+                  staged_storage_id, staged_wrapped_content_key, staged_content_key_nonce,
+                  staged_content_nonce, staged_content_alg, staged_plaintext_size)
+             VALUES (1, x'0000000000000000000000000000000000000000000000000000000000000002', zeroblob(32), 1, x'b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2',
+                     zeroblob(32), x'02', 'received',
+                     'blob-staged', x'ad', x'07', x'08', 'AES-256-GCM', 8);
+             -- Received before the receiver stored a descriptor: none, and nothing staged.
+             INSERT INTO sync_artifacts
+                 (key_epoch, sync_artifact_id, ciphertext_sha256, kind, logical_id)
+             VALUES (1, x'0000000000000000000000000000000000000000000000000000000000000003', zeroblob(32), 1, x'c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3');
+             -- One cutover attempt's row of each kind: an attachment and a batch part.
+             INSERT INTO sync_cutover_artifacts
+                 (attempt_commitment, key_epoch, sync_artifact_id, ciphertext_sha256, kind,
+                  logical_id, part_index, part_count, transport_plaintext_sha256, logical_metadata,
+                  receipt_at)
+             VALUES (x'000000000000000000000000000000000000000000000000000000000000000f', 2, x'0000000000000000000000000000000000000000000000000000000000000011', zeroblob(32), 1,
+                     x'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', NULL, NULL, zeroblob(32), x'01', NULL),
+                    (x'000000000000000000000000000000000000000000000000000000000000000f', 2, x'0000000000000000000000000000000000000000000000000000000000000012', zeroblob(32), 2,
+                     x'd4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4', 0, 2, zeroblob(32), x'02', 't');",
+        )
+        .unwrap();
+    }
+
+    /// Version 80 is the attachment staging, which sits ABOVE the shipped 79 (`sync_cutover_artifacts`).
+    /// It creates one empty table and its index and touches nothing else: every row of a vault at 79
+    /// (the `origin` values too) is as it was, armed or not, and it writes no row, so it has no
+    /// armed-vault refusal. Down returns the vault to exactly its 79 state, and up applies again.
+    #[test]
+    fn v80_adds_the_attachment_staging_table_and_leaves_a_shipped_79_vault_as_it_was() {
+        for (base, genesis) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            super::run_migrations_to(&mut conn, 79).unwrap();
+            seed_the_shipped_79_vault(&conn);
+            if base {
+                conn.execute(
+                    "INSERT INTO sync_base (singleton, base_seq, base_digest, state, updated_at)
+                     VALUES (1, 5, zeroblob(32), 'Ready', 't')",
+                    [],
+                )
+                .unwrap();
+            }
+            if genesis {
+                conn.execute(
+                    "INSERT INTO sync_genesis (singleton, vault_id, membership_record, epoch_record,
+                                               state, persisted_at, updated_at)
+                     VALUES (1, zeroblob(16), x'01', x'02', 'Published', 't', 't')",
+                    [],
+                )
+                .unwrap();
+            }
+            let label = format!("sync_base {base}, sync_genesis {genesis}");
+            let (rows_at_79, objects_at_79) = (all_rows(&conn), schema_objects(&conn));
+            assert_eq!(user_version(&conn), 79, "{label}");
+            let origins: Vec<String> = conn
+                .prepare("SELECT origin FROM sync_artifacts ORDER BY sync_artifact_id")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(origins, ["produced", "received", "received"], "{label}");
+
+            assert_eq!(apply(&mut conn, &MIGRATIONS[79..80]).unwrap(), 1, "{label}");
+            assert_eq!(user_version(&conn), 80, "{label}");
+            let tracker: (i64, String) = conn
+                .query_row(
+                    "SELECT version, name FROM schema_migrations ORDER BY version DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(tracker, (80, "attachment_staging".to_owned()), "{label}");
+
+            let mut rows_at_80 = all_rows(&conn);
+            assert_eq!(
+                rows_at_80.remove("attachment_staging"),
+                Some(Vec::new()),
+                "{label}: the new table is empty"
+            );
+            assert_eq!(
+                rows_at_80, rows_at_79,
+                "{label}: every earlier row is as it was"
+            );
+            let objects_at_80 = schema_objects(&conn);
+            assert!(objects_at_79.is_subset(&objects_at_80), "{label}");
+            let gained: Vec<(&str, &str)> = objects_at_80
+                .difference(&objects_at_79)
+                .map(|(kind, name)| (kind.as_str(), name.as_str()))
+                .collect();
+            assert_eq!(
+                gained,
+                [
+                    ("index", "idx_attachment_staging_storage"),
+                    ("index", "sqlite_autoindex_attachment_staging_1"),
+                    ("table", "attachment_staging"),
+                ],
+                "{label}: the table, its primary-key index and its storage index, nothing else"
+            );
+            assert_eq!(
+                super::first_row_writing_migration_after(79),
+                None,
+                "{label}"
+            );
+
+            assert_eq!(migrate_down(&mut conn, 79).unwrap(), 1, "{label}");
+            assert_eq!(user_version(&conn), 79, "{label}");
+            assert_eq!(schema_objects(&conn), objects_at_79, "{label}: down");
+            assert_eq!(all_rows(&conn), rows_at_79, "{label}: down keeps every row");
+            assert_eq!(
+                apply(&mut conn, &MIGRATIONS[79..80]).unwrap(),
+                1,
+                "{label}: and up again"
+            );
+        }
     }
 }

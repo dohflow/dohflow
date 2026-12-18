@@ -2966,6 +2966,12 @@ impl From<DbError> for KernelError {
                 KernelError::Persistence("operation requires an unlocked raw vault key".into())
             }
             DbError::AttachmentNotFound => KernelError::Validation("attachment not found".into()),
+            // The attachment's bytes are not on this device yet (a peer's file still arriving).
+            // Infrastructure-side: the sync pipeline retries it; a person's own attach never
+            // reaches it because the bytes are staged first. Generic text, no key or path.
+            DbError::ArtifactMissing => KernelError::Persistence(
+                "an attachment's file has not arrived on this device yet".into(),
+            ),
             DbError::RekeyRefusedGenesisInFlight => KernelError::Validation(
                 "a key rotation cannot start while Sync is being enabled".into(),
             ),
@@ -4217,11 +4223,15 @@ impl Kernel {
         mime_type: Option<&str>,
         original_filename: Option<&str>,
     ) -> Result<AttachmentMeta, KernelError> {
-        let id = self
-            .worker
-            .import_attachment(bytes, mime_type, original_filename)?;
-        self.worker
-            .link_attachment(id, "transaction", transaction_id.as_uuid())?;
+        // One user action: the Create and the Link share a correlation group, so a rebase replays
+        // or queues them together (ADR 0074 Addendum L).
+        let id = self.worker.attach_document(
+            bytes,
+            mime_type,
+            original_filename,
+            "transaction",
+            transaction_id.as_uuid(),
+        )?;
         self.worker
             .attachments_for("transaction", transaction_id.as_uuid())?
             .into_iter()

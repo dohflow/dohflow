@@ -20,20 +20,20 @@
 [[site]]
 module = "attachments.rs"
 table = "attachment_links"
-class = "4"
+class = "1"
 statements = 2
-status = "pending"
+status = "bus_internal"
 bead = "personal-cfo-5ymg8.6"
-note = "Attachment link writer outside the bus."
+note = "insert_link and delete_link, called only from apply/attachment_cmds.rs (LinkAttachment and UnlinkAttachment), so a link write is inside the command's transaction and write set."
 
 [[site]]
 module = "attachments.rs"
 table = "attachments"
-class = "4"
+class = "1"
 statements = 3
-status = "pending"
+status = "bus_internal"
 bead = "personal-cfo-5ymg8.6"
-note = "Attachment metadata writer outside the bus (blobs are class 1b); AttachDocument / DetachDocument."
+note = "insert_attachment_fields, adjust_ref_count and take_storage_id_and_delete, called only from apply/attachment_cmds.rs (CreateAttachment, LinkAttachment and UnlinkAttachment), so a metadata write is inside the command's transaction and write set. The blobs are class 1b."
 
 [[site]]
 module = "debt.rs"
@@ -227,11 +227,11 @@ note = "seed_merchants: the canonical merchants are seeded with content-derived 
 [[site]]
 module = "rekey.rs"
 table = "attachments"
-class = "4"
+class = "1"
 statements = 1
-status = "pending"
+status = "allowed"
 bead = "personal-cfo-5ymg8.6"
-note = "Re-wraps attachment key material during a vault key rotation; decide with .6 whether rotation is a vault-level operation outside the log or a command."
+note = "Re-wraps attachment key material during a vault key rotation. A rotation is a vault-level operation outside the log (ADR 0074 Addendum L): it changes only receiver-local columns (storage_id, wrapped key and nonces) that no write set, payload or snapshot carries, so every device re-wraps under its own DEK."
 
 [[site]]
 module = "sync_materialize.rs"
@@ -263,7 +263,7 @@ note = "receiver materialization (C.9): the rows of a source batch fetched from 
 [[site]]
 module = "sync_bootstrap_artifacts.rs"
 table = "attachments"
-class = "4"
+class = "1"
 statements = 1
 status = "allowed"
 bead = "personal-cfo-1cltt.7"

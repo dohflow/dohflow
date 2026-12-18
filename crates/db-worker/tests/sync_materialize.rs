@@ -262,7 +262,7 @@ fn two_artifacts_with_the_same_bytes_share_a_blob_and_a_delete_keeps_it_for_the_
     create_attachment_from_staged(&conn, 1, &first_id, a, None, "t").unwrap();
     create_attachment_from_staged(&conn, 1, &second_id, b, None, "t").unwrap();
     assert_eq!(rows_naming(&vault, PDF), 2);
-    let entity = uuid::Uuid::from_bytes([0x44; 16]);
+    let entity = common::plant_transaction(&vault.worker);
     vault
         .worker
         .link_attachment(a, "transaction", entity)
@@ -323,7 +323,7 @@ fn a_retry_after_the_apply_with_a_lower_id_sharer_leaves_no_staging() {
         .unwrap();
     assert_eq!(staged, 0, "no staging leaks");
     // Deleting both rows removes the file.
-    let entity = uuid::Uuid::from_bytes([0x44; 16]);
+    let entity = common::plant_transaction(&vault.worker);
     for id in [[0x01; 16], [0x09; 16]] {
         vault
             .worker
@@ -415,7 +415,7 @@ fn producing_an_attachment_that_is_mapped_in_an_earlier_epoch_is_refused_at_the_
 #[test]
 fn an_unlink_keeps_a_blob_the_base_image_names_and_removes_it_otherwise() {
     let vault = Vault::new();
-    let entity = uuid::Uuid::from_bytes([0x44; 16]);
+    let entity = common::plant_transaction(&vault.worker);
     let id = vault.worker.import_attachment(PDF, None, None).unwrap();
     vault
         .worker
@@ -439,6 +439,7 @@ fn an_unlink_keeps_a_blob_the_base_image_names_and_removes_it_otherwise() {
 
     // With no base image naming it, the delete of the last row removes the file.
     let other = Vault::new();
+    let entity = common::plant_transaction(&other.worker);
     let id = other.worker.import_attachment(PNG, None, None).unwrap();
     other
         .worker
@@ -452,6 +453,7 @@ fn an_unlink_keeps_a_blob_the_base_image_names_and_removes_it_otherwise() {
 
     // And a rebase in progress holds every removal.
     let held = Vault::new();
+    let entity = common::plant_transaction(&held.worker);
     let id = held.worker.import_attachment(PDF, None, None).unwrap();
     held.worker
         .link_attachment(id, "transaction", entity)
@@ -468,13 +470,14 @@ fn an_unlink_keeps_a_blob_the_base_image_names_and_removes_it_otherwise() {
     );
 }
 
-/// A file only the base image names is not an orphan: the fresh path refuses to overwrite it under a
-/// new content key (a local fault, nothing written), and the blob stays as the base's row needs it.
+/// A file only the base image names is not an orphan, and a fresh materialization of the same bytes
+/// never overwrites it under a new content key: it reuses the base image's row as the holder and
+/// stages that row's key material (`personal-cfo-5ymg8.6`), so a rollback to the base stays readable.
 #[test]
-fn a_file_only_the_base_image_names_is_never_overwritten_by_a_fresh_materialization() {
+fn a_file_only_the_base_image_names_is_reused_by_a_fresh_materialization_never_overwritten() {
     let (service, key) = (FakeService::default(), key_of(1, 0));
     let vault = Vault::new();
-    let entity = uuid::Uuid::from_bytes([0x44; 16]);
+    let entity = common::plant_transaction(&vault.worker);
     let id = vault.worker.import_attachment(PDF, None, None).unwrap();
     vault
         .worker
@@ -487,15 +490,21 @@ fn a_file_only_the_base_image_names_is_never_overwritten_by_a_fresh_materializat
         .unwrap();
     let before = fs::read(vault.blob_path(PDF)).unwrap();
     let (artifact, hash, artifact_id) = artifact(&service, &key, 0x51, ATT, PDF);
-    assert!(matches!(
-        vault.worker.materialize_attachment(1, &hash, &artifact),
-        Err(MaterializeError::BlobInBaseImage)
-    ));
-    assert_eq!(fs::read(vault.blob_path(PDF)).unwrap(), before, "untouched");
+    vault
+        .worker
+        .materialize_attachment(1, &hash, &artifact)
+        .unwrap();
     assert_eq!(
-        lookup(&vault.worker.read_connection().unwrap(), 1, &artifact_id).unwrap(),
-        None
+        fs::read(vault.blob_path(PDF)).unwrap(),
+        before,
+        "the blob the base image names is untouched"
     );
+    let staged = lookup(&vault.worker.read_connection().unwrap(), 1, &artifact_id)
+        .unwrap()
+        .unwrap()
+        .staged
+        .expect("staged under the holder's key material");
+    assert_eq!(staged.plaintext_size, PDF.len() as u64);
 }
 
 /// R3: a holder whose blob does not decrypt to the bytes, or whose blob is missing, is a local fault:

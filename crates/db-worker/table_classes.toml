@@ -180,9 +180,9 @@ reference_validation = "none: item_id names a staged row that may no longer exis
 
 [[table]]
 table = "attachments"
-class = "4"
-owner_bead = "personal-cfo-bcj"
-note = "Current metadata writer is outside the command bus, so this is a class-4 candidate; ADR 0074 and SYNC-2 decide the promotion to class 1 while preserving the logical row. storage_id is not unique (spec 48): two rows may share one blob, which is owned by the set of rows and stagings naming it."
+class = "1"
+owner_bead = "personal-cfo-5ymg8.6"
+note = "Replicated through the command bus: CreateAttachment inserts the row, LinkAttachment and UnlinkAttachment count its links in ref_count, and the last unlink deletes it (the crypto-shred). The bytes are class 1b and travel as an artifact; the row's storage_id and key material are receiver-local, read at apply from this device's staging (attachment_staging for an attachment it imported, sync_artifacts for a peer's), so each device wraps the content key under its own DEK (ADR 0074 Addendum L). storage_id is not unique (spec 48): two rows may share one blob, which is owned by the set of rows and stagings naming it. created_at is the command's issued_at."
 canonical_fields = "id,plaintext_size,mime_type,original_filename,created_at"
 derived_fields = "content_alg,ref_count"
 receiver_local_fields = "storage_id,wrapped_content_key,content_key_nonce,content_nonce"
@@ -191,9 +191,9 @@ materialization_failure = "ArtifactMaterializationFailed before the link becomes
 
 [[table]]
 table = "attachment_links"
-class = "4"
-owner_bead = "personal-cfo-bcj"
-note = "Current link writer is outside the command bus, so this is a class-4 candidate; ADR 0074 and SYNC-2 decide the logical link routing."
+class = "1"
+owner_bead = "personal-cfo-5ymg8.6"
+note = "Replicated through the command bus: LinkAttachment inserts a link (set-like: a link already there is a no-op) and UnlinkAttachment removes it. A link names an attachment and one attachable entity, today a transaction; both must exist when the link applies. created_at is the command's issued_at."
 canonical_fields = "attachment_id,entity_kind,entity_id,created_at"
 derived_fields = ""
 receiver_local_fields = ""
@@ -432,10 +432,19 @@ reference_validation = "next_to_apply exceeds snapshot_root, and no honored void
 table = "sync_artifacts"
 class = "3"
 owner_bead = "personal-cfo-0g528"
-note = "Device-local mapping from a class-1b artifact's service address in an epoch (sync_artifact_id_e) to the local identity that carries it, with the ciphertext hash this device verified when it published the artifact or fetched it and, for a producer, whether a durable receipt matched. For an artifact this device produced, transport_plaintext_sha256 and logical_metadata hold the digest of the complete transport plaintext first sealed and the logical metadata bytes it carried, written at the first seal and before the put, so a later seal is checked against them (C.9); a receiver leaves both NULL. For an attachment received from a peer the staged_* columns hold the receiver-local crypto fields from materialization until the attach command's apply creates the attachments row from them, and are NULL afterwards; when the blob under the staged name is already held they are a copy of the holder's crypto fields, and several rows may stage one blob (spec 49). Never replicated, exported or snapshotted."
+note = "Device-local mapping from a class-1b artifact's service address in an epoch (sync_artifact_id_e) to the local identity that carries it, with the ciphertext hash this device verified when it published the artifact or fetched it and, for a producer, whether a durable receipt matched. For an artifact this device produced, transport_plaintext_sha256 and logical_metadata hold the digest of the complete transport plaintext first sealed and the logical metadata bytes it carried, written at the first seal and before the put, so a later seal is checked against them (C.9); a receiver leaves both NULL. For an attachment received from a peer the staged_* columns hold the receiver-local crypto fields from materialization until the attach command's apply creates the class-1 attachments row from them, and are NULL afterwards (on a vault with a base image the apply moves the fields into a retained attachment_staging row with create_applied = 1, which the base advance clears; on a vault without one the attachments row is the only long-lived copy); when the blob under the staged name is already held they are a copy of the holder's crypto fields, and several rows may stage one blob (spec 49). Never replicated, exported or snapshotted."
 rebase_phase = "stable"
 rebase_preservation = "preserve every row byte for byte across the swap, staged crypto fields included, re-wrapped by a rotation like attachments rows; a rebase never re-materializes an artifact"
 reference_validation = "an id with a recorded hash that differs from the bound one and that the live closure does not hold is a cache miss, never a verdict; a staged row names a blob that exists, and its key unwraps under the DEK"
+
+[[table]]
+table = "attachment_staging"
+class = "3"
+owner_bead = "personal-cfo-5ymg8.6"
+note = "Device-local: the origin's receiver-local crypto fields for an attachment its attach command creates (storage id, wrapped content key and nonces, algorithm, size, media type), keyed by the attachment id, and a create_applied marker. The origin puts them here because an unarmed vault has no epoch and an armed origin's artifact address is recorded only at its first seal; a peer's attachment stages the same fields in sync_artifacts. CreateAttachment's apply reads a row and, on a vault with a base image, RETAINS it (it keeps the wrapped key and pins the blob) until the base image passes the Create, so a rebase, a push and a pulled re-apply over a lagging base still find it after the attachment was removed; on a vault without a base image apply deletes it in the same transaction (ADR 0074 Addendum L). While it exists a key rotation re-wraps and re-addresses it and the blob sweep counts it as a name. Never replicated, exported or snapshotted."
+rebase_phase = "stable"
+rebase_preservation = "carried into the rebase scratch byte for byte BEFORE the pulled envelopes apply, so a pulled or replayed CreateAttachment finds its fields; the post-replay overlay inserts only rows the scratch lacks"
+reference_validation = "a row names a blob that exists and its key unwraps under the DEK; a row whose attachment is gone is retained, not dangling, until the base passes its Create"
 
 [[table]]
 table = "sync_live_closure"

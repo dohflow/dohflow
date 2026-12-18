@@ -36,7 +36,7 @@ A new mint is therefore a deliberate row here, in the same change.
 | `ingestion.rs` | `stage_account` | 1 | keep-class-3 | Device-local import staging. |
 | `ingestion.rs` | `stage_balance` | 1 | keep-class-3 | Device-local import staging. |
 | `lib.rs` | `new_idempotency_key` | 1 | keep-device | The producer's idempotency key; a command's metadata, not a row apply writes. |
-| `lib.rs` | `import_attachment` | 1 | keep-caller | An attachment id minted by the import call before it is recorded; not an apply path. |
+| `lib.rs` | `import_attachment_as` | 1 | keep-caller | An attachment id minted by the import call and carried in `CreateAttachment`'s payload; apply never mints it (personal-cfo-5ymg8.6). |
 | `lib.rs` | `record_audit_event` | 1 | keep-class-3 | A device-local security audit row. |
 | `lib.rs` | `stage_file_batch` | 1 | keep-class-3 | Device-local import staging. |
 | `lib.rs` | `stage_sync_batch` | 1 | keep-class-3 | Device-local import staging. |

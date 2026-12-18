@@ -227,8 +227,71 @@ fn rewrap_attachments(
     for rename in rewrap_staged_artifacts(&tx, old_dek, new_dek, blobs)? {
         push_once(&mut renames, rename);
     }
+    // The origin's own staging (and a Create's retained staging) is key material of the same kind.
+    for rename in rewrap_attachment_staging(&tx, old_dek, new_dek, blobs)? {
+        push_once(&mut renames, rename);
+    }
     tx.commit()?;
     drop(conn);
+    Ok(renames)
+}
+
+/// Re-wrap and re-address the `attachment_staging` rows (`personal-cfo-5ymg8.6`): the crypto fields
+/// of an attachment this device imported until its `CreateAttachment` applies, and of an applied
+/// one kept until the base image passes it. Like an `attachments` row's they wrap a content key, so
+/// nothing may stay wrapped under the retired key, and the blob they name is re-addressed with it.
+fn rewrap_attachment_staging(
+    tx: &rusqlite::Transaction<'_>,
+    old_dek: &Dek,
+    new_dek: &Dek,
+    blobs: &Path,
+) -> Result<Vec<BlobRename>, DbError> {
+    type Staged = (Vec<u8>, String, Vec<u8>, Vec<u8>, Vec<u8>);
+    let rows: Vec<Staged> = {
+        let mut stmt = tx.prepare(
+            "SELECT attachment_id, storage_id, wrapped_content_key, content_key_nonce,
+                    content_nonce
+               FROM attachment_staging ORDER BY storage_id, attachment_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+        rows.collect::<Result<_, _>>()?
+    };
+    let mut renames = Vec::with_capacity(rows.len());
+    for (attachment_id, old_storage_id, wrapped, key_nonce, content_nonce) in rows {
+        let wrapped = WrappedContentKey {
+            nonce: attachments::to_nonce(&key_nonce)?,
+            ciphertext: wrapped,
+        };
+        let content_key = vault_crypto::unwrap_content_key(old_dek, &wrapped)?;
+        let blob = attachments::read_blob(
+            blobs,
+            &old_storage_id,
+            attachments::to_nonce(&content_nonce)?,
+        )?;
+        let plaintext = Zeroizing::new(vault_crypto::decrypt_blob(&content_key, &blob)?);
+        let new_storage_id = vault_crypto::storage_id(new_dek, &plaintext);
+        let rewrapped: WrappedContentKey = vault_crypto::wrap_content_key(new_dek, &content_key)?;
+        tx.execute(
+            "UPDATE attachment_staging
+                SET storage_id = ?1, wrapped_content_key = ?2, content_key_nonce = ?3
+              WHERE attachment_id = ?4",
+            params![
+                new_storage_id.as_str(),
+                rewrapped.ciphertext,
+                rewrapped.nonce.to_vec(),
+                attachment_id
+            ],
+        )?;
+        push_once(
+            &mut renames,
+            BlobRename {
+                old: old_storage_id,
+                new: new_storage_id.as_str().to_owned(),
+            },
+        );
+    }
     Ok(renames)
 }
 
@@ -359,6 +422,22 @@ pub fn verify_rekeyed_copy(
         rows.collect::<Result<_, _>>()?
     };
     for (storage_id, wrapped, key_nonce) in staged {
+        let wrapped = WrappedContentKey {
+            nonce: attachments::to_nonce(&key_nonce)?,
+            ciphertext: wrapped,
+        };
+        vault_crypto::unwrap_content_key(new_dek, &wrapped)?;
+        blob_present(&storage_id)?;
+    }
+    // So are the `attachment_staging` rows (an origin's staging and a retained one).
+    let staging: Vec<(String, Vec<u8>, Vec<u8>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT storage_id, wrapped_content_key, content_key_nonce FROM attachment_staging",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (storage_id, wrapped, key_nonce) in staging {
         let wrapped = WrappedContentKey {
             nonce: attachments::to_nonce(&key_nonce)?,
             ciphertext: wrapped,

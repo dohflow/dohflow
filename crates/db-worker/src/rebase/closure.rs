@@ -17,9 +17,17 @@
 //!
 //! **What is checked.** Each reference below is read from the scratch vault, never from the live one:
 //! a provenance link's source record, a source record's or parser run's batch, and the class-1 entity
-//! a provenance link names (a transaction, an account or a balance observation). Attachment
-//! blobs are not covered here: the `attachments` metadata is still a class-4 candidate written
-//! outside the command bus (personal-cfo-bcj, SYNC-2), so there is no replicated reference to check.
+//! a provenance link names (a transaction, an account or a balance observation).
+//!
+//! **Attachments are not covered by this check.** The `attachments` and `attachment_links` rows are
+//! class 1, written through the command bus by `CreateAttachment`, `LinkAttachment` and
+//! `UnlinkAttachment` (ADR 0074 Addendum L), and their bytes are class-1b artifacts; but this check
+//! reads no attachment reference and asks the [`ClosureView`] about no blob. What stands between a
+//! rebase and a lost attachment is elsewhere: a Create applies only from staged fields, so one whose
+//! artifact has not been materialized stops the rebase with `ArtifactMissing` (retried, never a
+//! verdict) before any swap; the live vault's staging is carried onto the scratch vault first
+//! ([`Scratch::carry_attachment_staging`]); and no blob is removed while a rebase is in progress or
+//! while the base image or a retained staging names it.
 
 use std::path::PathBuf;
 

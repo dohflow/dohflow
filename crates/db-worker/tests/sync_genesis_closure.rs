@@ -298,22 +298,33 @@ impl Device {
         }
     }
 
-    /// An attachment linked to an entity, as an import of a receipt leaves it.
-    fn attach(&self, bytes: &[u8], entity: u8) -> core_ledger::AttachmentId {
+    /// An attachment linked to a real transaction, as an import of a receipt leaves it.
+    fn attach(&self, bytes: &[u8]) -> core_ledger::AttachmentId {
+        let entity = common::plant_transaction(&self.worker);
         let id = self
             .worker
             .import_attachment(bytes, Some("application/pdf"), None)
             .unwrap();
         self.worker
-            .link_attachment(id, "transaction", uuid::Uuid::from_bytes([entity; 16]))
+            .link_attachment(id, "transaction", entity)
             .unwrap();
         id
     }
 
     /// Unlink the attachment's last link: it is crypto-shredded.
-    fn shred(&self, id: core_ledger::AttachmentId, entity: u8) {
+    fn shred(&self, id: core_ledger::AttachmentId) {
+        let entity: uuid::Uuid = self
+            .worker
+            .read_connection()
+            .unwrap()
+            .query_row(
+                "SELECT entity_id FROM attachment_links WHERE attachment_id = ?1",
+                [id.as_uuid()],
+                |r| r.get(0),
+            )
+            .unwrap();
         self.worker
-            .unlink_attachment(id, "transaction", uuid::Uuid::from_bytes([entity; 16]))
+            .unlink_attachment(id, "transaction", entity)
             .unwrap();
     }
 
@@ -584,15 +595,15 @@ fn a_vault_that_keeps_changing_is_never_exported_with_an_incomplete_closure() {
 #[test]
 fn a_shred_and_a_reimport_between_enable_attempts_gives_the_new_attachment_its_own_address() {
     let device = Device::new();
-    let first_id = device.attach(PDF, 0x77);
+    let first_id = device.attach(PDF);
     device.put_batch(0x10, true);
     let transport = device.bridged();
     transport.fail_put.set(Some(2)); // the batch part's put fails; the attachment's landed
     assert!(device.enable(&transport).is_err());
     let first_sent: Vec<ArtifactId> = transport.seen.borrow().iter().map(|(id, _)| *id).collect();
 
-    device.shred(first_id, 0x77);
-    let second_id = device.attach(PDF, 0x78);
+    device.shred(first_id);
+    let second_id = device.attach(PDF);
     assert_ne!(first_id, second_id, "a re-import is a new attachment");
 
     assert_eq!(device.enable(&transport).unwrap(), EnableOutcome::Enabled);
@@ -615,7 +626,7 @@ fn a_shred_and_a_reimport_between_enable_attempts_gives_the_new_attachment_its_o
 #[test]
 fn a_shred_after_a_lost_install_response_still_finishes_the_enable() {
     let device = Device::new();
-    let attachment = device.attach(PDF, 0x78);
+    let attachment = device.attach(PDF);
     let transport = device.bridged();
     device.snapshots.script(Fault::Pass);
     device.snapshots.script(Fault::LoseResponse);
@@ -627,11 +638,15 @@ fn a_shred_after_a_lost_install_response_still_finishes_the_enable() {
     );
     let puts = transport.puts.get();
 
-    device.shred(attachment, 0x78);
+    // The shred is an `UnlinkAttachment` now, a logged command past the export's mark, so the
+    // finished enable reports the change the genesis does not carry (`personal-cfo-5ymg8.6`).
+    device.shred(attachment);
     let outcome = device.enable(&transport);
-    assert_eq!(
-        outcome.as_ref().ok(),
-        Some(&EnableOutcome::Enabled),
+    assert!(
+        matches!(
+            outcome.as_ref().ok(),
+            Some(EnableOutcome::EnabledWithLocalChanges { .. })
+        ),
         "{outcome:?}"
     );
     assert_eq!(transport.puts.get(), puts, "nothing was put again");
@@ -703,7 +718,7 @@ impl ArtifactTransport for Mislabeled<'_> {
 #[test]
 fn a_status_answer_for_another_id_is_refused() {
     let device = Device::new();
-    device.attach(PDF, 0x78);
+    device.attach(PDF);
     device.put_batch(0x10, true);
     let transport = device.bridged();
     assert_eq!(device.enable(&transport).unwrap(), EnableOutcome::Enabled);
@@ -769,7 +784,7 @@ fn a_re_put_that_does_not_give_back_a_recorded_id_is_refused_as_changed() {
 #[test]
 fn a_re_put_whose_hash_differs_from_the_recorded_one_is_refused_as_changed_before_any_put() {
     let mut device = Device::new();
-    device.attach(PDF, 0x78);
+    device.attach(PDF);
     device.put_batch(0x10, true);
     let transport = device.bridged();
     assert_eq!(device.enable(&transport).unwrap(), EnableOutcome::Enabled);
@@ -813,7 +828,7 @@ fn a_re_put_whose_hash_differs_from_the_recorded_one_is_refused_as_changed_befor
 #[test]
 fn a_missing_artifact_whose_source_is_gone_discards_the_saved_genesis_and_produces_a_fresh_one() {
     let mut device = Device::new();
-    let attachment = device.attach(PDF, 0x79);
+    let attachment = device.attach(PDF);
     device.put_batch(0x10, true);
     let mut transport = device.bridged();
     transport.tell = false;
@@ -829,7 +844,7 @@ fn a_missing_artifact_whose_source_is_gone_discards_the_saved_genesis_and_produc
     drop(transport);
     device.artifacts = artifacts::FakeService::default();
     device.snapshots.script(Fault::DropStaged);
-    device.shred(attachment, 0x79);
+    device.shred(attachment);
     let transport = device.bridged();
     assert_eq!(device.enable(&transport).unwrap(), EnableOutcome::Enabled);
     let sent = device.snapshots.manifest_sent("install_epoch").unwrap();
@@ -844,7 +859,7 @@ fn a_missing_artifact_whose_source_is_gone_discards_the_saved_genesis_and_produc
 #[test]
 fn an_object_with_another_hash_at_a_closure_address_stops_the_enable() {
     let mut device = Device::new();
-    device.attach(PDF, 0x7a);
+    device.attach(PDF);
     let mut transport = device.bridged();
     transport.tell = false;
     assert!(device.enable(&transport).is_err());
@@ -879,7 +894,7 @@ fn an_object_with_another_hash_at_a_closure_address_stops_the_enable() {
 #[test]
 fn a_key_rotation_is_refused_while_a_genesis_is_in_flight_and_allowed_after_it() {
     let device = Device::new();
-    device.attach(PDF, 0x7b);
+    device.attach(PDF);
     let transport = device.bridged();
     transport.fail_put.set(Some(1));
     assert!(device.enable(&transport).is_err());
