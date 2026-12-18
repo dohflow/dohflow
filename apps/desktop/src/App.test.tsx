@@ -235,3 +235,42 @@ describe("vault flows", () => {
     expect(await screen.findByText(/incorrect password/i)).toBeInTheDocument();
   });
 });
+
+// personal-cfo-7ie.24: a lock that ends in an error is reconciled against the engine's status.
+describe("a lock that ends in an error", () => {
+  const unlockedShell = ok({ state: "Unlocked", account_count: 1 });
+
+  it("shows the unlock screen when the vault turns out to be locked", async () => {
+    mocks.vaultStatus
+      .mockResolvedValueOnce(unlockedShell)
+      .mockResolvedValueOnce(ok({ state: "Locked", account_count: null }));
+    mocks.accountList.mockResolvedValue(ok([oneAccount]));
+    mocks.lockVault.mockResolvedValue(fail({ Persistence: "synthetic checkpoint busy" }));
+    render(<App />);
+    await screen.findByRole("heading", { name: /dashboard/i });
+
+    fireEvent.click(screen.getByRole("button", { name: /lock/i }));
+
+    expect(
+      await screen.findByRole("heading", { name: /welcome back/i }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: /dashboard/i })).not.toBeInTheDocument();
+  });
+
+  it("re-enables the Lock button when neither the lock nor the status read returns", async () => {
+    mocks.vaultStatus
+      .mockResolvedValueOnce(unlockedShell)
+      .mockRejectedValueOnce(new Error("synthetic read failure"));
+    mocks.accountList.mockResolvedValue(ok([oneAccount]));
+    mocks.lockVault.mockRejectedValue(new Error("synthetic call failure"));
+    render(<App />);
+    await screen.findByRole("heading", { name: /dashboard/i });
+
+    fireEvent.click(screen.getByRole("button", { name: /lock/i }));
+    await vi.waitFor(() => expect(mocks.vaultStatus).toHaveBeenCalledTimes(2));
+
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: /lock/i })).toBeEnabled());
+    expect(screen.getByRole("heading", { name: /dashboard/i })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+});
