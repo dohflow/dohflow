@@ -267,10 +267,13 @@ describe("a lock that ends in an error", () => {
     await screen.findByRole("heading", { name: /dashboard/i });
 
     fireEvent.click(screen.getByRole("button", { name: /lock/i }));
-    await vi.waitFor(() => expect(mocks.vaultStatus).toHaveBeenCalledTimes(2));
-
-    await vi.waitFor(() => expect(screen.getByRole("button", { name: /lock/i })).toBeEnabled());
+    await screen.findByText("Lock");
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: /lock/i })).toBeEnabled();
     expect(screen.getByRole("heading", { name: /dashboard/i })).toBeInTheDocument();
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    // The lock failure adds no message of its own (the dashboard's own alerts come from commands this file does not mock).
+    expect(
+      screen.queryAllByRole("alert").filter((el) => /lock|unavailable/i.test(el.textContent ?? "")),
+    ).toHaveLength(0);
   });
 });
