@@ -327,8 +327,13 @@ pub(crate) fn materialize_closure(
                     let mut blobs: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(state.parts.len());
                     let mut refs: Vec<BatchPartRef> = Vec::with_capacity(state.parts.len());
                     for (index, part_id, claimed, part_hash) in &state.parts {
-                        let blob = if *part_id == id {
-                            opened.plaintext().blob.to_vec()
+                        let (blob, plaintext_sha256, logical_metadata) = if *part_id == id {
+                            let plaintext = opened.plaintext();
+                            (
+                                plaintext.blob.to_vec(),
+                                opened.plaintext_digest(),
+                                plaintext.logical_metadata.to_vec(),
+                            )
                         } else {
                             let stored = spool.take(part_id).map_err(LocalFault::Spool)?;
                             // It opened at fetch, before it was spooled: a failure now is this
@@ -336,7 +341,12 @@ pub(crate) fn materialize_closure(
                             // invalid).
                             let reopened = open_fetched(key, part_id, &stored)
                                 .map_err(|_| LocalFault::SpoolCorrupt(*part_id))?;
-                            reopened.plaintext().blob.to_vec()
+                            let plaintext = reopened.plaintext();
+                            (
+                                plaintext.blob.to_vec(),
+                                reopened.plaintext_digest(),
+                                plaintext.logical_metadata.to_vec(),
+                            )
                         };
                         blobs.push((*index, *claimed, blob));
                         refs.push(BatchPartRef {
@@ -344,6 +354,8 @@ pub(crate) fn materialize_closure(
                             ciphertext_sha256: *part_hash,
                             index: *index,
                             count: *claimed,
+                            plaintext_sha256,
+                            logical_metadata,
                         });
                     }
                     let parts: Vec<(u32, u32, &[u8])> = blobs

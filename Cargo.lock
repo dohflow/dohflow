@@ -1929,6 +1929,7 @@ dependencies = [
  "platform-traits",
  "serde_json",
  "sha2",
+ "subtle",
  "sync-core",
  "thiserror",
  "tracing",

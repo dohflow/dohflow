@@ -508,7 +508,7 @@ name = "sync_artifacts"
 class = "3"
 write_set = "none"
 primary_key = ["key_epoch", "sync_artifact_id"]
-columns = ["key_epoch:int", "sync_artifact_id:uuid", "ciphertext_sha256:bytes", "kind:int", "logical_id:uuid", "part_index:int", "part_count:int", "receipt_at:text", "staged_storage_id:text", "staged_wrapped_content_key:bytes", "staged_content_key_nonce:bytes", "staged_content_nonce:bytes", "staged_content_alg:text", "staged_plaintext_size:int", "staged_mime_type:text", "transport_plaintext_sha256:bytes", "logical_metadata:bytes"]
+columns = ["key_epoch:int", "sync_artifact_id:uuid", "ciphertext_sha256:bytes", "kind:int", "logical_id:uuid", "part_index:int", "part_count:int", "receipt_at:text", "staged_storage_id:text", "staged_wrapped_content_key:bytes", "staged_content_key_nonce:bytes", "staged_content_nonce:bytes", "staged_content_alg:text", "staged_plaintext_size:int", "staged_mime_type:text", "transport_plaintext_sha256:bytes", "logical_metadata:bytes", "origin:text"]
 
 [[table]]
 name = "sync_base"
@@ -523,6 +523,13 @@ class = "3"
 write_set = "none"
 primary_key = ["vault_id", "key_epoch", "fingerprint", "object_type"]
 columns = ["vault_id:uuid", "key_epoch:int", "fingerprint:bytes", "object_type:int", "next_counter:int"]
+
+[[table]]
+name = "sync_cutover_artifacts"
+class = "3"
+write_set = "none"
+primary_key = ["attempt_commitment", "sync_artifact_id"]
+columns = ["attempt_commitment:bytes", "key_epoch:int", "sync_artifact_id:uuid", "ciphertext_sha256:bytes", "kind:int", "logical_id:uuid", "part_index:int", "part_count:int", "transport_plaintext_sha256:bytes", "logical_metadata:bytes", "receipt_at:text"]
 
 [[table]]
 name = "sync_genesis"

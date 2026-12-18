@@ -35,6 +35,8 @@ pub struct FakeService {
     objects: RefCell<BTreeMap<ObjectKey, Vec<u8>>>,
     bound: RefCell<BTreeMap<ObjectKey, [u8; 32]>>,
     pub gets: Cell<usize>,
+    /// The epoch of every put, in order: how a test shows which epochs a call wrote to.
+    pub put_epochs: RefCell<Vec<u64>>,
 }
 
 impl FakeService {
@@ -71,6 +73,7 @@ impl ArtifactTransport for FakeService {
         artifact_id: &ArtifactId,
         container: &[u8],
     ) -> Result<ArtifactReceipt, TransportError> {
+        self.put_epochs.borrow_mut().push(key_epoch);
         let ciphertext = parse_container(container, MAX_ARTIFACT_CONTAINER)
             .map_err(|_| TransportError::PayloadTooLarge)?;
         let at = (*vault_id, key_epoch, *artifact_id.as_bytes());

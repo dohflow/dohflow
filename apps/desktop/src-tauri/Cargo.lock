@@ -5555,6 +5555,7 @@ dependencies = [
  "libc",
  "platform-traits",
  "sha2 0.11.3",
+ "subtle",
  "sync-core",
  "thiserror 2.0.21",
  "x25519-dalek",
