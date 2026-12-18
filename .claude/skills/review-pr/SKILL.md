@@ -41,7 +41,8 @@ worktree from the PR head and run the gates there (`docs/agent/WORKFLOW_ROLES.md
    met / cannot verify, with evidence. A blanket "criteria met" is not a review.
 3. **Rerun the gates yourself.** See "Review evidence" in `PROJECT_PROFILE.md`.
    The implementation agent's pasted results are a claim; your own run is the
-   evidence. **One build at a time** — 8 GB machine.
+   evidence. **One heavy build at a time across all DohFlow work**: record the
+   admission first (`WORKFLOW_ROLES.md`, "Usage and hardware constraints").
 4. **Risk.** Regression, error handling, security, privacy, accessibility,
    persistence, migrations, data loss, and the architecture boundaries in
    `PROJECT_PROFILE.md`.
@@ -152,8 +153,8 @@ their merge: `gh pr edit <N> --add-label merge-ready`. **Apply it only to the ex
 head SHA you reviewed** (re-check that the head still equals it first): the required
 `Review gate` check lets a pull request into the merge queue only while the label is on,
 and it fails every new commit until you re-apply the label to the head you re-reviewed. A
-workflow removes the label on any new commit, so it can never outlive the SHA you approved. Name the lane in your
-report to `00-overseer`, which notifies the owner.
+workflow removes the label on any new commit, so it can never outlive the SHA you approved. Name the pull request
+and its SHA in your report to `00-overseer`, which notifies the owner.
 
 > **Automatic reviewer merging is DISABLED for the calibration period.** Return
 > `APPROVED_TO_MERGE` with the SHA and stop. The user authorizes or performs the
@@ -162,6 +163,10 @@ report to `00-overseer`, which notifies the owner.
 
 After the user confirms the merge, verify it, then close the bead with a reason
 and report the merged SHA, the evidence, limitations, and remaining work.
+
+Before you report a review finished, do the worktree closeout check
+(`WORKFLOW_ROLES.md`, "Rules per role", "Everyone, at closeout") and put its
+result in your report. It adds no cleanup permission.
 
 **Never close a bead on a passing review alone.** The merge is the closing
 event. A failed check or an unavailable reviewer leaves the bead open and
