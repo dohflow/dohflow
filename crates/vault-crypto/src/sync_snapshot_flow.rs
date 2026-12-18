@@ -54,6 +54,16 @@ pub enum PublishKind<'a> {
     },
     /// A later snapshot at the head the plaintext was built on.
     ReSnapshot,
+    /// The snapshot that starts a key-changing epoch (C.7): a revocation cutover (`reason 2`, with
+    /// its `revoke` record) or a forced rotation (`reason 4`, with none), installed by
+    /// `installEpoch` in one compare-and-swap at the head the snapshot was built on. It is never
+    /// read from the live vault, and it is never sent to `publishSnapshot`.
+    KeyChanging {
+        /// The signed `revoke` record of a cutover; `None` for a rotation.
+        membership_record: Option<&'a [u8]>,
+        /// The signed epoch record (`reason 2` or `4`), as `create_key_changing` built it.
+        epoch_record: &'a [u8],
+    },
 }
 
 /// One publish.
@@ -77,6 +87,7 @@ impl core::fmt::Debug for PublishRequest<'_> {
                 &match self.kind {
                     PublishKind::Genesis { .. } => "Genesis",
                     PublishKind::ReSnapshot => "ReSnapshot",
+                    PublishKind::KeyChanging { .. } => "KeyChanging",
                 },
             )
             .field("source", &self.source)
@@ -92,6 +103,9 @@ impl core::fmt::Debug for PublishRequest<'_> {
 pub enum PublishOutcome {
     /// A re-snapshot is published.
     Published(PublishedSnapshot),
+    /// A key-changing epoch is installed with its snapshot (a cutover or a rotation). On an exact
+    /// retry of an install the service already made, `already_installed` is set.
+    EpochInstalled(InstalledEpoch),
     /// A genesis is installed with its snapshot.
     GenesisInstalled(InstalledEpoch),
     /// The service already knows this vault and does not hold this genesis (R39). Nothing was
@@ -137,6 +151,14 @@ pub enum PublishError {
     /// A genesis was not read from the live vault, or does not start at position `0`.
     #[error("a genesis is exported from the live vault at position 0")]
     GenesisSource,
+    /// A key-changing snapshot is not under the id derived from its epoch record
+    /// ([`key_changing_snapshot_id`]), or the record is not one. Refused locally, before anything
+    /// is sealed: every attempt carries a fresh key and so its own epoch record, and the service
+    /// refuses a different byte string at an id it already holds (`ObjectConflict`) for good, so
+    /// an attempt that reused an earlier attempt's id could only dead-end after spending a
+    /// counter.
+    #[error("a key-changing snapshot is not under the id derived from its epoch record")]
+    SnapshotIdNotDerived,
     /// The snapshot could not be sealed (including `NonceStateLost`).
     #[error("{0}")]
     Snapshot(SnapshotError),
@@ -231,15 +253,16 @@ where
     // Addendum D rule 5, before anything else: no counter, no file, no request.
     refuse_locally(status)?;
     match (&request.kind, request.source) {
-        (PublishKind::ReSnapshot, SnapshotSource::LiveVault) => {
+        (PublishKind::ReSnapshot | PublishKind::KeyChanging { .. }, SnapshotSource::LiveVault) => {
             return Err(PublishError::LiveVaultSource)
         }
         // The state the plaintext was read from must be the position the snapshot claims: a
         // snapshot that says it is built on position 5 but holds the state at 3 would make every
         // replica that bootstraps from it lose the envelopes in between.
-        (PublishKind::ReSnapshot, SnapshotSource::StateAtHead { head })
-            if head != request.fields.base_seq =>
-        {
+        (
+            PublishKind::ReSnapshot | PublishKind::KeyChanging { .. },
+            SnapshotSource::StateAtHead { head },
+        ) if head != request.fields.base_seq => {
             return Err(PublishError::SourceHeadMismatch {
                 source_head: head,
                 base_seq: request.fields.base_seq,
@@ -251,6 +274,11 @@ where
             return Err(PublishError::GenesisSource)
         }
         _ => {}
+    }
+    if let PublishKind::KeyChanging { epoch_record, .. } = request.kind {
+        if key_changing_snapshot_id_of_record(epoch_record) != Some(request.fields.object_id) {
+            return Err(PublishError::SnapshotIdNotDerived);
+        }
     }
     let manifest = closure_ids_of(request.plaintext)
         .map_err(|e| PublishError::Snapshot(SnapshotError::Seal(e)))?;
@@ -469,6 +497,25 @@ where
                 Err(other) => return Err(other.into()),
             }
         }
+        PublishKind::KeyChanging {
+            membership_record,
+            epoch_record,
+        } => {
+            // The snapshot and its closure are staged first (idempotent by the immutable id), then
+            // one compare-and-swap at `base_seq` installs the epoch record, the snapshot and the
+            // pins. A head that moved is `HeadMismatch`: the attempt is abandoned by the caller,
+            // which discards the saved container and builds a new attempt with a new key.
+            service.stage_snapshot(vault_id, snapshot_id, container)?;
+            stage_closure(service, vault_id, snapshot_id, sidecar.as_deref())?;
+            let install = EpochInstall {
+                base_seq,
+                membership_record,
+                epoch_record,
+                snapshot_id: Some(*snapshot_id),
+                artifact_manifest: request_manifest,
+            };
+            PublishOutcome::EpochInstalled(service.install_epoch(vault_id, &install)?)
+        }
     };
     if drop_saved {
         // The service has answered: the saved container could only send this snapshot again.
@@ -541,8 +588,30 @@ pub fn fetch_snapshot_closure<Service: SnapshotService>(
 /// with the UUID version (4) and variant bits set.
 #[must_use]
 pub fn genesis_snapshot_id(epoch_record_id: &[u8; 32]) -> [u8; 16] {
+    derived_snapshot_id(b"dohflow/genesis-snapshot-id/v1", epoch_record_id)
+}
+
+/// The id of the snapshot that starts a key-changing epoch (a cutover or a rotation), derived from
+/// the id of the epoch record that opens it: the first 16 bytes of
+/// `SHA-256("dohflow/key-changing-snapshot-id/v1" ‖ epoch_record_id)`, with the UUID version (4)
+/// and variant bits set. Every attempt has a fresh key and so its own epoch record and its own id:
+/// a retry never meets an abandoned attempt's id, and a resume of the same attempt names the same
+/// one. A separate label from the genesis keeps the two derivations apart (C.8).
+#[must_use]
+pub fn key_changing_snapshot_id(epoch_record_id: &[u8; 32]) -> [u8; 16] {
+    derived_snapshot_id(b"dohflow/key-changing-snapshot-id/v1", epoch_record_id)
+}
+
+/// [`key_changing_snapshot_id`] of a signed epoch record's bytes; `None` if they are not a signed
+/// record. What a [`PublishKind::KeyChanging`] publish is checked against.
+#[must_use]
+pub fn key_changing_snapshot_id_of_record(epoch_record: &[u8]) -> Option<[u8; 16]> {
+    crate::sync_records::record_id(epoch_record).map(|id| key_changing_snapshot_id(&id))
+}
+
+fn derived_snapshot_id(label: &[u8], epoch_record_id: &[u8; 32]) -> [u8; 16] {
     let digest = Sha256::new()
-        .chain_update(b"dohflow/genesis-snapshot-id/v1")
+        .chain_update(label)
         .chain_update(epoch_record_id)
         .finalize();
     let mut id = [0_u8; 16];

@@ -1654,7 +1654,7 @@ The inventory rows (vault-format.md, spec-version 56) and the manifests follow. 
 
 `attachments` and `attachment_links` move from class 4 to **class 1**, and three commands carry them:
 `CreateAttachment`, `LinkAttachment` and `UnlinkAttachment` (ADR 0073 Addendum P has their dispositions).
-`attachment_staging`, a new class-3 table (migration 79), holds the receiver-local half of an attachment on the
+`attachment_staging`, a new class-3 table (migration 80), holds the receiver-local half of an attachment on the
 device that imported it. This settles the open question Decision 5 left for the attachment pair.
 
 **What is replicated, and what is not.** The row's logical fields (id, name, media type, plaintext size, and
@@ -1709,4 +1709,4 @@ same bytes reuses it.
 **Engine-version rule.** Three new commands move the engine to `dohflow-engine-8` (vault-format C.13). No
 earlier command changes.
 
-The inventory rows (vault-format.md, spec-version 57) and the manifests follow; the schema is version 79.
+The inventory rows (vault-format.md, spec-version 57) and the manifests follow; the schema is version 80.

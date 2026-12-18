@@ -25,7 +25,9 @@ use thiserror::Error;
 use vault_crypto::sync_artifact::OpenedArtifact;
 use vault_crypto::sync_artifact_flow as flow;
 
-use crate::sync_artifacts::{record, ArtifactKind, Mapping, MappingError, StagedAttachment};
+use crate::sync_artifacts::{
+    record, ArtifactKind, Descriptor, Mapping, MappingError, StagedAttachment,
+};
 use crate::{attachments, DbError, DbWorker, WorkerState};
 
 /// Why an artifact could not be materialized. Carries no value from an artifact.
@@ -276,7 +278,7 @@ impl Holder {
 
 /// One part of a batch as it was fetched: its address, the hash this device verified for it, and its
 /// place in the batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchPartRef {
     /// `sync_artifact_id_e`.
     pub artifact_id: [u8; 32],
@@ -286,6 +288,11 @@ pub struct BatchPartRef {
     pub index: u32,
     /// How many parts the batch has.
     pub count: u32,
+    /// SHA-256 of the part's complete transport plaintext, as opened (`OpenedArtifact::plaintext_digest`).
+    pub plaintext_sha256: [u8; 32],
+    /// The part's `logical_metadata` bytes, as opened. Recorded with the digest so a cutover can
+    /// rebuild the part's plaintext from the stored metadata and the batch rows (C.9).
+    pub logical_metadata: Vec<u8>,
 }
 
 impl DbWorker {
@@ -329,6 +336,12 @@ impl DbWorker {
             kind: ArtifactKind::Attachment,
             logical_id: attachment_id,
         };
+        // What this device opened at this address: recorded with the mapping, in its transaction, so
+        // a cutover can judge a local copy by it and never by sealing it (C.9).
+        let descriptor = Descriptor {
+            transport_plaintext_sha256: opened.plaintext_digest(),
+            logical_metadata: plaintext.logical_metadata.to_vec(),
+        };
 
         // This artifact is already here: its blob is on disk and its mapping is staged, or the apply
         // consumed the staging and the attachments row for THIS attachment id exists and names the
@@ -348,7 +361,7 @@ impl DbWorker {
             && dir.join(storage_id.as_str()).is_file())
             || row_is_this_attachment
         {
-            record(&guard.conn, &mapping, None)?;
+            record(&guard.conn, &mapping, &descriptor, None)?;
             return Ok(());
         }
 
@@ -371,7 +384,7 @@ impl DbWorker {
             let staged =
                 holder.staged_copy(storage_id.as_str(), plaintext.blob.len() as u64, mime_type);
             let tx = guard.conn.transaction()?;
-            record(&tx, &mapping, Some(&staged))?;
+            record(&tx, &mapping, &descriptor, Some(&staged))?;
             tx.commit()?;
             return Ok(());
         }
@@ -391,7 +404,7 @@ impl DbWorker {
         };
         let recorded = (|| -> Result<(), MaterializeError> {
             let tx = guard.conn.transaction()?;
-            record(&tx, &mapping, Some(&staged))?;
+            record(&tx, &mapping, &descriptor, Some(&staged))?;
             tx.commit()?;
             Ok(())
         })();
@@ -488,6 +501,10 @@ impl DbWorker {
                         count: part.count,
                     },
                     logical_id: b.id,
+                },
+                &Descriptor {
+                    transport_plaintext_sha256: part.plaintext_sha256,
+                    logical_metadata: part.logical_metadata.clone(),
                 },
                 None,
             )?;

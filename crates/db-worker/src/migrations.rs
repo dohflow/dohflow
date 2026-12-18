@@ -3007,7 +3007,67 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         rebuilds_read_models: false,
         foreign_keys_off: false,
     },
-    // Version 79 (personal-cfo-5ymg8.6, slice B; provisional: renumbered if another migration lands
+    // Version 79 (personal-cfo-1cltt.6, C3; provisional: it moves if another migration lands first).
+    // `sync_cutover_artifacts` holds the e+1 artifacts of ONE cutover or forced-rotation attempt
+    // (C.9 "Re-addressing at a key-changing epoch"). Each attempt seals under a fresh `K_{e+1}`, so
+    // an attempt's rows are keyed by that key's commitment, never by the epoch number alone: an
+    // abandoned attempt's rows and the next attempt's cannot collide, and the installed epoch's rows
+    // are told apart from the rest by the commitment the installed epoch record carries. The rows
+    // are promoted into `sync_artifacts` on install and deleted when the attempt is discarded. A
+    // row is written, descriptor included, BEFORE its put (the descriptor is what makes a retry in
+    // the same attempt an exact retry). Class 3, device-local, no key material of any kind.
+    // * `sync_artifacts.origin` (`produced` or `received`, NOT NULL) says who sealed the artifact at
+    //   an address. Descriptor presence used to say it (migration 74 left both descriptor columns
+    //   NULL on a receiver's row), and it must not: a RECEIVER now stores the descriptor too, from
+    //   the plaintext it opened at materialization, so the cutover can judge a local copy by its
+    //   transport plaintext digest and never by sealing it under K_e (C.9, the fixed-plaintext rule).
+    //   The three readers that meant "this device sealed it" (the producer's lookup, its re-seal, and
+    //   `record_produced`'s upsert) key on `origin`. The backfill is exact: a row with a descriptor
+    //   was produced here (migration 74 wrote the pair only at a producer's first seal), a row
+    //   without one was received. The column's default is `received`, the safe side (a row that never
+    //   names its origin is never re-sealed from), and every insert in the code names it. A received
+    //   row from before this migration has no digest and falls back to a fetch (a development or test
+    //   vault only: no release has Sync). Migration 74's comment stays as history.
+    Migration {
+        version: 79,
+        name: "sync_cutover_artifacts",
+        up: "CREATE TABLE sync_cutover_artifacts (
+                 attempt_commitment         BLOB    NOT NULL CHECK (length(attempt_commitment) = 32),
+                 key_epoch                  INTEGER NOT NULL CHECK (key_epoch >= 2),
+                 sync_artifact_id           BLOB    NOT NULL CHECK (length(sync_artifact_id) = 32),
+                 ciphertext_sha256          BLOB    NOT NULL CHECK (length(ciphertext_sha256) = 32),
+                 kind                       INTEGER NOT NULL CHECK (kind IN (1, 2)),
+                 logical_id                 BLOB    NOT NULL CHECK (length(logical_id) = 16),
+                 part_index                 INTEGER,
+                 part_count                 INTEGER,
+                 transport_plaintext_sha256 BLOB    NOT NULL
+                     CHECK (length(transport_plaintext_sha256) = 32),
+                 logical_metadata           BLOB    NOT NULL
+                     CHECK (length(logical_metadata) BETWEEN 1 AND 65536),
+                 receipt_at                 TEXT,
+                 PRIMARY KEY (attempt_commitment, sync_artifact_id),
+                 CHECK (
+                     (kind = 1 AND part_index IS NULL AND part_count IS NULL)
+                     OR (kind = 2 AND part_index IS NOT NULL AND part_count IS NOT NULL
+                         AND part_count >= 1 AND part_index >= 0 AND part_index < part_count)
+                 )
+             );
+             CREATE INDEX sync_cutover_artifacts_logical
+                 ON sync_cutover_artifacts (attempt_commitment, kind, logical_id);
+             ALTER TABLE sync_artifacts ADD COLUMN origin TEXT NOT NULL DEFAULT 'received'
+                 CHECK (origin IN ('produced', 'received')
+                        AND (origin = 'received' OR transport_plaintext_sha256 IS NOT NULL));
+             UPDATE sync_artifacts SET origin = 'produced'
+              WHERE transport_plaintext_sha256 IS NOT NULL;",
+        down: Some(
+            "ALTER TABLE sync_artifacts DROP COLUMN origin;
+             DROP INDEX sync_cutover_artifacts_logical;
+             DROP TABLE sync_cutover_artifacts;",
+        ),
+        rebuilds_read_models: false,
+        foreign_keys_off: false,
+    },
+    // Version 80 (personal-cfo-5ymg8.6, slice B; provisional: renumbered if another migration lands
     // first): `attachment_staging`, the ORIGIN's local copy of an attachment's crypto fields, keyed
     // by the attachment id. It is class 3: never replicated, exported or snapshotted. The attach
     // commands make an attachment's row (`attachments`, class 1) a product of `apply`, which reads
@@ -3026,7 +3086,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     // armed-vault refusal (N5: nothing to refuse; it is deliberately absent from
     // `CLASS_1_WRITING_MIGRATIONS`).
     Migration {
-        version: 79,
+        version: 80,
         name: "attachment_staging",
         up: "CREATE TABLE attachment_staging (
                  attachment_id         BLOB    PRIMARY KEY CHECK (length(attachment_id) = 16),
@@ -4663,11 +4723,11 @@ mod tests {
         );
         assert!(origin.is_ok(), "an unchanged cursor is not a move back");
 
-        // 70 to 79 (`sync_artifacts`, `sync_notices`, the outbox rebuild, the genesis identity, the
+        // 70 to 80 (`sync_artifacts`, `sync_notices`, the outbox rebuild, the genesis identity, the
         // artifact descriptor, the live closure, shared blobs, import identities, the dedupe
-        // decisions' new shape, the attachment staging) sit above 69: stepping to 68 reverts all
-        // eleven.
-        assert_eq!(migrate_down(&mut conn, 68).unwrap(), 11);
+        // decisions' new shape, the cutover attempt's artifacts, the attachment staging) sit above
+        // 69: stepping to 68 reverts all twelve.
+        assert_eq!(migrate_down(&mut conn, 68).unwrap(), 12);
         assert!(
             objects(&conn).is_empty(),
             "down drops both tables and every trigger"
@@ -4706,10 +4766,11 @@ mod tests {
                 "sync_artifacts"
             ]
         );
-        // 71 to 79 (`sync_notices`, the outbox rebuild, the genesis identity, the artifact
+        // 71 to 80 (`sync_notices`, the outbox rebuild, the genesis identity, the artifact
         // descriptor, the live closure, shared blobs, import identities, the dedupe decisions' new
-        // shape, the attachment staging) sit above 70: stepping to 69 reverts all ten.
-        assert_eq!(migrate_down(&mut conn, 69).unwrap(), 10);
+        // shape, the cutover attempt's artifacts, the attachment staging) sit above 70: stepping to
+        // 69 reverts all eleven.
+        assert_eq!(migrate_down(&mut conn, 69).unwrap(), 11);
         assert!(objects(&conn).is_empty());
         apply(&mut conn, MIGRATIONS).unwrap();
         let rows: i64 = conn
@@ -4835,10 +4896,11 @@ mod tests {
         assert!(insert("something_else", 16, 3).is_err());
         assert!(insert("import_discarded", 15, 3).is_err());
         assert!(insert("import_discarded", 16, -1).is_err());
-        // 72 to 79 (the outbox rebuild, the genesis identity, the artifact descriptor, the live
-        // closure, shared blobs, import identities, the dedupe decisions' new shape, the attachment
-        // staging) sit above 71: stepping to 70 reverts all nine.
-        assert_eq!(migrate_down(&mut conn, 70).unwrap(), 9);
+        // 72 to 80 (the outbox rebuild, the genesis identity, the artifact descriptor, the live
+        // closure, shared blobs, import identities, the dedupe decisions' new shape, the cutover
+        // attempt's artifacts, the attachment staging) sit above 71: stepping to 70 reverts all
+        // ten.
+        assert_eq!(migrate_down(&mut conn, 70).unwrap(), 10);
         let left: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%sync_notices%'",
@@ -4916,10 +4978,10 @@ mod tests {
         outbox_insert(&conn, 1, "Bound", "zeroblob(1)", "6", "zeroblob(2)").unwrap();
         outbox_insert(&conn, 2, "Pending", "NULL", "NULL", "NULL").unwrap();
 
-        // 73 to 79 (the genesis identity, the artifact descriptor, the live closure, shared blobs,
-        // import identities, the dedupe decisions' new shape, the attachment staging) sit above 72:
-        // step past them first.
-        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 7);
+        // 73 to 80 (the genesis identity, the artifact descriptor, the live closure, shared blobs,
+        // import identities, the dedupe decisions' new shape, the cutover attempt's artifacts, the
+        // attachment staging) sit above 72: step past them first.
+        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 8);
         assert_eq!(migrate_down(&mut conn, 71).unwrap(), 1);
 
         let rows: i64 = conn
@@ -4968,7 +5030,7 @@ mod tests {
         outbox_insert(&conn, 1, "Bound", "zeroblob(1)", "6", "NULL").unwrap();
         outbox_insert(&conn, 2, "Pending", "NULL", "NULL", "NULL").unwrap();
 
-        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 7);
+        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 8);
         assert!(migrate_down(&mut conn, 71).is_err());
 
         let applied: i64 = conn
@@ -5070,9 +5132,10 @@ mod tests {
         )
         .is_ok());
 
-        // 75 to 79 (the live closure, shared blobs, import identities, the dedupe decisions' new
-        // shape, the attachment staging) sit above 74: stepping to 73 reverts all six.
-        assert_eq!(migrate_down(&mut conn, 73).unwrap(), 6);
+        // 75 to 80 (the live closure, shared blobs, import identities, the dedupe decisions' new
+        // shape, the cutover attempt's artifacts, the attachment staging) sit above 74: stepping to
+        // 73 reverts all seven.
+        assert_eq!(migrate_down(&mut conn, 73).unwrap(), 7);
         let columns: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sync_artifacts')
@@ -5288,7 +5351,7 @@ mod tests {
             .unwrap();
         assert_eq!(leftover, 0, "the refusal leaves no temporary table");
         conn.execute("DELETE FROM sync_artifacts", []).unwrap();
-        // The refused attempts stepped 79, 78 and 77 down first, so only 76 is left to revert.
+        // The refused attempts stepped 80, 79, 78 and 77 down first, so only 76 is left to revert.
         assert_eq!(migrate_down(&mut conn, 75).unwrap(), 1);
         assert_eq!(count(&conn), 1);
         let duplicate = conn.execute(
@@ -5399,7 +5462,7 @@ mod tests {
             .unwrap();
         assert_eq!(index, 1);
 
-        assert_eq!(migrate_down(&mut conn, 74).unwrap(), 5);
+        assert_eq!(migrate_down(&mut conn, 74).unwrap(), 6);
         let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'sync_live_closure%'",

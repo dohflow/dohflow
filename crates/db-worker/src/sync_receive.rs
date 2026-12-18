@@ -140,6 +140,8 @@ pub fn receive_delta(
                     ciphertext_sha256: *hash,
                     index: part_index,
                     count: part_count,
+                    plaintext_sha256: artifact.plaintext_digest(),
+                    logical_metadata: plaintext.logical_metadata.to_vec(),
                 },
                 position,
             )),
@@ -155,7 +157,7 @@ pub fn receive_delta(
         // `check_delta` verified the canonical split of the same parts, so this cannot fail.
         let batch = join(batch_id, &blobs)
             .map_err(|_| ReceiveError::Mismatch(Mismatch::BatchNotCanonical(*batch_id)))?;
-        let refs: Vec<BatchPartRef> = parts.iter().map(|(part, _)| *part).collect();
+        let refs: Vec<BatchPartRef> = parts.iter().map(|(part, _)| part.clone()).collect();
         let discarded = worker.materialize_batch(key.key_epoch(), &refs, &batch, live)?;
         received.discarded_imports += discarded.len();
         received.batches += 1;

@@ -26,6 +26,8 @@ ghash = { workspace = true }
 sha2 = { workspace = true }
 hkdf = { workspace = true }
 hmac = { workspace = true }
+# The cutover's local-copy check compares a transport plaintext digest in constant time (C.9).
+subtle = { workspace = true }
 zeroize = { workspace = true }
 # The envelope seal and the receiver-path opener (personal-cfo-g3m.22) implement sync-core's
 # EnvelopeOpener. sync-core is pure format code and never depends on this crate.
