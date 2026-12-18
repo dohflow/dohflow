@@ -372,9 +372,10 @@ records on its task:
 1. the volume the build writes to;
 2. the free space on that volume, measured then with `df -k`: what is free, not
    the size of the disk;
-3. the measured peak of a comparable build: the same kind of build on this
-   machine, with the date and where it was recorded. An estimate is not a
-   measurement;
+3. the measured peak of a comparable build: the most space the same kind of
+   build was observed to take on that volume while it ran on this machine, with
+   the date and where it was recorded. An estimate is not a measurement, and
+   neither is a reading taken only after a build has ended;
 4. the reserve that must stay free beyond that peak, as a number with its reason;
 5. that no other heavy build is admitted or running: no other task carries an
    admission that has not reported its end, and no cargo, rustc or xcodebuild
@@ -391,12 +392,26 @@ enough, the build does not start: the task is held and says which input failed. 
 kind of build with no measured comparison is held until the owner approves a
 first measured run.
 
+A build that writes to more than one volume records items 1 to 4 for each of
+them, and the test above applies to each. The reserve covers what the readings
+behind the peak could have missed, as well as the machine's drift, so its
+reason says how that peak was observed. A comparison whose peak was not
+observed while the build ran, or was read too seldom to support a reserve, is
+not a measured comparison: a build that relies on it is held like one that has
+none.
+
 Nothing reserves the slot mechanically. The record and the check at the start
 are the whole protection, so the routing role (`00-overseer`) admits heavy builds
 one at a time and does not release a second task that needs one while the first
 has not reported its end. When the build ends, its session says so on the task
-and records what it used (free space before and after, and the size of its build
-output), which is the measured comparison for the next build of that kind. If a
+and records the peak it observed on each volume the build wrote to: the free
+space at the start, the lowest free space it read while the build ran (`df -k`
+on that volume), and how often it read. That observed peak is the measured
+comparison for the next build of that kind. The free space after the build and
+the size of its build output are recorded too, as context only: a build can
+take more space while it runs than it leaves behind, so they are not evidence
+of a peak. A record with no observed peak, or with too few readings to support
+a reserve, leaves that kind of build without a measured comparison. If a
 session stops without reporting, the routing role records the end once it has
 checked that the task's run is over and no such process remains.
 
