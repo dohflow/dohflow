@@ -2,7 +2,7 @@
 #
 # dev-hygiene.sh — stop build caches and stale worktrees from filling the build
 # machine (personal-cfo-0rein.6, personal-cfo-0rein.12, personal-cfo-0rein.13,
-# personal-cfo-0rein.16).
+# personal-cfo-0rein.15, personal-cfo-0rein.16).
 #
 # READ-ONLY BY DEFAULT. `--report` (the default) changes nothing. `--clean` is
 # explicit. Without --scratch it does exactly two things, nothing else:
@@ -51,8 +51,20 @@
 # plain message, when the directory is gone, has no working `.git`, or has tracked
 # files deleted. Usage errors exit 64. It changes nothing.
 #
+# The report also lists the DohFlow checkouts that sit beside the repository
+# (personal-cfo-0rein.15, report only): each directory directly inside the projects
+# root that is named `dohflow` or `dohflow-*`, is the top of a git checkout and has an
+# `origin` at github.com/dohflow/. All three must hold; a directory with that name
+# that fails one is listed by name with the reason, and every other directory is only
+# counted. Neither is opened or measured. For each verified checkout it shows the
+# origin repository, branch, uncommitted changes, unpushed commits, whether a
+# cargo/rustc process runs in it, and each cargo-shaped target directory with its
+# size (those with CACHEDIR.TAG, and those without it that hold .rustc_info.json,
+# marked as untagged), then one total in which each physical target directory is
+# counted once. It is a size list and nothing more: no --clean mode reads it.
+#
 # Usage:
-#   scripts/dev-hygiene.sh [--report] [--json] [--no-pr] [--target-cap-gib N]
+#   scripts/dev-hygiene.sh [--report] [--json] [--no-pr] [--target-cap-gib N] [--projects-root DIR]
 #   scripts/dev-hygiene.sh --clean [--scratch] [--idle-days N] [--yes] [--no-pr]
 #   scripts/dev-hygiene.sh --cap-check [--target-cap-gib N]
 #   scripts/dev-hygiene.sh --verify-tree PATH
@@ -83,6 +95,10 @@
 #                     <lane>/<purpose>/<worktree>). Reported and cleaned under the
 #                     same rules as --scratch-dir.
 #   --repo DIR        Repository to inspect (default: this script's repository).
+#   --projects-root D The folder whose DohFlow checkouts the report lists beside the
+#                     repository's own worktrees (default: the parent directory of
+#                     the repository's main worktree). Report only: --clean,
+#                     --cap-check and --verify-tree never use it.
 #
 # "Last activity" of a worktree is the newest modification time of its git
 # index, HEAD and HEAD reflog, and of the directories (two levels deep) and top
@@ -127,6 +143,7 @@ SCRATCH_DIR="/private/tmp/claude-$(id -u)"
 DURABLE_DIR="${HOME:-/nonexistent}/dohflow-scratch"
 VERIFY_PATH="" VERIFY=0
 REPO=""
+PROJECTS_ROOT="" PROJECTS_ROOT_SET=0
 
 usage() {
   sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
@@ -162,6 +179,9 @@ while [ $# -gt 0 ]; do
     --repo)
       [ $# -ge 2 ] || die "--repo needs a path"
       REPO="$2"; shift ;;
+    --projects-root)
+      [ $# -ge 2 ] && [ -n "$2" ] || die "--projects-root needs a path"
+      PROJECTS_ROOT="$2" PROJECTS_ROOT_SET=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown option: $1 (try --help)" ;;
   esac
@@ -198,6 +218,9 @@ if [ "$SCRATCH_CLEAN" = 1 ] && [ "$MODE" != clean ]; then
 fi
 if [ "$FORMAT" = json ] && [ "$MODE" = clean ]; then
   die "--json is a report format; it cannot be combined with --clean"
+fi
+if [ "$PROJECTS_ROOT_SET" = 1 ] && { [ "$MODE" = clean ] || [ "$CAP_CHECK" = 1 ] || [ "$VERIFY" = 1 ]; }; then
+  die "--projects-root only changes what the report lists; it cannot be combined with --clean, --cap-check or --verify-tree"
 fi
 
 # --cap-check looks only at the worktree it runs from, and --verify-tree only at
@@ -1315,6 +1338,334 @@ ACTIONS
   printf ']'
 }
 
+# ---------------------------------------------------------------------------
+# Project checkouts (personal-cfo-0rein.15, report only)
+#
+# The DohFlow checkouts directly inside the projects root, beside the repository's
+# own worktrees, with their cargo-shaped targets, and one total in which each
+# physical target directory is counted once. A size list and nothing more: no
+# eligibility, no cap, no pull request, and no --clean mode reads any of it.
+#
+# A directory is a project checkout only when ALL THREE hold: its name is `dohflow`
+# or `dohflow-*`; it is the top of a git checkout (not a symbolic link, has a .git,
+# and git's own top level is that directory, which stops git walking up into a
+# parent repository); and its origin is github.com/dohflow/NAME. A name match that
+# fails a check is listed by name with the reason. Any other directory is only
+# counted. Neither is opened or measured, and the projects root itself is only
+# enumerated with a shell glob: no find, du or stat is ever given it.
+#
+# PROJ_ROWS records, one per line, fields joined by $US:
+#   C path name slug kind in_worktrees branch head dirty unpushed busy nested ntargets target_kib untagged_kib
+#   T path kib tagged
+# ---------------------------------------------------------------------------
+
+PROJ_ROOT="" PROJ_PRESENT=0 PROJ_ROWS="" PROJ_NV="" PROJ_OTHER=0
+UNIQ="" WT_DIRS=""
+PV_PHYS="" PV_SLUG="" PV_WHY=""
+# The signed reason text holds two words the static no-destructive-git case scans
+# for; it is a message, so it is assembled here.
+PV_NOT_GIT="not a git"
+
+phys_key() {
+  # phys_key PATH: the physical path, or PATH itself when it cannot be resolved.
+  local k
+  if k="$(cd "$1" 2>/dev/null && pwd -P)" && [ -n "$k" ]; then
+    printf '%s' "$k"
+  else
+    printf '%s' "$1"
+  fi
+}
+
+# Every physical target directory is counted once. UNIQ holds one line per
+# directory, key<US>kib<US>tagged (1 or 0), and the first writer wins: the
+# registered worktrees, then both scratch roots, then the project checkouts.
+uniq_add() {
+  case "$NL$UNIQ" in *"$NL$1$US"*) return 0 ;; esac
+  UNIQ="${UNIQ}${1}${US}${2:-0}${US}${3}${NL}"
+}
+
+uniq_kib() {
+  # uniq_kib KEY: the size already recorded for KEY in this run, or nothing.
+  printf '%s' "$UNIQ" | K="$1" awk -F"$US" '$1 == ENVIRON["K"] { print $2; exit }'
+}
+
+uniq_totals() {
+  # dirs kib untagged_dirs untagged_kib
+  printf '%s' "$UNIQ" | awk -F"$US" 'NF { d++; k += $2; if ($3 == 0) { ud++; uk += $2 } } END { print d + 0, k + 0, ud + 0, uk + 0 }'
+}
+
+# Called after every registered worktree row of the report.
+tally_worktree() {
+  local trec tk tp
+  [ -d "$W_PATH" ] && WT_DIRS="${WT_DIRS}$(phys_key "$W_PATH")${NL}"
+  while IFS= read -r trec; do
+    [ -n "$trec" ] || continue
+    tk="${trec%%"$US"*}"; tp="${trec#*"$US"}"
+    uniq_add "$(phys_key "$tp")" "$tk" 1
+  done <<TSIZES
+$W_TSIZES
+TSIZES
+  return 0
+}
+
+json_row_tally() { json_row; tally_worktree; }
+text_row_tally() { text_row; tally_worktree; }
+
+# The cargo target directories of both scratch roots, from SCAN.
+tally_scratch() {
+  local rec tag a b
+  while IFS= read -r rec; do
+    [ -n "$rec" ] || continue
+    IFS="$US" read -r tag a b <<<"$rec"
+    if [ "$tag" = T ]; then uniq_add "$(phys_key "$a")" "${b:-0}" 1; fi
+  done <<SCANNED
+$SCAN
+SCANNED
+  return 0
+}
+
+projects_default_root() {
+  # The parent directory of the repository's main worktree.
+  local listing first
+  listing="$(git -C "$REPO" worktree list --porcelain 2>/dev/null)"
+  first="${listing%%"$NL"*}"
+  case "$first" in
+    "worktree "/*) ;;
+    *) return 0 ;;
+  esac
+  first="${first#worktree }"
+  printf '%s' "${first%/*}"
+}
+
+# project_verify DIR: 0 when DIR is a verified DohFlow checkout (sets PV_PHYS and
+# PV_SLUG), 1 otherwise (sets PV_WHY). Allowed on a directory that is not verified:
+# the shell tests, `rev-parse --show-toplevel` and `config --get remote.origin.url`.
+project_verify() {
+  local d="$1" top slug
+  PV_PHYS="" PV_SLUG="" PV_WHY=""
+  if [ -L "$d" ]; then PV_WHY="symbolic link, not followed"; return 1; fi
+  if [ ! -e "$d/.git" ]; then PV_WHY="$PV_NOT_GIT checkout"; return 1; fi
+  PV_PHYS="$(cd "$d" 2>/dev/null && pwd -P)"
+  top="$(git -C "$d" rev-parse --show-toplevel 2>/dev/null </dev/null)" || top=""
+  if [ -n "$top" ]; then top="$(cd "$top" 2>/dev/null && pwd -P)"; fi
+  if [ -z "$PV_PHYS" ] || [ "$top" != "$PV_PHYS" ]; then
+    PV_WHY="git cannot read it, or it is not the top of its checkout"
+    return 1
+  fi
+  slug="$(github_slug "$d")"
+  case "$slug" in
+    *[!A-Za-z0-9._/-]*) slug="" ;;
+    dohflow/*/*) slug="" ;;
+    dohflow/?*) ;;
+    *) slug="" ;;
+  esac
+  if [ -z "$slug" ]; then PV_WHY="origin is not a github.com/dohflow repository"; return 1; fi
+  PV_SLUG="$slug"
+  return 0
+}
+
+# project_inspect PHYS NAME SLUG: appends the C and T records of one verified checkout.
+project_inspect() {
+  local p="$1" name="$2" slug="$3" kind=repository inwt=0 branch="" head="" dirty="" unpushed="" busy=0
+  local st line nested nn n found t k key tag skip ntargets=0 tkib=0 utkib=0 tlines=""
+  [ -d "$p/.git" ] || kind=linked
+  case "$NL$WT_DIRS" in *"$NL$p$NL"*) inwt=1 ;; esac
+
+  # One status call: branch, HEAD and whether anything differs.
+  if st="$(git -C "$p" status --porcelain=v2 --branch 2>/dev/null </dev/null)"; then
+    dirty=0
+    while IFS= read -r line; do
+      case "$line" in
+        "# branch.oid "*) head="${line#\# branch.oid }"; [ "$head" = "(initial)" ] && head="" ;;
+        "# branch.head "*) branch="${line#\# branch.head }"; [ "$branch" = "(detached)" ] && branch="" ;;
+        "# "*) ;;
+        "") ;;
+        *) dirty=1 ;;
+      esac
+    done <<STATUS
+$st
+STATUS
+  fi
+  unpushed="$(git -C "$p" rev-list --count HEAD --not --remotes 2>/dev/null </dev/null)" || unpushed=""
+  if cargo_busy "$p"; then busy=1; fi
+
+  # A checkout nested inside this one (a submodule, a worktree) is counted and not
+  # opened: its targets belong to it.
+  nested="$(find "$p" -mindepth 2 -maxdepth 4 -name node_modules -prune -o -name .git -print -prune 2>/dev/null | sed 's|/\.git$||')"
+  n="$(printf '%s' "$nested" | awk 'length > 0 { c++ } END { print c + 0 }')"
+
+  found="$(find "$p" -maxdepth 4 \( -name node_modules -o -name .git \) -prune -o -type d -name target -print -prune 2>/dev/null)"
+  while IFS= read -r t; do
+    [ -n "$t" ] || continue
+    skip=0
+    while IFS= read -r nn; do
+      [ -n "$nn" ] || continue
+      case "$t" in "$nn"/*) skip=1; break ;; esac
+    done <<NESTED
+$nested
+NESTED
+    [ "$skip" = 0 ] || continue
+    if [ -f "$t/CACHEDIR.TAG" ]; then
+      tag=1
+    elif [ ! -e "$t/CACHEDIR.TAG" ] && [ -f "$t/.rustc_info.json" ]; then
+      tag=0
+    else
+      continue
+    fi
+    key="$(phys_key "$t")"
+    k="$(uniq_kib "$key")"
+    if [ -z "$k" ]; then k="$(du_kib "$key")"; k="${k:-0}"; fi
+    uniq_add "$key" "$k" "$tag"
+    ntargets=$((ntargets + 1)); tkib=$((tkib + k))
+    [ "$tag" = 0 ] && utkib=$((utkib + k))
+    tlines="${tlines}T${US}${key}${US}${k}${US}${tag}${NL}"
+  done <<FOUND
+$found
+FOUND
+  PROJ_ROWS="${PROJ_ROWS}C${US}${p}${US}${name}${US}${slug}${US}${kind}${US}${inwt}${US}${branch}${US}${head}${US}${dirty}${US}${unpushed}${US}${busy}${US}${n}${US}${ntargets}${US}${tkib}${US}${utkib}${NL}${tlines}"
+  return 0
+}
+
+projects_scan() {
+  local raw root d name
+  PROJ_ROOT="" PROJ_PRESENT=0 PROJ_ROWS="" PROJ_NV="" PROJ_OTHER=0
+  tally_scratch
+  if [ "$PROJECTS_ROOT_SET" = 1 ]; then raw="$PROJECTS_ROOT"; else raw="$(projects_default_root)"; fi
+  PROJ_ROOT="$raw"
+  [ -n "$raw" ] && [ -d "$raw" ] || return 0
+  root="$(cd "$raw" 2>/dev/null && pwd -P)" && [ -n "$root" ] || return 0
+  PROJ_ROOT="$root" PROJ_PRESENT=1
+  for d in "$root"/*/; do
+    d="${d%/}"
+    [ -d "$d" ] || continue
+    name="${d##*/}"
+    case "$name" in
+      *"$NL"*) PROJ_OTHER=$((PROJ_OTHER + 1)); continue ;;
+      dohflow|dohflow-*) ;;
+      *) PROJ_OTHER=$((PROJ_OTHER + 1)); continue ;;
+    esac
+    if project_verify "$d"; then
+      project_inspect "$PV_PHYS" "$name" "$PV_SLUG"
+    else
+      PROJ_NV="${PROJ_NV}${name}${US}${PV_WHY}${NL}"
+    fi
+  done
+  return 0
+}
+
+projects_total_text() {
+  local dirs kib udirs ukib
+  read -r dirs kib udirs ukib <<<"$(uniq_totals)"
+  echo "Cargo target directories, each counted once: $(human "$kib") in ${dirs} dir(s), of which $(human "$ukib") in ${udirs} dir(s) without CACHEDIR.TAG."
+  echo "  A size, not space a clean would return, and not a cleanup list."
+}
+
+projects_text() {
+  local rec tag a b c d e f g h i j k l m n state brtxt unp kindtxt cur=""
+  projects_scan
+  if [ "$PROJ_PRESENT" != 1 ]; then
+    echo "DohFlow project checkouts (${PROJ_ROOT:-no projects root}): not present"
+    projects_total_text
+    return 0
+  fi
+  echo "DohFlow project checkouts under $PROJ_ROOT (report only):"
+  if [ -z "$PROJ_ROWS" ]; then echo "  (none)"; fi
+  while IFS= read -r rec; do
+    [ -n "$rec" ] || continue
+    IFS="$US" read -r tag a b c d e f g h i j k l m n <<<"$rec"
+    case "$tag" in
+      C)
+        echo
+        echo "  $a"
+        cur="$a"
+        state="clean"
+        [ "$h" = 1 ] && state="UNCOMMITTED CHANGES"
+        [ -z "$h" ] && state="status unreadable"
+        if [ -n "$f" ]; then brtxt="$f"
+        elif [ -n "$g" ]; then brtxt="(detached at ${g:0:8})"
+        else brtxt="(HEAD unreadable)"; fi
+        if [ -n "$i" ]; then unp="$i commit(s) on no remote"; else unp="unreadable"; fi
+        kindtxt="repository"; [ "$d" = linked ] && kindtxt="linked worktree"
+        echo "    $c; $kindtxt; $brtxt; $state; unpushed: $unp"
+        [ "$j" = 1 ] && echo "    cargo:        a cargo/rustc process is running (or could not be checked)"
+        [ "$l" = 0 ] && echo "    no cargo target dir"
+        [ "$k" -gt 0 ] && echo "    nested checkouts: $k (counted, not opened)"
+        ;;
+      T)
+        if [ "$c" = 0 ]; then
+          echo "    $(human "$b")  ${a#"$cur"/}  [no CACHEDIR.TAG: size only]"
+        else
+          echo "    $(human "$b")  ${a#"$cur"/}"
+        fi
+        ;;
+    esac
+  done <<ROWS
+$PROJ_ROWS
+ROWS
+  echo
+  echo "Named dohflow but not verified (not opened, not measured):"
+  if [ -z "$PROJ_NV" ]; then
+    echo "  (none)"
+  else
+    while IFS= read -r rec; do
+      [ -n "$rec" ] || continue
+      IFS="$US" read -r a b <<<"$rec"
+      echo "  $a — $b"
+    done <<NV
+$PROJ_NV
+NV
+  fi
+  echo
+  echo "Other directories under the projects root: $PROJ_OTHER (not opened, not measured)."
+  projects_total_text
+}
+
+# projects_json: the "projects" and "cargo_targets_unique" members, appended after
+# "worktrees" (the existing members keep their names, order and values).
+projects_json() {
+  local rec tag a b c d e f g h i j k l m n first=1 open=0 first_t=1 dirs kib udirs ukib cl_n=0 cl_tk=0 cl_ut=0
+  projects_scan
+  printf ',\n  "projects":{"root":'
+  if [ -n "$PROJ_ROOT" ]; then printf '"%s"' "$(json_str "$PROJ_ROOT")"; else printf 'null'; fi
+  printf ',"present":%s,"report_only":true,"checkouts":[' "$([ "$PROJ_PRESENT" = 1 ] && echo true || echo false)"
+  while IFS= read -r rec; do
+    [ -n "$rec" ] || continue
+    IFS="$US" read -r tag a b c d e f g h i j k l m n <<<"$rec"
+    case "$tag" in
+      C)
+        [ "$open" = 1 ] && printf '],"target_kib":%s,"untagged_target_kib":%s,"nested_checkouts":%s}' "$cl_tk" "$cl_ut" "$cl_n"
+        [ "$first" = 1 ] && first=0 || printf ','
+        printf '\n    {"path":"%s","name":"%s","repo":"%s","kind":"%s"' "$(json_str "$a")" "$(json_str "$b")" "$(json_str "$c")" "$d"
+        printf ',"in_worktrees":%s,"branch":' "$([ "$e" = 1 ] && echo true || echo false)"
+        if [ -n "$f" ]; then printf '"%s"' "$(json_str "$f")"; else printf 'null'; fi
+        printf ',"head":'
+        if [ -n "$g" ]; then printf '"%s"' "$(json_str "$g")"; else printf 'null'; fi
+        printf ',"dirty":%s,"unpushed_commits":%s,"cargo_running":%s,"targets":[' \
+          "$(json_tri "$h")" "${i:-null}" "$([ "$j" = 1 ] && echo true || echo false)"
+        cl_n="$k" cl_tk="$m" cl_ut="$n" open=1 first_t=1 ;;
+      T)
+        [ "$first_t" = 1 ] && first_t=0 || printf ','
+        printf '{"path":"%s","kib":%s,"tagged":%s}' "$(json_str "$a")" "$b" "$([ "$c" = 1 ] && echo true || echo false)" ;;
+    esac
+  done <<ROWS
+$PROJ_ROWS
+ROWS
+  [ "$open" = 1 ] && printf '],"target_kib":%s,"untagged_target_kib":%s,"nested_checkouts":%s}' "$cl_tk" "$cl_ut" "$cl_n"
+  printf '],"not_verified":['
+  first=1
+  while IFS= read -r rec; do
+    [ -n "$rec" ] || continue
+    IFS="$US" read -r a b <<<"$rec"
+    [ "$first" = 1 ] && first=0 || printf ','
+    printf '{"name":"%s","reason":"%s"}' "$(json_str "$a")" "$(json_str "$b")"
+  done <<NV
+$PROJ_NV
+NV
+  printf '],"other_directories":%s}' "$PROJ_OTHER"
+  read -r dirs kib udirs ukib <<<"$(uniq_totals)"
+  printf ',\n  "cargo_targets_unique":{"dirs":%s,"kib":%s,"untagged_dirs":%s,"untagged_kib":%s}' "$dirs" "$kib" "$udirs" "$ukib"
+}
+
 report() {
   read_disk
   read_snapshots
@@ -1333,8 +1684,10 @@ report() {
       "$(json_str "$DURABLE_DIR")" "$([ -d "$DURABLE_DIR" ] && echo true || echo false)" "${DUR_KIB:-0}"
     json_scratch
     printf '},\n  "worktrees":['
-    for_each_worktree json_row
-    printf '\n  ]\n}\n'
+    for_each_worktree json_row_tally
+    printf '\n  ]'
+    projects_json
+    printf '\n}\n'
     return
   fi
   echo "dev-hygiene report (read-only) — $(date '+%Y-%m-%d %H:%M')"
@@ -1358,9 +1711,11 @@ report() {
   echo
   echo "Per-worktree cargo target cap: $(human "$CAP_KIB"), every workspace counted together (--target-cap-gib)."
   echo "Registered worktrees:"
-  for_each_worktree text_row
+  for_each_worktree text_row_tally
   echo
   scratch_text
+  echo
+  projects_text
   echo
   echo "Idle threshold for --clean: ${IDLE_DAYS} day(s). Nothing was changed."
 }

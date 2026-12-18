@@ -453,6 +453,29 @@ gone and still pass. So:
   scratch root appear as a size and are never opened. It is read-only, and costs
   one `du` walk per session folder plus the `git` and `gh` calls per checkout
   (`--no-pr` skips `gh`).
+- The project checkouts report (`personal-cfo-0rein.15`, report only). The report
+  also lists the DohFlow checkouts that sit beside the repository: each directory
+  directly inside the projects root (`--projects-root DIR`; the default is the
+  parent directory of the repository's main worktree, the folder that holds the
+  standing role checkouts) that is named `dohflow` or `dohflow-<something>`, is the
+  top of a git checkout, and has an `origin` at `github.com/dohflow/`. All three
+  must hold. A directory with that name that fails a check is listed by name with
+  the reason, and every other directory is only counted; neither is opened or
+  measured. For each verified checkout the report shows the origin repository,
+  the branch or HEAD, uncommitted changes, commits that exist on no remote,
+  whether a cargo/rustc process is running in it, and each cargo-shaped `target/`
+  directory with its size: those with `CACHEDIR.TAG`, and those without it that
+  hold `.rustc_info.json`, marked as untagged. A checkout nested inside one (a
+  submodule, a worktree) is counted and not opened. The section ends with one
+  total in which each physical target directory is counted once across the
+  registered worktrees, both scratch roots and the project checkouts (`--json`:
+  `projects` and `cargo_targets_unique`). **It is a size list and nothing more.**
+  A size there is not space a clean would return, and nothing there is marked
+  eligible, safe or over a cap. `--clean`, `--clean --scratch` and `--cap-check`
+  never use the projects root or this list, and never treat an untagged directory
+  as a cargo target, so what they and the role rules below allow is exactly what
+  they allowed before. It costs one `du` per target directory not already
+  measured and a few `git` calls per checkout, and makes no `gh` call.
 - `scripts/dev-hygiene.sh --clean [--idle-days N] [--yes]` shows its plan and asks
   for confirmation (`--yes` skips the question). It does exactly two things:
   `cargo clean` in worktrees idle for at least N days (default 3) that have no
