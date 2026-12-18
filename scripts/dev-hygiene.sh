@@ -1368,14 +1368,35 @@ PV_PHYS="" PV_SLUG="" PV_WHY=""
 # for; it is a message, so it is assembled here.
 PV_NOT_GIT="not a git"
 
+# Keep raw paths for filesystem operations. Resolve links before '..', protect
+# trailing newlines from command substitution, and check identity before use.
+project_physical() {
+  local out
+  out="$(unset CDPATH; cd -P -- "$1" 2>/dev/null && pwd -P && printf .)" || return 1
+  PROJECT_PHYS="${out%"$NL."}"
+  [[ "$PROJECT_PHYS" = /* && "$PROJECT_PHYS" -ef "$1" ]]
+}
+
+# Encode once at the record boundary. JSON string contents are also safe for
+# single-line text and for the newline/US-delimited tally, even for literal
+# backslashes next to escapes. Never turn a record back into a filesystem path.
+project_field() {
+  local LC_ALL=C s="$1" i ch
+  case "$s" in *[[:cntrl:]]*|*'"'*|*\\*) ;; *) printf '%s' "$s"; return ;; esac
+  for ((i=0; i<${#s}; i++)); do
+    ch=${s:i:1}
+    case "$ch" in
+      $'\n') printf '%s' '\n' ;;
+      $'\t') printf '%s' '\t' ;;
+      '"'|\\) printf '\\%s' "$ch" ;;
+      [[:cntrl:]]) printf '\\u%04x' "'$ch" ;;
+      *) printf '%s' "$ch" ;;
+    esac
+  done
+}
+
 phys_key() {
-  # phys_key PATH: the physical path, or PATH itself when it cannot be resolved.
-  local k
-  if k="$(cd "$1" 2>/dev/null && pwd -P)" && [ -n "$k" ]; then
-    printf '%s' "$k"
-  else
-    printf '%s' "$1"
-  fi
+  if project_physical "$1"; then project_field "$PROJECT_PHYS"; else project_field "$1"; fi
 }
 
 # Every physical target directory is counted once. UNIQ holds one line per
@@ -1428,15 +1449,15 @@ SCANNED
 
 projects_default_root() {
   # The parent directory of the repository's main worktree.
-  local listing first
-  listing="$(git -C "$REPO" worktree list --porcelain 2>/dev/null)"
-  first="${listing%%"$NL"*}"
+  local first
+  IFS= read -r -d '' first < <(git -C "$REPO" worktree list --porcelain -z 2>/dev/null) || return 0
   case "$first" in
     "worktree "/*) ;;
     *) return 0 ;;
   esac
   first="${first#worktree }"
-  printf '%s' "${first%/*}"
+  PROJ_ROOT="${first%/*}"
+  [ -n "$PROJ_ROOT" ] || PROJ_ROOT=/
 }
 
 # project_verify DIR: 0 when DIR is a verified DohFlow checkout (sets PV_PHYS and
@@ -1447,13 +1468,13 @@ project_verify() {
   PV_PHYS="" PV_SLUG="" PV_WHY=""
   if [ -L "$d" ]; then PV_WHY="symbolic link, not followed"; return 1; fi
   if [ ! -e "$d/.git" ]; then PV_WHY="$PV_NOT_GIT checkout"; return 1; fi
-  PV_PHYS="$(cd "$d" 2>/dev/null && pwd -P)"
-  top="$(git -C "$d" rev-parse --show-toplevel 2>/dev/null </dev/null)" || top=""
-  if [ -n "$top" ]; then top="$(cd "$top" 2>/dev/null && pwd -P)"; fi
-  if [ -z "$PV_PHYS" ] || [ "$top" != "$PV_PHYS" ]; then
+  if ! project_physical "$d" ||
+     ! top="$(git -C "$d" rev-parse --show-toplevel 2>/dev/null </dev/null && printf .)" ||
+     [[ ! "${top%"$NL."}" -ef "$PROJECT_PHYS" ]]; then
     PV_WHY="git cannot read it, or it is not the top of its checkout"
     return 1
   fi
+  PV_PHYS="$PROJECT_PHYS"
   slug="$(github_slug "$d")"
   case "$slug" in
     *[!A-Za-z0-9._/-]*) slug="" ;;
@@ -1468,26 +1489,24 @@ project_verify() {
 
 # project_walk DIR DEPTH: the one walk of a verified checkout. It records the
 # cargo-shaped directories (a directory named target, at most four levels down) in
-# PW_TARGETS, one per line, and counts the checkouts nested inside in PW_NESTED
+# PW_TARGETS, one per array element, and counts nested checkouts in PW_NESTED
 # (a .git two to four levels down). It is a shell glob walk, so a path is never
 # split or re-read: a directory is pruned at the moment it is found, never listed
 # first and filtered afterwards. Pruned and never opened: node_modules, .git, a
 # directory that holds a .git of its own (a nested checkout, whatever its name),
-# a target, a symbolic link, and a directory whose name holds a control character
-# (it cannot be listed safely).
-PW_TARGETS="" PW_NESTED=0
+# a target or a symbolic link.
 project_walk() {
   local dir="$1" e name d=$(( $2 + 1 ))
   for e in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
     if [ ! -d "$e" ] || [ -L "$e" ]; then continue; fi
     name="${e##*/}"
-    case "$name" in node_modules|.git|*[[:cntrl:]]*) continue ;; esac
+    case "$name" in node_modules|.git) continue ;; esac
     if [ -e "$e/.git" ] || [ -L "$e/.git" ]; then
       if [ "$d" -le 3 ]; then PW_NESTED=$((PW_NESTED + 1)); fi
       continue
     fi
     if [ "$name" = target ]; then
-      PW_TARGETS="${PW_TARGETS}${e}${NL}"
+      PW_TARGETS+=("$e")
       continue
     fi
     if [ "$d" -lt 4 ]; then project_walk "$e" "$d"; fi
@@ -1498,9 +1517,12 @@ project_walk() {
 # project_inspect PHYS NAME SLUG: appends the C and T records of one verified checkout.
 project_inspect() {
   local p="$1" name="$2" slug="$3" kind=repository inwt=0 branch="" head="" dirty="" unpushed="" busy=0
-  local st line n found t k key tag ntargets=0 tkib=0 utkib=0 tlines=""
+  local st line n t k key tag ntargets=0 tkib=0 utkib=0 tlines="" path_field
+  local -a PW_TARGETS=()
+  local PW_NESTED=0
   [ -d "$p/.git" ] || kind=linked
-  case "$NL$WT_DIRS" in *"$NL$p$NL"*) inwt=1 ;; esac
+  path_field="$(project_field "$p")"
+  case "$NL$WT_DIRS" in *"$NL$path_field$NL"*) inwt=1 ;; esac
 
   # One status call: branch, HEAD and whether anything differs.
   if st="$(git -C "$p" status --porcelain=v2 --branch 2>/dev/null </dev/null)"; then
@@ -1523,12 +1545,10 @@ STATUS
   # One walk of the checkout (project_walk): the cargo-shaped directories named
   # target, and the count of checkouts nested inside this one (a submodule, a
   # worktree), which are counted and never opened.
-  PW_TARGETS="" PW_NESTED=0
   project_walk "$p" 0
   n="$PW_NESTED"
-  found="$PW_TARGETS"
-  while IFS= read -r t; do
-    [ -n "$t" ] || continue
+  # Bash 3.2 with nounset needs the guard for an empty array.
+  for t in ${PW_TARGETS[@]+"${PW_TARGETS[@]}"}; do
     if [ -f "$t/CACHEDIR.TAG" ]; then
       tag=1
     elif [ ! -e "$t/CACHEDIR.TAG" ] && [ -f "$t/.rustc_info.json" ]; then
@@ -1538,44 +1558,43 @@ STATUS
     fi
     key="$(phys_key "$t")"
     k="$(uniq_kib "$key")"
-    if [ -z "$k" ]; then k="$(du_kib "$key")"; k="${k:-0}"; fi
+    if [ -z "$k" ]; then
+      # du echoes the path; continuation lines are never sizes.
+      k="$(du -sk "$t" 2>/dev/null | awk 'NR == 1 { print $1 }')"
+      k="${k:-0}"
+    fi
     uniq_add "$key" "$k" "$tag"
     ntargets=$((ntargets + 1)); tkib=$((tkib + k))
     [ "$tag" = 0 ] && utkib=$((utkib + k))
     tlines="${tlines}T${US}${key}${US}${k}${US}${tag}${NL}"
-  done <<FOUND
-$found
-FOUND
-  PROJ_ROWS="${PROJ_ROWS}C${US}${p}${US}${name}${US}${slug}${US}${kind}${US}${inwt}${US}${branch}${US}${head}${US}${dirty}${US}${unpushed}${US}${busy}${US}${n}${US}${ntargets}${US}${tkib}${US}${utkib}${NL}${tlines}"
+  done
+  PROJ_ROWS="${PROJ_ROWS}C${US}${path_field}${US}$(project_field "$name")${US}${slug}${US}${kind}${US}${inwt}${US}${branch}${US}${head}${US}${dirty}${US}${unpushed}${US}${busy}${US}${n}${US}${ntargets}${US}${tkib}${US}${utkib}${NL}${tlines}"
   return 0
 }
 
 projects_scan() {
-  local raw root d name
+  local root d name PROJECT_PHYS
   PROJ_ROOT="" PROJ_PRESENT=0 PROJ_ROWS="" PROJ_NV="" PROJ_OTHER=0
   tally_scratch
-  if [ "$PROJECTS_ROOT_SET" = 1 ]; then raw="$PROJECTS_ROOT"; else raw="$(projects_default_root)"; fi
-  # A root whose path holds a control character cannot be listed safely: it is
-  # reported as not present, with no root named.
-  case "$raw" in *[[:cntrl:]]*) return 0 ;; esac
-  PROJ_ROOT="$raw"
-  [ -n "$raw" ] && [ -d "$raw" ] || return 0
-  root="$(cd "$raw" 2>/dev/null && pwd -P)" && [ -n "$root" ] || return 0
-  case "$root" in *[[:cntrl:]]*) PROJ_ROOT=""; return 0 ;; esac
-  PROJ_ROOT="$root" PROJ_PRESENT=1
-  for d in "$root"/*/; do
+  if [ "$PROJECTS_ROOT_SET" = 1 ]; then PROJ_ROOT="$PROJECTS_ROOT"; else projects_default_root; fi
+  if [ -z "$PROJ_ROOT" ] || ! project_physical "$PROJ_ROOT"; then
+    PROJ_ROOT="$(project_field "$PROJ_ROOT")"
+    return 0
+  fi
+  root="$PROJECT_PHYS"
+  PROJ_ROOT="$(project_field "$root")" PROJ_PRESENT=1
+  for d in "${root%/}"/*/; do
     d="${d%/}"
     [ -d "$d" ] || continue
     name="${d##*/}"
     case "$name" in
-      *[[:cntrl:]]*) PROJ_OTHER=$((PROJ_OTHER + 1)); continue ;;
       dohflow|dohflow-*) ;;
       *) PROJ_OTHER=$((PROJ_OTHER + 1)); continue ;;
     esac
     if project_verify "$d"; then
       project_inspect "$PV_PHYS" "$name" "$PV_SLUG"
     else
-      PROJ_NV="${PROJ_NV}${name}${US}${PV_WHY}${NL}"
+      PROJ_NV="${PROJ_NV}$(project_field "$name")${US}${PV_WHY}${NL}"
     fi
   done
   return 0
@@ -1653,7 +1672,7 @@ projects_json() {
   local rec tag a b c d e f g h i j k l m n first=1 open=0 first_t=1 dirs kib udirs ukib cl_n=0 cl_tk=0 cl_ut=0
   projects_scan
   printf ',\n  "projects":{"root":'
-  if [ -n "$PROJ_ROOT" ]; then printf '"%s"' "$(json_str "$PROJ_ROOT")"; else printf 'null'; fi
+  if [ -n "$PROJ_ROOT" ]; then printf '"%s"' "$PROJ_ROOT"; else printf 'null'; fi
   printf ',"present":%s,"report_only":true,"checkouts":[' "$([ "$PROJ_PRESENT" = 1 ] && echo true || echo false)"
   while IFS= read -r rec; do
     [ -n "$rec" ] || continue
@@ -1662,7 +1681,7 @@ projects_json() {
       C)
         [ "$open" = 1 ] && printf '],"target_kib":%s,"untagged_target_kib":%s,"nested_checkouts":%s}' "$cl_tk" "$cl_ut" "$cl_n"
         [ "$first" = 1 ] && first=0 || printf ','
-        printf '\n    {"path":"%s","name":"%s","repo":"%s","kind":"%s"' "$(json_str "$a")" "$(json_str "$b")" "$(json_str "$c")" "$d"
+        printf '\n    {"path":"%s","name":"%s","repo":"%s","kind":"%s"' "$a" "$b" "$(json_str "$c")" "$d"
         printf ',"in_worktrees":%s,"branch":' "$([ "$e" = 1 ] && echo true || echo false)"
         if [ -n "$f" ]; then printf '"%s"' "$(json_str "$f")"; else printf 'null'; fi
         printf ',"head":'
@@ -1672,7 +1691,7 @@ projects_json() {
         cl_n="$k" cl_tk="$m" cl_ut="$n" open=1 first_t=1 ;;
       T)
         [ "$first_t" = 1 ] && first_t=0 || printf ','
-        printf '{"path":"%s","kib":%s,"tagged":%s}' "$(json_str "$a")" "$b" "$([ "$c" = 1 ] && echo true || echo false)" ;;
+        printf '{"path":"%s","kib":%s,"tagged":%s}' "$a" "$b" "$([ "$c" = 1 ] && echo true || echo false)" ;;
     esac
   done <<ROWS
 $PROJ_ROWS
@@ -1684,7 +1703,7 @@ ROWS
     [ -n "$rec" ] || continue
     IFS="$US" read -r a b <<<"$rec"
     [ "$first" = 1 ] && first=0 || printf ','
-    printf '{"name":"%s","reason":"%s"}' "$(json_str "$a")" "$(json_str "$b")"
+    printf '{"name":"%s","reason":"%s"}' "$a" "$(json_str "$b")"
   done <<NV
 $PROJ_NV
 NV

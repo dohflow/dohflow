@@ -1163,6 +1163,7 @@ for t in git du find stat; do
   cat > "$TRACEBIN/$t" <<STUB
 #!/usr/bin/env bash
 printf '%s\t%s\t%s\n' "$t" "\$PWD" "\$*" >> "$TRACELOG"
+if [ "$t" = du ]; then printf '%s\0' "\$@" >> "$TRACELOG.du"; fi
 exec "$real" "\$@"
 STUB
   chmod +x "$TRACEBIN/$t"
@@ -1356,24 +1357,39 @@ TRACED
   ptarget "$PEDGE/dohflow-demo/vendor/inner/target" tag 70000
   mkdir -p "$PEDGE/dohflow-demo/sub"; git init -q "$PEDGE/dohflow-demo/sub/target"
   : > "$PEDGE/dohflow-demo/sub/target/CACHEDIR.TAG"; head -c 60000 /dev/zero > "$PEDGE/dohflow-demo/sub/target/blob"
-  mkdir -p "$PEDGE/dohflow-x${TAB}y" "$PEDGE/dohflow-y${NL}z"
+  odd="dohflow-with${TAB}tab${NL}"
+  plain="dohflow-x${TAB}y${NL}z"
+  mkdir -p "$PEDGE/$plain"
+  prepo "$PEDGE/$odd" https://github.com/dohflow/odd.git odd
+  ptarget "$PEDGE/$odd/target" tag 48000
+  sub=$'x\ty\037"\\n'
+  ptarget "$PEDGE/dohflow-demo/$sub/target" untagged 44000
   run_e() { ( cd "$PEDGE" && "$SCRIPT" --repo "$TMP/pedge-main" --projects-root "$PEDGE" --scratch-dir "$TMP/no-scratch" --scratch-root "$TMP/no-durable" --no-pr "$@" ); }
-  : > "$TRACELOG"
+  : > "$TRACELOG"; : > "$TRACELOG.du"
   ejson="$( export PATH="$TRACEBIN:$PATH"; run_e --json 2>&1 )"; rce=$?
   etext="$(run_e 2>&1)"
   [ "$rce" = 0 ] && printf '%s' "$ejson" | jq -e . >/dev/null 2>&1 && pass "JSON: valid when a folder name holds a tab or a newline" || fail "JSON edge (exit $rce): $ejson"
-  [ "$(jq -c '[.projects.checkouts[].name, .projects.other_directories, (.projects.not_verified | length)]' <<<"$ejson")" = '["dohflow-demo",3,0]' ] && pass "JSON: a name with a tab or a newline is counted as an other directory, never listed or opened" || fail "JSON edge rows: $(jq -c .projects <<<"$ejson")"
-  [ "$(jq -c '.projects.checkouts[0] | [(.targets | map(.path)), .nested_checkouts]' <<<"$ejson")" = "[[\"$PEDGE/dohflow-demo/crates/x/target\"],2]" ] && pass "JSON: only the real target is listed; a path with a newline is skipped whole, never split into fragments" || fail "JSON edge targets: $(jq -c '.projects.checkouts[0]' <<<"$ejson")"
-  [ "$(jq -c '.cargo_targets_unique | [.dirs, .kib, .untagged_dirs]' <<<"$ejson")" = "[1,$(pk "$PEDGE/dohflow-demo/crates/x/target"),0]" ] && pass "JSON: the total holds that one target and nothing foreign" || fail "JSON edge total: $(jq -c .cargo_targets_unique <<<"$ejson")"
-  bad=0
-  while IFS="$TAB" read -r tool _cwd args; do
-    case "$tool" in du) ;; *) continue ;; esac
-    case "$args" in
-      "-sk $PEDGE/dohflow-demo/crates/x/target") ;;
-      *"$PEDGE"*|*notes/target*|*vendor*) bad=1; echo "    du was given: $args" >&2 ;;
-    esac
-  done < "$TRACELOG"
-  [ "$bad" = 0 ] && grep -q -F -- "du${TAB}$PEDGE${TAB}-sk $PEDGE/dohflow-demo/crates/x/target" "$TRACELOG" && pass "traced: du measures the real target only; no nested, node_modules, split-path or sibling directory is measured" || fail "traced: du reached a foreign directory"
+  jq -e --arg odd "$odd" --arg plain "$plain" --arg root "$PEDGE" '.projects |
+    [.checkouts[].name] == ["dohflow-demo",$odd] and .other_directories == 1 and
+    .checkouts[1].path == ($root+"/"+$odd) and .checkouts[0].nested_checkouts == 2 and
+    .not_verified == [{name:$plain,reason:"not a git checkout"}]' <<<"$ejson" >/dev/null &&
+    pass "JSON: control characters round-trip in verified and unverified names" || fail "JSON edge membership"
+  t1="$PEDGE/dohflow-demo/build${NL}notes/target"; t2="$PEDGE/dohflow-demo/crates/x/target"
+  t3="$PEDGE/dohflow-demo/$sub/target"; t4="$PEDGE/$odd/target"
+  # du echoes its operand, which can itself span lines. Only the first field is a size.
+  edge_kib() { du -sk "$1" | awk 'NR == 1 { print $1 }'; }
+  uk=$(( $(edge_kib "$t1") + $(edge_kib "$t3") ))
+  total=$(( uk + $(edge_kib "$t2") + $(edge_kib "$t4") ))
+  jq -e --arg a "$t1" --arg b "$t2" --arg c "$t3" --arg d "$t4" --argjson k "$total" --argjson u "$uk" '
+    [.projects.checkouts[].targets[].path] == [$a,$b,$c,$d] and
+    .cargo_targets_unique == {dirs:4,kib:$k,untagged_dirs:2,untagged_kib:$u}' <<<"$ejson" >/dev/null &&
+    pass "JSON: intact target paths and exact sizes, including record separators" || fail "JSON edge targets or total"
+  printf '%s\0' -sk "$t1" -sk "$t2" -sk "$t3" -sk "$t4" | cmp -s - "$TRACELOG.du" &&
+    pass "traced: exactly four intact du operands, no split or sibling path" || fail "unexpected du operands"
+  grep -Fxq "  $PEDGE/dohflow-with\ttab\n" <<<"$etext" && grep -Fxq '  dohflow-x\ty\nz — not a git checkout' <<<"$etext" &&
+    grep -Fq '  build\nnotes/target  [no CACHEDIR.TAG: size only]' <<<"$etext" &&
+    grep -Fq '  x\ty\u001f\"\\n/target  [no CACHEDIR.TAG: size only]' <<<"$etext" &&
+    pass "text: escaped paths stay on one line" || fail "text edge paths"
   bad=0
   while IFS="$TAB" read -r tool _cwd args; do
     case "$tool" in find|stat) ;; *) continue ;; esac
@@ -1381,15 +1397,28 @@ TRACED
   done < "$TRACELOG"
   [ "$bad" = 0 ] && pass "traced: no find or stat is given anything under the checkout or the projects folder" || fail "traced: find or stat reached a project path"
   eall="$(sed "s|$TMP|TMP|g" <<<"$ejson$NL$etext")"
-  if grep -q -E -- 'notes|vendor|node_modules|sub/target|inner|dohflow-x|dohflow-y' <<<"$eall"; then fail "the output names a foreign or nested path: $(grep -E -- 'notes|vendor|node_modules|sub/target|inner|dohflow-x|dohflow-y' <<<"$eall" | head -n 3)"; else pass "no output line names the sibling, node_modules, nested or odd-named directories"; fi
+  if grep -q -E -- '/notes/target|vendor|node_modules|sub/target|inner' <<<"$eall"; then fail "the output names a foreign or nested path"; else pass "no output line names the sibling, node_modules or nested directories"; fi
   grep -q -F -- "nested checkouts: 2 (counted, not opened)" <<<"$etext" && pass "text: two nested checkouts are counted (the one holding another, and the one named target); the one in node_modules is not" || fail "text nested: $(grep -F nested <<<"$etext")"
 
-  # a projects root whose own path holds a control character is reported as not present
-  mkdir -p "$TMP/ctl${TAB}root/dohflow-z"
-  cjson="$(run_p --json --projects-root "$TMP/ctl${TAB}root" 2>&1)"
-  printf '%s' "$cjson" | jq -e . >/dev/null 2>&1 && [ "$(jq -c '.projects | [.root, .present, .other_directories]' <<<"$cjson")" = "[null,false,0]" ] && pass "JSON: a projects root with a tab in its path is valid JSON, not present, and not walked" || fail "JSON control root: $cjson"
-  ctext="$(run_p --projects-root "$TMP/ctl${TAB}root" 2>&1)"
-  [ "$(awk '/^DohFlow project checkouts/ { f = 1 } /^Idle threshold for --clean/ { f = 0 } f' <<<"$ctext")" = "DohFlow project checkouts (no projects root): not present" ] && pass "text: and it is one line" || fail "text control root: $ctext"
+  # Neither logical folding of link/.. nor stripping a trailing newline may select PEDGE.
+  mkdir -p "$TMP/intended/child" "$PEDGE$NL" "$TMP/search/intended/dohflow-z"
+  ln -s "$TMP/intended/child" "$PEDGE/link"
+  ln -s "$PEDGE$NL" "$TMP/newline-link"
+  check_root() {
+    local result
+    : > "$TRACELOG"; : > "$TRACELOG.du"
+    result="$(cd "$TMP" && CDPATH="$TMP/search" PATH="$TRACEBIN:$PATH" "$SCRIPT" --repo "$TMP/pedge-main" \
+      --scratch-dir "$TMP/no-scratch" --scratch-root "$TMP/no-durable" --no-pr --json --projects-root "$1")" &&
+      jq -e --arg root "$2" --argjson others "$4" '.projects.root == $root and .projects.present and .projects.checkouts == [] and
+        .projects.not_verified == [] and .projects.other_directories == $others and .cargo_targets_unique.dirs == 0' <<<"$result" >/dev/null &&
+      [ -s "$TRACELOG" ] && [ ! -s "$TRACELOG.du" ] && ! grep -Fq "$PEDGE/" "$TRACELOG" &&
+      pass "physical root: $3, no sibling access" || fail "wrong root or foreign access: $3"
+  }
+  check_root "$PEDGE/link/.." "$TMP/intended" 'link/..' 1
+  check_root "$TMP/newline-link" "$PEDGE$NL" 'alias ending in newline' 0
+  check_root intended "$TMP/intended" 'relative path despite CDPATH' 1
+  ctext="$(run_p --projects-root "$PEDGE$NL" 2>&1)"
+  grep -Fxq "DohFlow project checkouts under $PEDGE\n (report only):" <<<"$ctext" && pass "text: root escaped on one line" || fail "text control root"
 
   # an option in place of the value is a missing value
   for opt in --json --cap-check --clean --report -x; do
