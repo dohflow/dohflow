@@ -1535,6 +1535,50 @@ TRACED
   subrows="$(run_s --json)"
   jq -e '.projects.checkouts[] | select(.name == "dohflow-untracked") | .dirty == true' <<<"$subrows" >/dev/null &&
     pass "untracked parent file beside nested checkout detected" || fail "missed untracked parent file"
+
+  # --- a gitlink spelled differently from its directory (a case-insensitive volume) ---
+  # Index entries Lib and Build/target/sub; directories lib and build/target hold tagged targets
+  # whose size is a payload only du could add. Whether the two spellings name one directory is a
+  # property of this volume, so the expectation follows it: the same directory is never measured
+  # or listed, and two distinct directories (a case-sensitive volume) still are.
+  PAL="$TMP/progs-alias"; mkdir -p "$PAL"
+  al="$PAL/dohflow-alias"
+  prepo "$al" https://github.com/dohflow/alias-fixture.git alias-fixture
+  al_oid="$(git -C "$al" rev-parse HEAD)"
+  git -C "$al" update-index --add --cacheinfo "160000,$al_oid,Lib" --cacheinfo "160000,$al_oid,Build/target/sub"
+  mkdir -p "$al/lib" "$al/build"
+  ptarget "$al/lib/target" tag 98304; ptarget "$al/build/target" tag 98304; ptarget "$al/src/target" tag 4096
+  if [ "$al/Lib" -ef "$al/lib" ] && [ "$al/Build" -ef "$al/build" ]; then al_same=1; else al_same=0; fi
+  run_a() { ( cd "$PAL" && "$SCRIPT" --repo "$TMP/pedge-main" --projects-root "$PAL" --scratch-dir "$TMP/no-scratch" --scratch-root "$TMP/no-durable" --no-pr "$@" ); }
+  : > "$TRACELOG"; : > "$TRACELOG.du"
+  ajson="$( export PATH="$TRACEBIN:$PATH"; run_a --json 2>&1 )"; rca=$?
+  al_kib=$(( $(pk "$al/src/target") ))
+  if [ "$al_same" = 1 ]; then
+    [ "$rca" = 0 ] && jq -e --arg a "$al/src/target" --argjson k "$al_kib" '.projects.checkouts[0].targets == [{path:$a,kib:$k,tagged:true}] and
+      .cargo_targets_unique.dirs == 1 and .cargo_targets_unique.kib == $k' <<<"$ajson" >/dev/null &&
+      printf '%s\0' -sk "$al/src/target" | cmp -s - "$TRACELOG.du" &&
+      pass "case alias (this volume folds case): the aliased gitlink and the target above one are never measured or listed; a sibling target is" ||
+      fail "case alias: exit $rca $ajson"
+  else
+    echo "    note — this volume keeps Lib and lib apart; checking that distinct paths are still measured" >&2
+    [ "$rca" = 0 ] && jq -e '[.projects.checkouts[0].targets[].path | sub("^.*/dohflow-alias/"; "")] | sort == ["build/target","lib/target","src/target"]' <<<"$ajson" >/dev/null &&
+      pass "case-sensitive volume: distinct spellings are distinct paths and stay measured" || fail "case-sensitive alias: exit $rca $ajson"
+  fi
+
+  # --- a pathspec mode inherited from the caller must not change the report ---
+  : > "$TRACELOG"
+  ref="$(run_s --json 2>/dev/null)"
+  for mode in GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS; do
+    inherited="$( export "$mode=1"; run_s --json 2>/dev/null )"; rci=$?
+    [ "$rci" = 0 ] && [ "$(jq -S -c .projects <<<"$inherited")" = "$(jq -S -c .projects <<<"$ref")" ] &&
+      pass "$mode=1 inherited: the projects section is identical to the clean-environment report" || fail "$mode=1 changed the report (exit $rci)"
+  done
+  # positive control: with the mode inherited, the parent edit made above is still found, while
+  # the submodule and the nested checkouts stay out of the comparison
+  inherited="$( export GIT_LITERAL_PATHSPECS=1; run_s --json 2>/dev/null )"
+  jq -e '(.projects.checkouts[] | select(.name == "dohflow-sm")) | .dirty == true and .head != null and .branch == "main" and .nested_checkouts == 1' <<<"$inherited" >/dev/null &&
+    jq -e '(.projects.checkouts[] | select(.name == "dohflow-embedded")) | .dirty == null and .head != null' <<<"$inherited" >/dev/null &&
+    pass "GIT_LITERAL_PATHSPECS=1: the parent edit is still found and the nested checkouts are still not compared" || fail "inherited literal mode: positive control"
   for flag in "" "--scratch"; do
     : > "$CALLS"; : > "$TRACELOG"; fp_before="$(pfp_others)"
     # shellcheck disable=SC2086  # $flag is empty or one word

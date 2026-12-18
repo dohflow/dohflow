@@ -1490,6 +1490,44 @@ project_verify() {
   return 0
 }
 
+# Git for the project checkouts only. A pathspec mode inherited from the caller
+# (GIT_LITERAL_PATHSPECS and its siblings) would turn the exclusions of the one
+# status call into literal or glob names and make it fail or report other paths.
+# The legacy worktree and scratch calls are not routed through here.
+project_git() {
+  env -u GIT_LITERAL_PATHSPECS -u GIT_GLOB_PATHSPECS -u GIT_NOGLOB_PATHSPECS \
+    -u GIT_ICASE_PATHSPECS git "$@"
+}
+
+# gitlink_hit E NAME LEVEL: 0 when directory E (LEVEL directories below the
+# checkout P) is an index gitlink, or is a directory named target that holds
+# one. The index spelling can differ from the directory's own on a
+# case-insensitive volume (gitlink Lib, directory lib), so after the plain
+# string test, E is compared by filesystem identity with the same-depth prefix
+# of the gitlink path. Only that prefix is examined, which is E itself or a
+# directory above the gitlink: nothing inside E or the gitlink is read.
+gitlink_hit() {
+  local e="$1" name="$2" lvl="$3" link rest pre seg i
+  for link in ${gitlinks[@]+"${gitlinks[@]}"}; do
+    if [ "$e" = "$p/$link" ] || { [ "$name" = target ] && [[ "$p/$link" = "$e"/* ]]; }; then
+      return 0
+    fi
+    rest="$link"; pre=""; i=0
+    while [ "$i" -lt "$lvl" ] && [ -n "$rest" ]; do
+      seg="${rest%%/*}"
+      pre="${pre:+$pre/}$seg"
+      if [ "$seg" = "$rest" ]; then rest=""; else rest="${rest#*/}"; fi
+      i=$((i + 1))
+    done
+    [ "$i" = "$lvl" ] || continue
+    # The gitlink itself ends here; a longer path only matters under a target.
+    if [ -z "$rest" ] || [ "$name" = target ]; then
+      if [ "$e" -ef "$p/$pre" ]; then return 0; fi
+    fi
+  done
+  return 1
+}
+
 # project_walk DIR DEPTH: the one walk of a verified checkout. It records the
 # cargo-shaped directories (a directory named target, at most four levels down) in
 # PW_TARGETS, one per array element, and counts nested checkouts in PW_NESTED
@@ -1499,7 +1537,7 @@ project_verify() {
 # directory that holds a .git of its own (a nested checkout, whatever its name),
 # a target or a symbolic link.
 project_walk() {
-  local dir="$1" e name link d=$(( $2 + 1 ))
+  local dir="$1" e name d=$(( $2 + 1 ))
   for e in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
     if [ ! -d "$e" ] || [ -L "$e" ]; then continue; fi
     name="${e##*/}"
@@ -1511,11 +1549,7 @@ project_walk() {
     fi
     # A gitlink need not be populated. Don't descend through it or give du
     # a target containing one: du would walk the entire subtree.
-    for link in ${gitlinks[@]+"${gitlinks[@]}"}; do
-      if [ "$e" = "$p/$link" ] || { [ "$name" = target ] && [[ "$p/$link" = "$e"/* ]]; }; then
-        continue 2
-      fi
-    done
+    if gitlink_hit "$e" "$name" "$d"; then continue; fi
     if [ "$name" = target ]; then
       PW_TARGETS+=("$e")
       continue
@@ -1545,7 +1579,7 @@ project_inspect() {
       '160000 '*) gitlinks+=("$path"); excludes+=(":(exclude,literal)$path"); partial=1 ;;
       *) tracked+=("$path") ;;
     esac
-  done < <(git -C "$p" ls-files -s -z 2>/dev/null </dev/null && printf 'OK\0')
+  done < <(project_git -C "$p" ls-files -s -z 2>/dev/null </dev/null && printf 'OK\0')
 
   project_walk "$p" 0
   for dir in ${PW_DIRS[@]+"${PW_DIRS[@]}"}; do
@@ -1558,13 +1592,13 @@ project_inspect() {
     for path in ${tracked[@]+"${tracked[@]}"}; do
       case "$path" in "$dir"|"$dir"/*) partial=1; continue 2 ;; esac
     done
-    git -C "$p" check-ignore -q -- "./$dir" 2>/dev/null </dev/null || partial=1
+    project_git -C "$p" check-ignore -q -- "./$dir" 2>/dev/null </dev/null || partial=1
   done
 
   # Exclusions prevent metadata reads; --ignore-submodules=dirty alone only
   # prevents recursive status. Git can still recognise untracked repositories
   # outside the bounded walk (deeper or under a pruned directory).
-  if [ "$index_ok" = 1 ] && st="$(git -C "$p" status --porcelain=v2 --branch --ignore-submodules=dirty \
+  if [ "$index_ok" = 1 ] && st="$(project_git -C "$p" status --porcelain=v2 --branch --ignore-submodules=dirty \
       -- . ${excludes[@]+"${excludes[@]}"} 2>/dev/null </dev/null)"; then
     dirty=0
     while IFS= read -r line; do
