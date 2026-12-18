@@ -1469,7 +1469,7 @@ projects_default_root() {
 project_verify() {
   local d="$1" top slug
   PV_PHYS="" PV_SLUG="" PV_WHY=""
-  if [ -L "$d" ]; then PV_WHY="symbolic link, not followed"; return 1; fi
+  if [ -L "$d" ] || [ -L "$d/.git" ]; then PV_WHY="symbolic link, not followed"; return 1; fi
   if [ ! -e "$d/.git" ]; then PV_WHY="$PV_NOT_GIT checkout"; return 1; fi
   if ! project_physical "$d" ||
      ! top="$(git -C "$d" rev-parse --show-toplevel 2>/dev/null </dev/null && printf .)" ||
@@ -1546,7 +1546,8 @@ project_walk() {
     if [ -L "$e" ] || [ ! -d "$e" ]; then continue; fi
     name="${e##*/}"
     case "$name" in node_modules|.git) continue ;; esac
-    if [ -e "$e/.git" ] || [ -L "$e/.git" ]; then
+    # Test links first: even an existence check follows the final component.
+    if [ -L "$e/.git" ] || [ -e "$e/.git" ]; then
       if [ "$d" -le 3 ]; then PW_NESTED=$((PW_NESTED + 1)); fi
       PW_DIRS+=("${e#"$p"/}")
       continue
@@ -1584,7 +1585,7 @@ project_inspect() {
 
   # Read the parent index once, before descent so even markerless gitlinks
   # are pruned. Only success emits the final non-index record; a partial list
-  # cannot authorize a status call. Paths after the first tab are literal.
+  # cannot authorize either the walk or status. Paths after the first tab are literal.
   while IFS= read -r -d '' rec; do
     if [ "$rec" = OK ]; then index_ok=1; break; fi
     path="${rec#*"$TAB"}"
@@ -1594,7 +1595,9 @@ project_inspect() {
     esac
   done < <(project_git -C "$p" ls-files -s -z 2>/dev/null </dev/null && printf 'OK\0')
 
-  project_walk "$p" 0
+  # Only the walk populates PW_DIRS and PW_TARGETS. Leave both empty on
+  # failure so the unreadable row contributes nothing to either tally.
+  if [ "$index_ok" = 1 ]; then project_walk "$p" 0; fi
   for dir in ${PW_DIRS[@]+"${PW_DIRS[@]}"}; do
     project_exclude "$dir"
     # Git matches literal pathspecs against index spellings too. Collect all
@@ -1605,7 +1608,7 @@ project_inspect() {
       if [ "$prefix" != "$dir" ]; then project_exclude "$prefix"; fi
     done
     # Only an ignored directory with no tracked paths hides no changes.
-    if [ "$partial" = 1 ] || [ "$index_ok" = 0 ]; then continue; fi
+    if [ "$partial" = 1 ]; then continue; fi
     project_git -C "$p" check-ignore -q -- "./$dir" 2>/dev/null </dev/null || partial=1
   done
 
@@ -1634,9 +1637,13 @@ STATUS
   n="$PW_NESTED"
   # Bash 3.2 with nounset needs the guard for an empty array.
   for t in ${PW_TARGETS[@]+"${PW_TARGETS[@]}"}; do
-    if [ -f "$t/CACHEDIR.TAG" ]; then
+    # A linked tag is neither a regular marker nor an absent tag, even
+    # when dangling. Never resolve a marker into another checkout.
+    if [ -L "$t/CACHEDIR.TAG" ]; then
+      continue
+    elif [ -f "$t/CACHEDIR.TAG" ]; then
       tag=1
-    elif [ ! -e "$t/CACHEDIR.TAG" ] && [ -f "$t/.rustc_info.json" ]; then
+    elif [ ! -e "$t/CACHEDIR.TAG" ] && [ ! -L "$t/.rustc_info.json" ] && [ -f "$t/.rustc_info.json" ]; then
       tag=0
     else
       continue
@@ -1659,6 +1666,9 @@ STATUS
 
 projects_scan() {
   local root d name PROJECT_PHYS
+  # Use each checkout's own metadata, not the caller's repository or
+  # alternate index. The project renderers run in subshells for isolation.
+  unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
   PROJ_ROOT="" PROJ_PRESENT=0 PROJ_ROWS="" PROJ_NV="" PROJ_OTHER=0
   tally_scratch
   if [ "$PROJECTS_ROOT_SET" = 1 ]; then PROJ_ROOT="$PROJECTS_ROOT"; else projects_default_root; fi
@@ -1692,7 +1702,7 @@ projects_total_text() {
   echo "  A size, not space a clean would return, and not a cleanup list."
 }
 
-projects_text() {
+projects_text() (
   local rec tag a b c d e f g h i j k l m n state brtxt unp kindtxt cur=""
   projects_scan
   if [ "$PROJ_PRESENT" != 1 ]; then
@@ -1752,11 +1762,11 @@ NV
   echo
   echo "Other directories under the projects root: $PROJ_OTHER (not opened, not measured)."
   projects_total_text
-}
+)
 
 # projects_json: the "projects" and "cargo_targets_unique" members, appended after
 # "worktrees" (the existing members keep their names, order and values).
-projects_json() {
+projects_json() (
   local rec tag a b c d e f g h i j k l m n first=1 open=0 first_t=1 dirs kib udirs ukib cl_n=0 cl_tk=0 cl_ut=0
   projects_scan
   printf ',\n  "projects":{"root":'
@@ -1798,7 +1808,7 @@ NV
   printf '],"other_directories":%s}' "$PROJ_OTHER"
   read -r dirs kib udirs ukib <<<"$(uniq_totals)"
   printf ',\n  "cargo_targets_unique":{"dirs":%s,"kib":%s,"untagged_dirs":%s,"untagged_kib":%s}' "$dirs" "$kib" "$udirs" "$ukib"
-}
+)
 
 report() {
   read_disk
@@ -1820,7 +1830,7 @@ report() {
     printf '},\n  "worktrees":['
     for_each_worktree json_row_tally
     printf '\n  ]'
-    projects_json
+    projects_json || return $?
     printf '\n}\n'
     return
   fi
@@ -1849,7 +1859,7 @@ report() {
   echo
   scratch_text
   echo
-  projects_text
+  projects_text || return $?
   echo
   echo "Idle threshold for --clean: ${IDLE_DAYS} day(s). Nothing was changed."
 }

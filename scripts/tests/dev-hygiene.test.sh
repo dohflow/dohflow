@@ -1602,6 +1602,69 @@ TRACED
   run_a --json | jq -e '.projects.checkouts[] | select(.name == "dohflow-prefix") | .dirty == true and .head != null' >/dev/null &&
     pass "parent edit outside the excluded directory reported" || fail "lost parent edit beside an exclusion"
 
+  # With no complete index, even finding a target may cross a gitlink. Fail
+  # before the first record and after a real prefix, beside a healthy checkout.
+  bounds="$TMP/progs-boundaries"
+  good="$bounds/dohflow-good"
+  prepo "$good" https://github.com/dohflow/good.git good
+  for nm in empty partial; do
+    badidx="$bounds/dohflow-$nm"
+    prepo "$badidx" "https://github.com/dohflow/$nm.git" "$nm"
+    oid="$(git -C "$badidx" rev-parse HEAD)"
+    git -C "$badidx" update-index --add --cacheinfo "160000,$oid,lib" --cacheinfo "160000,$oid,build/target/sub"
+    ptarget "$badidx/lib/target" tag 8192; ptarget "$badidx/build/target" tag 8192
+    mkdir -p "$badidx/build/target/sub"
+  done
+  mkdir "$TMP/fault"
+  cat > "$TMP/fault/git" <<STUB
+#!/bin/bash
+if [ "\$3" = ls-files ] && [ "\$2" = "$bounds/dohflow-partial" ]; then
+  "$TRACEBIN/git" "\$@" -- Cargo.toml
+  exit 128
+fi
+if [ "\$3" = ls-files ] && [ "\$2" = "$bounds/dohflow-empty" ]; then
+  printf 'empty index failure\\n' >> "$TRACELOG"
+  exit 128
+fi
+exec "$TRACEBIN/git" "\$@"
+STUB
+  chmod +x "$TMP/fault/git"
+  # Both live and dangling links are markers for pruning, never regular
+  # Cargo files. Even a dangling tag prevents the no-tag fallback.
+  git init -q -b main "$good/vendor/core"
+  cp "$good/Cargo.toml" "$good/vendor/core/file"
+  for nm in file dangling; do
+    ptarget "$good/$nm/target" tag 8192
+    ln -s "../vendor/core/$nm" "$good/$nm/.git"
+    mkdir -p "$good/tag-$nm/target" "$good/info-$nm/target"
+    ln -s "../../vendor/core/$nm" "$good/tag-$nm/target/CACHEDIR.TAG"
+    : > "$good/tag-$nm/target/.rustc_info.json"
+    ln -s "../../vendor/core/$nm" "$good/info-$nm/target/.rustc_info.json"
+  done
+  mkdir "$bounds/dohflow-linkgit"
+  ln -s "$good/vendor/core/.git" "$bounds/dohflow-linkgit/.git"
+  ptarget "$good/src/target" tag 4096; ptarget "$good/test/target" untagged 4096
+  : > "$TRACELOG"; : > "$TRACELOG.du"
+  bounded="$(PATH="$TMP/fault:$TRACEBIN:$PATH" /bin/bash -x "$SCRIPT" --repo "$TMP/pedge-main" --projects-root "$bounds" \
+    --scratch-dir "$TMP/no-scratch" --scratch-root "$TMP/no-durable" --no-pr --json 2>"$TMP/bounds.trace")"
+  jq -e '.projects.checkouts | map(select(.name != "dohflow-good")) | length == 2 and
+    all(.[]; .head == null and .branch == null and .dirty == null and .targets == [] and .target_kib == 0)' <<<"$bounded" >/dev/null &&
+    grep -Fq 'empty index failure' "$TRACELOG" && grep -Fq 'dohflow-partial ls-files -s -z -- Cargo.toml' "$TRACELOG" &&
+    ! grep -E 'dohflow-(empty|partial) (status|check-ignore)' "$TRACELOG" >/dev/null &&
+    grep -Fq "project_walk $good" "$TMP/bounds.trace" && ! grep -E 'project_walk .*dohflow-(empty|partial)' "$TMP/bounds.trace" >/dev/null &&
+    pass "failed and partial indexes: unreadable rows, no walk or status" || fail "walk or comparison without a complete index"
+  jq -e --argjson k "$(( $(pk "$good/src/target") + $(pk "$good/test/target") ))" '
+    .cargo_targets_unique.dirs == 2 and .cargo_targets_unique.kib == $k and
+    .projects.not_verified == [{name:"dohflow-linkgit",reason:"symbolic link, not followed"}] and
+    (.projects.checkouts[] | select(.name == "dohflow-good") | .head != null and .nested_checkouts == 3 and
+      [.targets[].tagged] == [true,false])' <<<"$bounded" >/dev/null &&
+    printf '%s\0' -sk "$good/src/target" -sk "$good/test/target" | cmp -s - "$TRACELOG.du" &&
+    ! grep -E ' -[ef] .*/(file|dangling)/\.git ' "$TMP/bounds.trace" >/dev/null &&
+    pass "healthy sibling: linked markers pruned without following; only regular markers measured" || fail "marker or sibling measurement boundary"
+  GIT_INDEX_FILE="$TMP/pedge-main/.git/index" run_s --json | jq -e '.projects.checkouts[] |
+    select(.name == "dohflow-deep") | .targets == [] and .head != null and .dirty == null' >/dev/null &&
+    pass "an inherited index cannot hide project gitlinks" || fail "project walk used another index"
+
   # --- a pathspec mode inherited from the caller must not change the report ---
   : > "$TRACELOG"
   ref="$(run_s --json 2>/dev/null)"
