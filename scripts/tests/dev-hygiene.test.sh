@@ -1565,6 +1565,43 @@ TRACED
       pass "case-sensitive volume: distinct spellings are distinct paths and stay measured" || fail "case-sensitive alias: exit $rca $ajson"
   fi
 
+  # An index path below a nested checkout must not be resolved while walking
+  # a sibling. Trace Bash itself: an external stat wrapper cannot see -ef.
+  mkdir -p "$al/tools/inner/sub"
+  git init -q -b main "$al/tools/inner"
+  git -C "$al" update-index --add --cacheinfo "160000,$al_oid,tools/inner/sub"
+  ptarget "$al/src/a/target" tag 4096
+  boundary="$(/bin/bash -x "$SCRIPT" --repo "$TMP/pedge-main" --projects-root "$PAL" \
+    --scratch-dir "$TMP/no-scratch" --scratch-root "$TMP/no-durable" --no-pr --json 2>"$TMP/walk.trace")"
+  jq -e --arg t "$al/src/a/target" '.projects.checkouts[0] | .head != null and .nested_checkouts == 1 and
+    any(.targets[]; .path == $t and .kib > 0)' <<<"$boundary" >/dev/null &&
+    grep -Fq 'src/a/target' "$TMP/walk.trace" && ! grep -E ' -ef .*tools/inner/sub' "$TMP/walk.trace" >/dev/null &&
+    pass "sibling measured without resolving a gitlink through a nested checkout" || fail "crossed pruned parent or missed sibling"
+
+  # The same boundary must be excluded in the index's spelling, even if
+  # the parent ignores the on-disk name. A distinct tracked sibling stays visible.
+  ax="$PAL/dohflow-prefix"
+  prepo "$ax" https://github.com/dohflow/prefix-fixture.git prefix-fixture
+  git init -q -b main "$ax/vendor/core"
+  mkdir -p "$ax/vendor/Core"
+  cp "$ax/Cargo.toml" "$ax/vendor/Core/a.txt"
+  blob="$(git -C "$ax" rev-parse HEAD:Cargo.toml)"
+  git -C "$ax" update-index --add --cacheinfo "100644,$blob,vendor/Core/a.txt" && git -C "$ax" commit -q -m prefix
+  : > "$TRACELOG"
+  brow="$(export PATH="$TRACEBIN:$PATH"; run_a --json | jq '.projects.checkouts[] | select(.name == "dohflow-prefix")')"
+  if [ "$ax/vendor/Core" -ef "$ax/vendor/core" ]; then
+    jq -e '.dirty == null and .branch == "main" and .head != null' <<<"$brow" >/dev/null &&
+      grep -Fq ':(exclude,literal)vendor/Core' "$TRACELOG" && grep -Fq ':(exclude,literal)vendor/core' "$TRACELOG" &&
+      pass "ignored nested checkout: both spellings excluded, comparison incomplete" || fail "missed tracked alias: $brow"
+    printf 'edit\n' >> "$ax/Cargo.toml"
+  else
+    jq -e '.dirty == false and .head != null' <<<"$brow" >/dev/null && ! grep -Fq ':(exclude,literal)vendor/Core' "$TRACELOG" &&
+      pass "distinct tracked sibling compared" || fail "conflated distinct index path: $brow"
+    printf 'edit\n' >> "$ax/vendor/Core/a.txt"
+  fi
+  run_a --json | jq -e '.projects.checkouts[] | select(.name == "dohflow-prefix") | .dirty == true and .head != null' >/dev/null &&
+    pass "parent edit outside the excluded directory reported" || fail "lost parent edit beside an exclusion"
+
   # --- a pathspec mode inherited from the caller must not change the report ---
   : > "$TRACELOG"
   ref="$(run_s --json 2>/dev/null)"

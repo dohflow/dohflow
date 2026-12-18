@@ -1499,31 +1499,35 @@ project_git() {
     -u GIT_ICASE_PATHSPECS git "$@"
 }
 
-# gitlink_hit E NAME LEVEL: 0 when directory E (LEVEL directories below the
-# checkout P) is an index gitlink, or is a directory named target that holds
-# one. The index spelling can differ from the directory's own on a
-# case-insensitive volume (gitlink Lib, directory lib), so after the plain
-# string test, E is compared by filesystem identity with the same-depth prefix
-# of the gitlink path. Only that prefix is examined, which is E itself or a
-# directory above the gitlink: nothing inside E or the gitlink is read.
+# Match a walked directory against an index path at or below it. Return its
+# index spelling in prefix. Only compare direct children of the same admitted
+# parent: even testing a longer prefix could stat through a different checkout.
+project_index_prefix() {
+  local disk="$1" idx="$2" parent="$p" a b
+  prefix=""
+  while :; do
+    a="${disk%%/*}"; b="${idx%%/*}"
+    if [ "$a" != "$b" ]; then
+      [ ! -L "$parent/$b" ] && [ "$parent/$a" -ef "$parent/$b" ] || return 1
+    fi
+    prefix="${prefix:+$prefix/}$b"
+    [ "$disk" != "$a" ] || return 0
+    [ "$idx" != "$b" ] || return 1
+    parent="$parent/$a"
+    disk="${disk#*/}"; idx="${idx#*/}"
+  done
+}
+
+# Skip a gitlink even without a marker, and never measure a target above one.
 gitlink_hit() {
-  local e="$1" name="$2" lvl="$3" link rest pre seg i
+  local link prefix
   for link in ${gitlinks[@]+"${gitlinks[@]}"}; do
-    if [ "$e" = "$p/$link" ] || { [ "$name" = target ] && [[ "$p/$link" = "$e"/* ]]; }; then
+    project_index_prefix "$1" "$link" || continue
+    if [ "$prefix" = "$link" ]; then
+      PW_DIRS+=("$1")
       return 0
     fi
-    rest="$link"; pre=""; i=0
-    while [ "$i" -lt "$lvl" ] && [ -n "$rest" ]; do
-      seg="${rest%%/*}"
-      pre="${pre:+$pre/}$seg"
-      if [ "$seg" = "$rest" ]; then rest=""; else rest="${rest#*/}"; fi
-      i=$((i + 1))
-    done
-    [ "$i" = "$lvl" ] || continue
-    # The gitlink itself ends here; a longer path only matters under a target.
-    if [ -z "$rest" ] || [ "$name" = target ]; then
-      if [ "$e" -ef "$p/$pre" ]; then return 0; fi
-    fi
+    if [ "$2" = target ]; then return 0; fi
   done
   return 1
 }
@@ -1539,7 +1543,7 @@ gitlink_hit() {
 project_walk() {
   local dir="$1" e name d=$(( $2 + 1 ))
   for e in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
-    if [ ! -d "$e" ] || [ -L "$e" ]; then continue; fi
+    if [ -L "$e" ] || [ ! -d "$e" ]; then continue; fi
     name="${e##*/}"
     case "$name" in node_modules|.git) continue ;; esac
     if [ -e "$e/.git" ] || [ -L "$e/.git" ]; then
@@ -1549,7 +1553,7 @@ project_walk() {
     fi
     # A gitlink need not be populated. Don't descend through it or give du
     # a target containing one: du would walk the entire subtree.
-    if gitlink_hit "$e" "$name" "$d"; then continue; fi
+    if gitlink_hit "${e#"$p"/}" "$name"; then continue; fi
     if [ "$name" = target ]; then
       PW_TARGETS+=("$e")
       continue
@@ -1559,12 +1563,21 @@ project_walk() {
   return 0
 }
 
+# A discovered checkout can also be an index gitlink. Pass each spelling once.
+project_exclude() {
+  local spec=":(exclude,literal)$1" seen
+  for seen in ${excludes[@]+"${excludes[@]}"}; do
+    if [ "$spec" = "$seen" ]; then return 0; fi
+  done
+  excludes+=("$spec")
+}
+
 # project_inspect PHYS NAME SLUG: appends the C and T records of one verified checkout.
 project_inspect() {
   local p="$1" name="$2" slug="$3" kind=repository inwt=0 branch="" head="" dirty="" unpushed="" busy=0
   local st line n t k key tag ntargets=0 tkib=0 utkib=0 tlines="" path_field
   local -a PW_TARGETS=() PW_DIRS=() gitlinks=() tracked=() excludes=()
-  local PW_NESTED=0 index_ok=0 partial=0 rec path dir
+  local PW_NESTED=0 index_ok=0 partial=0 rec path dir prefix
   [ -d "$p/.git" ] || kind=linked
   path_field="$(project_field "$p")"
   case "$NL$WT_DIRS" in *"$NL$path_field$NL"*) inwt=1 ;; esac
@@ -1575,23 +1588,24 @@ project_inspect() {
   while IFS= read -r -d '' rec; do
     if [ "$rec" = OK ]; then index_ok=1; break; fi
     path="${rec#*"$TAB"}"
+    tracked+=("$path")
     case "$rec" in
-      '160000 '*) gitlinks+=("$path"); excludes+=(":(exclude,literal)$path"); partial=1 ;;
-      *) tracked+=("$path") ;;
+      '160000 '*) gitlinks+=("$path"); project_exclude "$path"; partial=1 ;;
     esac
   done < <(project_git -C "$p" ls-files -s -z 2>/dev/null </dev/null && printf 'OK\0')
 
   project_walk "$p" 0
   for dir in ${PW_DIRS[@]+"${PW_DIRS[@]}"}; do
-    for path in ${gitlinks[@]+"${gitlinks[@]}"}; do
-      if [ "$dir" = "$path" ]; then continue 2; fi
+    project_exclude "$dir"
+    # Git matches literal pathspecs against index spellings too. Collect all
+    # aliases even after the first incomplete comparison.
+    for path in ${tracked[@]+"${tracked[@]}"}; do
+      project_index_prefix "$dir" "$path" || continue
+      partial=1
+      if [ "$prefix" != "$dir" ]; then project_exclude "$prefix"; fi
     done
-    excludes+=(":(exclude,literal)$dir")
     # Only an ignored directory with no tracked paths hides no changes.
     if [ "$partial" = 1 ] || [ "$index_ok" = 0 ]; then continue; fi
-    for path in ${tracked[@]+"${tracked[@]}"}; do
-      case "$path" in "$dir"|"$dir"/*) partial=1; continue 2 ;; esac
-    done
     project_git -C "$p" check-ignore -q -- "./$dir" 2>/dev/null </dev/null || partial=1
   done
 
