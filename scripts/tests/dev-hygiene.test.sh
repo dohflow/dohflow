@@ -1017,6 +1017,699 @@ grep -q "wt-gut.*gutted: 1 tracked file(s) deleted" <<<"$out" && pass "the plan 
 gits="$(find "$DUR" -maxdepth 4 -name '.git')"
 [ -n "$gits" ] && pass "nothing outside the planned worktrees was removed from the named root" || fail "named root emptied"
 
+case_start "the report lists the DohFlow project checkouts beside the repository, and counts each cargo target once (personal-cfo-0rein.15)"
+# A synthetic projects folder: neutral names, local bare repositories that read as
+# their GitHub URLs through url.<bare>.insteadOf, a space and an ampersand in the
+# folder name as on the machine, and no network. Every target has a Cargo.toml
+# beside it, so only the registration rule could protect a sibling.
+PROGS="$TMP/06 Progs & Co"
+PROGS2="$TMP/progs-in-repo"
+PDUR="$TMP/pdurable"
+PLINK="$TMP/progs-link"
+PORIG="$TMP/porigins"
+TAB="$(printf '\t')"
+NL="
+"
+mkdir -p "$PROGS" "$PORIG" "$PDUR/02a/carry"
+
+prepo() {
+  # prepo DIR URL BARE: a repository with a pushed main whose origin reads as URL.
+  local d="$1" url="$2" bare="$PORIG/$3.git"
+  git init -q --bare -b main "$bare"
+  git init -q -b main "$d"
+  (
+    cd "$d" || exit 1
+    printf 'target/\nnode_modules/\nvendor/core/\n' > .gitignore
+    printf '[package]\nname = "x"\nversion = "0.0.0"\n' > Cargo.toml
+    git add -A && git commit -q -m init
+    git remote add origin "$url"
+    git config url."$bare".insteadOf "$url"
+    git push -q -u origin main 2>/dev/null
+  )
+}
+ptarget() {
+  # ptarget DIR tag|untagged BYTES: a cargo-shaped target directory of a known size.
+  mkdir -p "$1/debug/deps"
+  case "$2" in
+    tag) : > "$1/CACHEDIR.TAG" ;;
+    *) printf '{}\n' > "$1/.rustc_info.json" ;;
+  esac
+  head -c "$3" /dev/zero > "$1/debug/deps/lib.rlib"
+}
+pcommit() {
+  # pcommit DIR FILE: a tracked Cargo.toml at FILE, committed and pushed.
+  mkdir -p "$(dirname "$1/$2")"
+  printf '[package]\nname = "y"\nversion = "0.0.0"\n' > "$1/$2"
+  git -C "$1" add -A && git -C "$1" commit -q -m "add $2" && git -C "$1" push -q 2>/dev/null
+}
+pk() { du -sk "$1" | awk '{ print $1 }'; }
+
+# verified checkouts
+prepo "$PROGS/dohflow" https://github.com/dohflow/dohflow.git dohflow
+pcommit "$PROGS/dohflow" apps/desktop/src-tauri/Cargo.toml
+git -C "$PROGS/dohflow" worktree add -q -b br-impl-a "$PROGS/dohflow-implementation-a" main
+git -C "$PROGS/dohflow-implementation-a" push -q -u origin br-impl-a 2>/dev/null
+ptarget "$PROGS/dohflow-implementation-a/target" tag 300000
+ptarget "$PROGS/dohflow-implementation-a/apps/desktop/src-tauri/target" tag 200000
+age_wt "$PROGS/dohflow-implementation-a" 202001010000
+find "$PROGS/dohflow-implementation-a/apps/desktop/src-tauri/target" -exec touch -t 202001010000 {} + 2>/dev/null
+
+prepo "$PROGS/dohflow-shell" https://github.com/dohflow/shell-fixture.git shell-fixture
+pcommit "$PROGS/dohflow-shell" src-tauri/Cargo.toml
+ptarget "$PROGS/dohflow-shell/src-tauri/target" tag 400000
+mkdir -p "$PROGS/dohflow-shell/src-tauri/target/aarch64-apple-ios" "$PROGS/dohflow-shell/src-tauri/target/aarch64-apple-ios-sim"
+head -c 50000 /dev/zero > "$PROGS/dohflow-shell/src-tauri/target/aarch64-apple-ios/a.rlib"
+head -c 50000 /dev/zero > "$PROGS/dohflow-shell/src-tauri/target/aarch64-apple-ios-sim/a.rlib"
+# an ignored nested checkout with a target of its own: counted, never opened
+git init -q -b main "$PROGS/dohflow-shell/vendor/core"
+printf '[package]\nname = "core"\nversion = "0.0.0"\n' > "$PROGS/dohflow-shell/vendor/core/Cargo.toml"
+ptarget "$PROGS/dohflow-shell/vendor/core/target" tag 600000
+
+git -C "$PROGS/dohflow-shell" worktree add -q -b br-d25 "$PROGS/dohflow-shell-d25" main
+git -C "$PROGS/dohflow-shell-d25" push -q -u origin br-d25 2>/dev/null
+ptarget "$PROGS/dohflow-shell-d25/src-tauri/target" untagged 700000
+mkdir -p "$PROGS/dohflow-shell-d25/src-tauri/target/aarch64-apple-ios"
+printf 'edit\n' >> "$PROGS/dohflow-shell-d25/src-tauri/Cargo.toml"
+
+git clone -q "$PORIG/shell-fixture.git" "$PROGS/dohflow-shell-review-b" 2>/dev/null
+git -C "$PROGS/dohflow-shell-review-b" remote set-url origin https://github.com/dohflow/shell-fixture.git
+git -C "$PROGS/dohflow-shell-review-b" config url."$PORIG/shell-fixture.git".insteadOf https://github.com/dohflow/shell-fixture.git
+ptarget "$PROGS/dohflow-shell-review-b/src-tauri/target" tag 150000
+( cd "$PROGS/dohflow-shell-review-b" && printf 'local\n' > local.txt && git add local.txt && git commit -q -m local-only )
+
+prepo "$PROGS/dohflow-svc" git@github.com:dohflow/svc-fixture.git svc-fixture
+pcommit "$PROGS/dohflow-svc" crates/svc/Cargo.toml
+ptarget "$PROGS/dohflow-svc/crates/svc/target" tag 250000
+ptarget "$PROGS/dohflow-svc/node_modules/pkg/target" tag 90000
+mkdir -p "$PROGS/dohflow-svc/docs/target"; printf 'not a target\n' > "$PROGS/dohflow-svc/docs/target/readme.txt"
+git -C "$PROGS/dohflow-svc" worktree add -q -b br-badidx "$PROGS/dohflow-svc-badidx" main
+printf 'not an index\n' > "$(git -C "$PROGS/dohflow-svc-badidx" rev-parse --absolute-git-dir)/index"
+
+# a registered worktree of the main checkout, in a named scratch root, left recently active
+git -C "$PROGS/dohflow" worktree add -q -b br-pdur "$PDUR/02a/carry/wt" main
+ptarget "$PDUR/02a/carry/wt/target" tag 100000
+
+# named dohflow, not verified
+mkdir -p "$PROGS/dohflow-notes/target"; : > "$PROGS/dohflow-notes/target/CACHEDIR.TAG"
+for n in fork labs noorigin token; do git init -q -b main "$PROGS/dohflow-$n"; ptarget "$PROGS/dohflow-$n/target" tag 1000; done
+git -C "$PROGS/dohflow-fork" remote add origin https://github.com/someone-else/dohflow.git
+git -C "$PROGS/dohflow-labs" remote add origin git@github.com:dohflow-labs/dohflow.git
+git -C "$PROGS/dohflow-token" remote add origin https://user:tok3n@github.com/dohflow/dohflow.git
+mkdir -p "$PROGS/dohflow-broken"; printf 'gitdir: %s/nowhere\n' "$TMP" > "$PROGS/dohflow-broken/.git"
+ln -s "$PROGS/dohflow-shell" "$PROGS/dohflow-link"
+
+# every other directory is only counted; a regular file is not
+git init -q -b main "$PROGS/trophal"; ptarget "$PROGS/trophal/target" tag 1000
+git -C "$PROGS/trophal" remote add origin https://github.com/dohflow/dohflow.git
+mkdir -p "$PROGS/Dohflow-caps/target" "$PROGS/notes"; : > "$PROGS/Dohflow-caps/target/CACHEDIR.TAG"
+printf 'readme\n' > "$PROGS/dohflow-readme.txt"
+
+# a projects folder that is itself a checkout, and a link to the real one
+git init -q -b main "$PROGS2"; git -C "$PROGS2" remote add origin https://github.com/dohflow/dohflow.git
+mkdir -p "$PROGS2/dohflow-sub/target"; : > "$PROGS2/dohflow-sub/target/CACHEDIR.TAG"
+ln -s "$PROGS" "$PLINK"
+
+run_p() { ( cd "$TMP" && "$SCRIPT" --repo "$PROGS/dohflow" --scratch-dir "$TMP/no-scratch" --scratch-root "$PDUR" --no-pr "$@" ); }
+pfp_of() {
+  # pfp_of PATH...: contents, names and timestamps of everything under the paths.
+  {
+    find "$@" -type f -exec cksum {} + 2>/dev/null | sort
+    if [ "$(uname)" = Darwin ]; then find "$@" -exec stat -f '%N %m' {} + 2>/dev/null | sort
+    else find "$@" -exec stat -c '%n %Y' {} + 2>/dev/null | sort; fi
+  } | cksum
+}
+pfp_all() {
+  {
+    pfp_of "$PROGS" "$PROGS2" "$PDUR" "$PORIG"
+    for r in "$PROGS/dohflow" "$PROGS/dohflow-shell" "$PROGS/dohflow-svc" "$PROGS/dohflow-shell-review-b"; do
+      git -C "$r" worktree list --porcelain; git -C "$r" for-each-ref
+    done
+  } | cksum
+}
+pfp_others() {
+  # everything in the projects folder except the two checkouts a clean may act on, and PROGS2
+  local e
+  set --
+  for e in "$PROGS"/* "$PROGS"/.[!.]*; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    case "${e##*/}" in dohflow|dohflow-implementation-a) continue ;; esac
+    set -- "$@" "$e"
+  done
+  pfp_of "$@" "$PROGS2"
+}
+TRACEBIN="$TMP/tracebin"; TRACELOG="$TMP/trace.log"; mkdir -p "$TRACEBIN"
+for t in git du find stat; do
+  real="$(command -v "$t")"
+  cat > "$TRACEBIN/$t" <<STUB
+#!/usr/bin/env bash
+printf '%s\t%s\t%s\n' "$t" "\$PWD" "\$*" >> "$TRACELOG"
+if [ "$t" = du ]; then printf '%s\0' "\$@" >> "$TRACELOG.du"; fi
+exec "$real" "\$@"
+STUB
+  chmod +x "$TRACEBIN/$t"
+done
+: > "$TRACELOG"
+
+# --- one traced JSON run and one text run, with the fingerprint taken around both ---
+before="$(pfp_all)"; : > "$CALLS"; ghbefore="$(wc -l < "$GHCALLS" | tr -d ' ')"
+pjson="$( export PATH="$TRACEBIN:$PATH"; run_p --json 2>&1 )"; rcj=$?
+ptext="$(run_p 2>&1)"; rct=$?
+after="$(pfp_all)"
+[ "$rcj" = 0 ] && [ "$rct" = 0 ] && pass "the JSON and the text report both exit 0" || fail "exit $rcj / $rct"
+[ "$before" = "$after" ] && pass "read-only: the projects folders, the named root, the origins and every repository's worktrees and refs are identical before and after" || fail "the report changed something"
+[ ! -s "$CALLS" ] && pass "never ran cargo" || fail "report ran cargo: $(cat "$CALLS")"
+[ "$(wc -l < "$GHCALLS" | tr -d ' ')" = "$ghbefore" ] && pass "made no gh call" || fail "gh was called"
+
+# --- the text report -----------------------------------------------------------------
+psec="$(awk '/^DohFlow project checkouts/ { f = 1 } /^Idle threshold for --clean/ { f = 0 } f' <<<"$ptext")"
+psec="$(sed "s|$TMP|TMP|g" <<<"$psec")"
+grep -q -F -- "DohFlow project checkouts under TMP/06 Progs & Co (report only):" <<<"$psec" && pass "text: the section header names the physical projects root" || fail "text: no section header: $psec"
+[ "$(grep -c -F -- '[no CACHEDIR.TAG: size only]' <<<"$psec")" = 1 ] || true
+n_marked="$(grep -c -F -- '[no CACHEDIR.TAG: size only]' <<<"$psec")"
+marked="$(grep -F -- '[no CACHEDIR.TAG: size only]' <<<"$psec")"
+[ "$n_marked" = 1 ] && grep -q -F -- 'src-tauri/target  [no CACHEDIR.TAG: size only]' <<<"$marked" && pass "text: only the target without CACHEDIR.TAG carries the size-only marker" || fail "text: marker lines: $marked"
+for want in "dohflow-notes — not a git checkout" \
+            "dohflow-fork — origin is not a github.com/dohflow repository" \
+            "dohflow-labs — origin is not a github.com/dohflow repository" \
+            "dohflow-noorigin — origin is not a github.com/dohflow repository" \
+            "dohflow-token — origin is not a github.com/dohflow repository" \
+            "dohflow-broken — git cannot read it, or it is not the top of its checkout" \
+            "dohflow-link — symbolic link, not followed"; do
+  grep -q -F -- "  $want" <<<"$psec" && pass "text: $want" || fail "text: missing '$want'"
+done
+grep -q -F -- "Named dohflow but not verified (not opened, not measured):" <<<"$psec" && pass "text: the not-verified list says it is not opened or measured" || fail "text: no not-verified header"
+grep -q -F -- "Other directories under the projects root: 3 (not opened, not measured)." <<<"$psec" && pass "text: other directories are counted, not named" || fail "text: other directories line: $psec"
+grep -q -E -- "^Cargo target directories, each counted once: .* in 7 dir\(s\), of which .* in 1 dir\(s\) without CACHEDIR\.TAG\.$" <<<"$psec" && pass "text: the total counts 7 directories once, 1 without CACHEDIR.TAG" || fail "text: total line: $psec"
+grep -q -F -- "  A size, not space a clean would return, and not a cleanup list." <<<"$psec" && pass "text: the total says it is a size and not a cleanup list" || fail "text: no size-only sentence"
+# the signed sentence above is the one place the word "would" appears; nothing else in the section may
+# read as a decision about cleaning
+psec_rest="$(grep -v -F -- "  A size, not space a clean would return, and not a cleanup list." <<<"$psec")"
+if grep -q -E -- 'WOULD|would|eligible|Safe to clean|OVER|GUTTED|merged|--clean:' <<<"$psec_rest"; then fail "text: the section reads as a cleaning decision: $(grep -E -- 'WOULD|would|eligible|Safe to clean|OVER|GUTTED|merged|--clean:' <<<"$psec_rest")"; else pass "text: no WOULD, would, eligible, Safe to clean, OVER, GUTTED, merged or --clean: in the section"; fi
+pclosing="$(awk '/^Idle threshold for --clean/ { f = 1 } f' <<<"$ptext")"
+grep -q -F -- "Nothing was changed." <<<"$pclosing" && pass "text: the section sits before the closing read-only line" || fail "text: closing line missing"
+pboth="$ptext$NL$pjson"
+for forbidden in trophal Dohflow-caps tok3n vendor/core node_modules docs/target; do
+  if grep -q -F -- "$forbidden" <<<"$pboth"; then fail "output names or opens '$forbidden'"; else pass "no output line contains '$forbidden'"; fi
+done
+
+if command -v jq >/dev/null 2>&1; then
+  # --- JSON: shape and compatibility ------------------------------------------------
+  printf '%s' "$pjson" | jq -e . >/dev/null 2>&1 && pass "JSON: valid" || fail "JSON: invalid: $pjson"
+  [ "$(jq -r '.projects.root' <<<"$pjson")" = "$PROGS" ] && pass "JSON: the default root is the parent of the repository's main worktree, as a physical path" || fail "JSON root: $(jq -c .projects <<<"$pjson" | head -c 300)"
+  [ "$(jq -r 'keys_unsorted | join(",")' <<<"$pjson")" = "generated_at,idle_days_threshold,disk,local_snapshots,snapshots_may_delay_freed_space,target_cap_kib,scratch,worktrees,projects,cargo_targets_unique" ] && pass "JSON: the eight existing keys keep their order, and two keys follow" || fail "JSON keys: $(jq -r 'keys_unsorted | join(",")' <<<"$pjson")"
+  pnone="$(run_p --json --projects-root "$TMP/never-made" 2>&1)"
+  [ "$(jq -S 'del(.generated_at, .projects, .cargo_targets_unique)' <<<"$pjson")" = "$(jq -S 'del(.generated_at, .projects, .cargo_targets_unique)' <<<"$pnone")" ] && pass "JSON: every existing key is identical with the default root and with a root that does not exist" || fail "JSON: an existing key changed with the projects root"
+  [ "$(jq -c '.projects | [.present, .report_only, .other_directories, (.checkouts|length), (.not_verified|length)]' <<<"$pnone")" = "[false,true,0,0,0]" ] && pass "JSON: a root that does not exist is present false, with empty lists and 0 other directories" || fail "JSON missing root: $(jq -c .projects <<<"$pnone")"
+  [ "$(jq -r '.projects.root' <<<"$pnone")" = "$TMP/never-made" ] && pass "JSON: and its root is the path as given" || fail "JSON missing root path"
+  pmiss="$(run_p --projects-root "$TMP/never-made" 2>&1)"; rcm=$?
+  # the whole section, not just its first line: one line and nothing after it
+  pmiss_sec="$(awk '/^DohFlow project checkouts/ { f = 1 } /^Idle threshold for --clean/ { f = 0 } f' <<<"$pmiss")"
+  [ "$rcm" = 0 ] && [ "$pmiss_sec" = "DohFlow project checkouts ($TMP/never-made): not present" ] && pass "text: a root that does not exist is one line, with nothing after it, and exit 0" || fail "text missing root (exit $rcm): $pmiss_sec"
+  [ "$(jq -c '.cargo_targets_unique | [.dirs, has("kib"), has("untagged_dirs")]' <<<"$pnone")" = "[3,true,true]" ] && pass "JSON: the total is kept when the projects root does not exist (the three registered-worktree targets, none from the projects folder)" || fail "JSON missing root total: $(jq -c .cargo_targets_unique <<<"$pnone")"
+
+  # --- rows ---------------------------------------------------------------------------
+  pnames="$(jq -r '[.projects.checkouts[].name] | join(" ")' <<<"$pjson")"
+  pexp=""
+  pwant=" dohflow dohflow-implementation-a dohflow-shell dohflow-shell-d25 dohflow-shell-review-b dohflow-svc dohflow-svc-badidx "
+  for d in "$PROGS"/*/; do
+    d="${d%/}"; d="${d##*/}"
+    case "$pwant" in *" $d "*) pexp="$pexp $d" ;; esac
+  done
+  [ " $pnames" = "$pexp" ] && [ "$(jq '.projects.checkouts | length' <<<"$pjson")" = 7 ] && pass "JSON: exactly the seven verified checkouts, in folder order" || fail "JSON rows: '$pnames' expected '$pexp'"
+  while IFS='|' read -r r_name r_repo r_kind r_inwt r_dirty r_unp r_nt r_tag r_nest; do
+    [ -n "$r_name" ] || continue
+    jq -e --arg n "$r_name" --arg r "$r_repo" --arg k "$r_kind" --arg p "$PROGS/$r_name" --arg t "$r_tag" \
+      --argjson w "$r_inwt" --argjson d "$r_dirty" --argjson u "$r_unp" --argjson nt "$r_nt" --argjson ne "$r_nest" '
+      .projects.checkouts[] | select(.name == $n)
+      | .path == $p and .repo == $r and .kind == $k and .in_worktrees == $w and .dirty == $d
+        and .unpushed_commits == $u and (.targets | length) == $nt and .nested_checkouts == $ne
+        and .cargo_running == false
+        and (if $t == "-" then true else all(.targets[]; .tagged == ($t == "true")) end)' <<<"$pjson" >/dev/null \
+      && pass "JSON: $r_name — $r_repo, $r_kind, $r_nt target(s), $r_nest nested" || fail "JSON row $r_name: $(jq -c --arg n "$r_name" '.projects.checkouts[] | select(.name == $n)' <<<"$pjson")"
+  done <<ROWS
+dohflow|dohflow/dohflow|repository|true|false|0|0|-|0
+dohflow-implementation-a|dohflow/dohflow|linked|true|false|0|2|true|0
+dohflow-shell|dohflow/shell-fixture|repository|false|false|0|1|true|1
+dohflow-shell-d25|dohflow/shell-fixture|linked|false|true|0|1|false|0
+dohflow-shell-review-b|dohflow/shell-fixture|repository|false|false|1|1|true|0
+dohflow-svc|dohflow/svc-fixture|repository|false|false|0|1|true|0
+dohflow-svc-badidx|dohflow/svc-fixture|linked|false|null|0|0|-|0
+ROWS
+  grep -q -F -- "status unreadable" <<<"$psec" && pass "text: a checkout whose status cannot be read is listed, as unreadable" || fail "text: badidx not listed as unreadable"
+  [ "$(jq -r '.projects.checkouts[] | select(.name == "dohflow-svc") | .targets[0].path' <<<"$pjson")" = "$PROGS/dohflow-svc/crates/svc/target" ] && pass "JSON: a target inside node_modules, and a directory named target without markers, are not listed" || fail "JSON svc targets"
+  bad=0
+  while IFS="$TAB" read -r t_kib t_path; do
+    [ "$t_kib" = "$(pk "$t_path")" ] || { bad=1; echo "    kib $t_kib for $t_path, du -sk says $(pk "$t_path")" >&2; }
+  done <<KIBS
+$(jq -r '.projects.checkouts[].targets[] | [.kib, .path] | @tsv' <<<"$pjson")
+KIBS
+  [ "$bad" = 0 ] && pass "JSON: every target's kib equals du -sk" || fail "JSON: a target size is not du -sk"
+  jq -e 'all(.projects.checkouts[]; .target_kib == ([.targets[].kib] | add // 0) and .untagged_target_kib == ([.targets[] | select(.tagged | not) | .kib] | add // 0))' <<<"$pjson" >/dev/null && pass "JSON: target_kib and untagged_target_kib are the sums of the row's targets" || fail "JSON: row sums"
+
+  # --- fail closed ------------------------------------------------------------------
+  got_nv="$(jq -r '.projects.not_verified[] | "\(.name)|\(.reason)"' <<<"$pjson" | sort)"
+  exp_nv="$(printf '%s\n' \
+    "dohflow-broken|git cannot read it, or it is not the top of its checkout" \
+    "dohflow-fork|origin is not a github.com/dohflow repository" \
+    "dohflow-labs|origin is not a github.com/dohflow repository" \
+    "dohflow-link|symbolic link, not followed" \
+    "dohflow-noorigin|origin is not a github.com/dohflow repository" \
+    "dohflow-notes|not a git checkout" \
+    "dohflow-token|origin is not a github.com/dohflow repository" | sort)"
+  [ "$got_nv" = "$exp_nv" ] && pass "JSON: the seven directories named dohflow that fail a check are listed with their reasons" || fail "JSON not_verified: $got_nv"
+  [ "$(jq '.projects.other_directories' <<<"$pjson")" = 3 ] && pass "JSON: three other directories counted; the regular file is not" || fail "JSON other_directories: $(jq '.projects.other_directories' <<<"$pjson")"
+  pjson2="$(run_p --json --projects-root "$PROGS2" 2>&1)"
+  [ "$(jq -c '[(.projects.checkouts | length), (.projects.not_verified | map(.name + "|" + .reason))]' <<<"$pjson2")" = '[0,["dohflow-sub|not a git checkout"]]' ] && pass "a projects folder that is itself a checkout lists nothing from the checkout above it" || fail "projects folder inside a checkout: $(jq -c .projects <<<"$pjson2")"
+
+  # --- counted once -------------------------------------------------------------------
+  n_entries="$(jq '([.worktrees[].targets[]] | length) + ([.scratch.sessions[].targets[]] | length) + ([.projects.checkouts[].targets[]] | length)' <<<"$pjson")"
+  [ "$n_entries" = 10 ] && pass "the worktree, scratch and project lists hold 10 target entries between them" || fail "entries: $n_entries"
+  sum7=0
+  for t in "$PROGS/dohflow-implementation-a/target" "$PROGS/dohflow-implementation-a/apps/desktop/src-tauri/target" "$PDUR/02a/carry/wt/target" \
+           "$PROGS/dohflow-shell/src-tauri/target" "$PROGS/dohflow-shell-d25/src-tauri/target" "$PROGS/dohflow-shell-review-b/src-tauri/target" \
+           "$PROGS/dohflow-svc/crates/svc/target"; do
+    sum7=$((sum7 + $(pk "$t")))
+  done
+  [ "$(jq -c '.cargo_targets_unique | [.dirs, .kib, .untagged_dirs, .untagged_kib]' <<<"$pjson")" = "[7,$sum7,1,$(pk "$PROGS/dohflow-shell-d25/src-tauri/target")]" ] && pass "JSON: cargo_targets_unique counts 7 directories once, with the du -sk sum, 1 of them untagged" || fail "cargo_targets_unique: $(jq -c .cargo_targets_unique <<<"$pjson") expected 7 $sum7"
+  plink="$(run_p --json --projects-root "$PLINK" 2>&1)"
+  [ "$(jq -c '[.projects.root, [.projects.checkouts[].path], .cargo_targets_unique]' <<<"$plink")" = "$(jq -c '[.projects.root, [.projects.checkouts[].path], .cargo_targets_unique]' <<<"$pjson")" ] && pass "a symbolic link to the projects folder gives the same physical paths and the same total" || fail "projects root through a link differs"
+
+  # --- a size and nothing more -------------------------------------------------------
+  d25t="$PROGS/dohflow-shell-d25/src-tauri/target"
+  [ "$(jq --arg t "$d25t" '[.worktrees[] | (.targets[]?.path, .target_dirs[]?) | select(. == $t)] | length' <<<"$pjson")" = 0 ] && [ "$(jq --arg t "$d25t" '[.scratch.sessions[].targets[].path | select(. == $t)] | length' <<<"$pjson")" = 0 ] && pass "the target without CACHEDIR.TAG is in no worktree or scratch list" || fail "the untagged target leaked into a cleaning list"
+  jq -e 'any(.projects.checkouts[]; has("clean_eligible") or has("skip_reason") or has("over_cap") or has("idle_days") or has("pr_state"))' <<<"$pjson" >/dev/null && fail "a project row carries an eligibility, cap, idle or PR field" || pass "no project row has clean_eligible, skip_reason, over_cap, idle or PR fields"
+  [ "$(jq -r '[.worktrees[] | select(.clean_eligible) | .path] | join(",")' <<<"$pjson")" = "$PROGS/dohflow-implementation-a" ] && pass "eligibility in .worktrees[] is as before: only the idle registered worktree" || fail "eligible: $(jq -r '[.worktrees[] | select(.clean_eligible) | .path] | join(",")' <<<"$pjson")"
+  [ "$(jq -c '.scratch.tier2_candidates' <<<"$pjson")" = "[]" ] && pass "no scratch candidate" || fail "tier2_candidates: $(jq -c '.scratch.tier2_candidates' <<<"$pjson")"
+  cc_out="$( cd "$PROGS/dohflow-shell-d25" && DEV_HYGIENE_TESTING=1 DEV_HYGIENE_CAP_KIB=1 "$SCRIPT" --cap-check 2>&1 )"; rcc=$?
+  [ "$rcc" = 0 ] && grep -q -F -- "no cargo target dir" <<<"$cc_out" && pass "--cap-check in the checkout with an untagged target still sees no cargo target dir, and exits 0 over a 1 KiB cap" || fail "--cap-check (exit $rcc): $cc_out"
+
+  # --- nothing foreign is touched --------------------------------------------------
+  bad=0
+  for nm in dohflow-notes dohflow-link trophal Dohflow-caps notes; do
+    if grep -q -F -- "$PROGS/$nm" "$TRACELOG"; then bad=1; echo "    a traced call names $PROGS/$nm: $(grep -F -- "$PROGS/$nm" "$TRACELOG" | head -n 3)" >&2; fi
+  done
+  [ "$bad" = 0 ] && pass "traced: no git, du, find or stat call names a link, a non-git folder or an other directory" || fail "traced: a foreign path was used"
+  bad=0
+  for nm in dohflow-fork dohflow-labs dohflow-noorigin dohflow-token dohflow-broken; do
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      case "$line" in
+        *"rev-parse --show-toplevel"|*"config --get remote.origin.url") ;;
+        *) bad=1; echo "    a traced call on $nm: $line" >&2 ;;
+      esac
+    done <<TRACED
+$(grep -F -- "$PROGS/$nm" "$TRACELOG")
+TRACED
+  done
+  [ "$bad" = 0 ] && pass "traced: a not-verified checkout is touched only by rev-parse --show-toplevel and config --get remote.origin.url" || fail "traced: a not-verified checkout was used further"
+  bad=0
+  while IFS="$TAB" read -r tool _cwd args; do
+    case "$tool" in find|du|stat) ;; *) continue ;; esac
+    work="$args"; rest=""
+    # (no ${var//"pattern"/} here: bash 3.2 mangles a quoted pattern that holds an ampersand)
+    while :; do
+      case "$work" in
+        *"$PROGS/"*) rest="$rest${work%%"$PROGS/"*}"; work="${work#*"$PROGS/"}" ;;
+        *) rest="$rest$work"; break ;;
+      esac
+    done
+    case "$rest" in *"$PROGS"*) bad=1; echo "    $tool is given the projects folder itself: $args" >&2 ;; esac
+  done < "$TRACELOG"
+  [ "$bad" = 0 ] && pass "traced: no find, du or stat is given the projects folder itself" || fail "traced: the projects folder was walked"
+  [ -s "$TRACELOG" ] && pass "traced: the wrappers saw the run (the checks above are not vacuous)" || fail "traced: the log is empty"
+  grep -Fq -- "-C $PROGS/dohflow-shell status --porcelain=v2 --branch --ignore-submodules=dirty -- . :(exclude,literal)vendor/core" "$TRACELOG" &&
+    ! grep -Fq -- "$PROGS/dohflow-shell/vendor/core" "$TRACELOG" &&
+    pass "traced: ignored checkout excluded from parent status" || fail "missing ignored exclusion or nested access"
+  grep -Fq -- "-C $PROGS/dohflow-svc-badidx ls-files -s -z" "$TRACELOG" &&
+    ! grep -Fq -- "-C $PROGS/dohflow-svc-badidx status" "$TRACELOG" &&
+    pass "traced: corrupt index stops status" || fail "index failure did not stop status"
+
+  # --- paths that cannot be split, nested checkouts and options without a value ---------
+  # A verified checkout whose tree holds: a target under a directory named with a newline
+  # (its last component alone, "notes/target", is a real tagged target of a sibling folder
+  # when read relative to the working directory), a node_modules holding a checkout, a nested
+  # checkout holding another, and a nested checkout that is itself named target.
+  PEDGE="$TMP/progs-edge"
+  mkdir -p "$PEDGE"
+  prepo "$TMP/pedge-main" https://github.com/dohflow/pedge-main.git pedge-main
+  prepo "$PEDGE/dohflow-demo" https://github.com/dohflow/demo-fixture.git demo-fixture
+  pcommit "$PEDGE/dohflow-demo" crates/x/Cargo.toml
+  ptarget "$PEDGE/dohflow-demo/crates/x/target" tag 120000
+  ptarget "$PEDGE/dohflow-demo/build${NL}notes/target" untagged 84000
+  ptarget "$PEDGE/notes/target" tag 84000
+  mkdir -p "$PEDGE/dohflow-demo/node_modules/test"; git init -q "$PEDGE/dohflow-demo/node_modules/test"
+  git init -q "$PEDGE/dohflow-demo/vendor"; git init -q "$PEDGE/dohflow-demo/vendor/inner"
+  ptarget "$PEDGE/dohflow-demo/vendor/target" tag 70000
+  ptarget "$PEDGE/dohflow-demo/vendor/inner/target" tag 70000
+  mkdir -p "$PEDGE/dohflow-demo/sub"; git init -q "$PEDGE/dohflow-demo/sub/target"
+  : > "$PEDGE/dohflow-demo/sub/target/CACHEDIR.TAG"; head -c 60000 /dev/zero > "$PEDGE/dohflow-demo/sub/target/blob"
+  odd="dohflow-with${TAB}tab${NL}"
+  plain="dohflow-x${TAB}y${NL}z"
+  mkdir -p "$PEDGE/$plain"
+  prepo "$PEDGE/$odd" https://github.com/dohflow/odd.git odd
+  ptarget "$PEDGE/$odd/target" tag 48000
+  sub=$'x\ty\037"\\n'
+  ptarget "$PEDGE/dohflow-demo/$sub/target" untagged 44000
+  run_e() { ( cd "$PEDGE" && "$SCRIPT" --repo "$TMP/pedge-main" --projects-root "$PEDGE" --scratch-dir "$TMP/no-scratch" --scratch-root "$TMP/no-durable" --no-pr "$@" ); }
+  : > "$TRACELOG"; : > "$TRACELOG.du"
+  ejson="$( export PATH="$TRACEBIN:$PATH"; run_e --json 2>&1 )"; rce=$?
+  etext="$(run_e 2>&1)"
+  [ "$rce" = 0 ] && printf '%s' "$ejson" | jq -e . >/dev/null 2>&1 && pass "JSON: valid when a folder name holds a tab or a newline" || fail "JSON edge (exit $rce): $ejson"
+  jq -e --arg odd "$odd" --arg plain "$plain" --arg root "$PEDGE" '.projects |
+    [.checkouts[].name] == ["dohflow-demo",$odd] and .other_directories == 1 and
+    .checkouts[1].path == ($root+"/"+$odd) and .checkouts[0].nested_checkouts == 2 and
+    .not_verified == [{name:$plain,reason:"not a git checkout"}]' <<<"$ejson" >/dev/null &&
+    pass "JSON: control characters round-trip in verified and unverified names" || fail "JSON edge membership"
+  t1="$PEDGE/dohflow-demo/build${NL}notes/target"; t2="$PEDGE/dohflow-demo/crates/x/target"
+  t3="$PEDGE/dohflow-demo/$sub/target"; t4="$PEDGE/$odd/target"
+  # du echoes its operand, which can itself span lines. Only the first field is a size.
+  edge_kib() { du -sk "$1" | awk 'NR == 1 { print $1 }'; }
+  uk=$(( $(edge_kib "$t1") + $(edge_kib "$t3") ))
+  total=$(( uk + $(edge_kib "$t2") + $(edge_kib "$t4") ))
+  jq -e --arg a "$t1" --arg b "$t2" --arg c "$t3" --arg d "$t4" --argjson k "$total" --argjson u "$uk" '
+    [.projects.checkouts[].targets[].path] == [$a,$b,$c,$d] and
+    .cargo_targets_unique == {dirs:4,kib:$k,untagged_dirs:2,untagged_kib:$u}' <<<"$ejson" >/dev/null &&
+    pass "JSON: intact target paths and exact sizes, including record separators" || fail "JSON edge targets or total"
+  printf '%s\0' -sk "$t1" -sk "$t2" -sk "$t3" -sk "$t4" | cmp -s - "$TRACELOG.du" &&
+    pass "traced: exactly four intact du operands, no split or sibling path" || fail "unexpected du operands"
+  grep -Fxq "  $PEDGE/dohflow-with\ttab\n" <<<"$etext" && grep -Fxq '  dohflow-x\ty\nz — not a git checkout' <<<"$etext" &&
+    grep -Fq '  build\nnotes/target  [no CACHEDIR.TAG: size only]' <<<"$etext" &&
+    grep -Fq '  x\ty\u001f\"\\n/target  [no CACHEDIR.TAG: size only]' <<<"$etext" &&
+    pass "text: escaped paths stay on one line" || fail "text edge paths"
+  bad=0
+  while IFS="$TAB" read -r tool _cwd args; do
+    case "$tool" in find|stat) ;; *) continue ;; esac
+    case "$args" in *"$PEDGE"*|*notes/target*|*vendor*) bad=1; echo "    $tool was given: $args" >&2 ;; esac
+  done < "$TRACELOG"
+  [ "$bad" = 0 ] && pass "traced: no find or stat is given anything under the checkout or the projects folder" || fail "traced: find or stat reached a project path"
+  eall="$(sed "s|$TMP|TMP|g" <<<"$ejson$NL$etext")"
+  if grep -q -E -- '/notes/target|vendor|node_modules|sub/target|inner' <<<"$eall"; then fail "the output names a foreign or nested path"; else pass "no output line names the sibling, node_modules or nested directories"; fi
+  grep -q -F -- "nested checkouts: 2 (counted, not opened)" <<<"$etext" && pass "text: two nested checkouts are counted (the one holding another, and the one named target); the one in node_modules is not" || fail "text nested: $(grep -F nested <<<"$etext")"
+
+  # Neither logical folding of link/.. nor stripping a trailing newline may select PEDGE.
+  mkdir -p "$TMP/intended/child" "$PEDGE$NL" "$TMP/search/intended/dohflow-z"
+  ln -s "$TMP/intended/child" "$PEDGE/link"
+  ln -s "$PEDGE$NL" "$TMP/newline-link"
+  check_root() {
+    local result
+    : > "$TRACELOG"; : > "$TRACELOG.du"
+    result="$(cd "$TMP" && CDPATH="$TMP/search" PATH="$TRACEBIN:$PATH" "$SCRIPT" --repo "$TMP/pedge-main" \
+      --scratch-dir "$TMP/no-scratch" --scratch-root "$TMP/no-durable" --no-pr --json --projects-root "$1")" &&
+      jq -e --arg root "$2" --argjson others "$4" '.projects.root == $root and .projects.present and .projects.checkouts == [] and
+        .projects.not_verified == [] and .projects.other_directories == $others and .cargo_targets_unique.dirs == 0' <<<"$result" >/dev/null &&
+      [ -s "$TRACELOG" ] && [ ! -s "$TRACELOG.du" ] && ! grep -Fq "$PEDGE/" "$TRACELOG" &&
+      pass "physical root: $3, no sibling access" || fail "wrong root or foreign access: $3"
+  }
+  check_root "$PEDGE/link/.." "$TMP/intended" 'link/..' 1
+  check_root "$TMP/newline-link" "$PEDGE$NL" 'alias ending in newline' 0
+  check_root intended "$TMP/intended" 'relative path despite CDPATH' 1
+  ctext="$(run_p --projects-root "$PEDGE$NL" 2>&1)"
+  grep -Fxq "DohFlow project checkouts under $PEDGE\n (report only):" <<<"$ctext" && pass "text: root escaped on one line" || fail "text control root"
+
+  # an option in place of the value is a missing value
+  for opt in --json --cap-check --clean --report -x; do
+    : > "$CALLS"
+    um="$(run_p --projects-root "$opt" 2>&1)"; rcu=$?
+    [ "$rcu" = 64 ] && grep -q -F -- "--projects-root needs a path" <<<"$um" && [ ! -s "$CALLS" ] && pass "--projects-root $opt: usage error 64 before anything runs" || fail "--projects-root $opt (exit $rcu): $um"
+  done
+
+  # --- --clean, --clean --scratch and --cap-check never use the projects folder ---
+  : > "$CALLS"
+  um="$(run_p --projects-root "$PROGS" --clean --yes 2>&1)"; rcu=$?
+  [ "$rcu" = 64 ] && grep -q -F -- "--projects-root" <<<"$um" && [ ! -s "$CALLS" ] && pass "--projects-root with --clean: usage error 64, nothing run" || fail "--projects-root --clean (exit $rcu): $um"
+  um="$( cd "$PROGS/dohflow-shell-d25" && "$SCRIPT" --cap-check --projects-root "$PROGS" 2>&1 )"; rcu=$?
+  [ "$rcu" = 64 ] && grep -q -F -- "--projects-root" <<<"$um" && pass "--projects-root with --cap-check: usage error 64" || fail "--projects-root --cap-check (exit $rcu): $um"
+  um="$( cd "$TMP" && "$SCRIPT" --verify-tree "$PROGS/dohflow" --projects-root "$PROGS" 2>&1 )"; rcu=$?
+  [ "$rcu" = 64 ] && grep -q -F -- "--projects-root" <<<"$um" && pass "--projects-root with --verify-tree: usage error 64" || fail "--projects-root --verify-tree (exit $rcu): $um"
+  um="$(run_p --projects-root 2>&1)"; rcu=$?
+  [ "$rcu" = 64 ] && pass "--projects-root without a value: usage error 64" || fail "--projects-root alone (exit $rcu): $um"
+  um="$(run_p --projects-root "" 2>&1)"; rcu=$?
+  [ "$rcu" = 64 ] && pass "--projects-root with an empty value: usage error 64" || fail "--projects-root '' (exit $rcu): $um"
+  # --clean anywhere on the line is refused, even when a later --report puts the mode back
+  for combo in "--clean --report --projects-root X --json" "--projects-root X --clean --report --json" \
+               "--report --projects-root X --clean --report"; do
+    : > "$CALLS"; : > "$TRACELOG"
+    # the folder name holds spaces, so substitute it for the placeholder word by word
+    set --
+    for w in $combo; do if [ "$w" = X ]; then set -- "$@" "$PROGS"; else set -- "$@" "$w"; fi; done
+    um="$( export PATH="$TRACEBIN:$PATH"; run_p "$@" 2>&1 )"; rcu=$?
+    [ "$rcu" = 64 ] && grep -q -F -- "--projects-root" <<<"$um" && [ ! -s "$CALLS" ] && [ ! -s "$TRACELOG" ] &&
+      pass "mixed mode ($combo): usage error 64 before any inspection" || fail "mixed mode ($combo) exit $rcu: $um"
+  done
+
+  # --- a nested checkout is counted and never opened: a real initialized submodule ---
+  # `git status` starts a status of its own inside an initialized submodule and reads that
+  # working tree, unless told not to. The checkout below holds one, with a tagged target and an
+  # untracked file inside it that only an opened submodule could show.
+  PSUB="$TMP/progs-sub"; mkdir -p "$PSUB"
+  git init -q -b main "$TMP/sm-src"; git -C "$TMP/sm-src" commit -q --allow-empty -m sm
+  prepo "$PSUB/dohflow-sm" https://github.com/dohflow/sm-fixture.git sm-fixture
+  git -C "$PSUB/dohflow-sm" -c protocol.file.allow=always submodule add -q "$TMP/sm-src" vendor/sub >/dev/null 2>&1
+  git -C "$PSUB/dohflow-sm" commit -q -m "add submodule" && git -C "$PSUB/dohflow-sm" push -q 2>/dev/null
+  ptarget "$PSUB/dohflow-sm/vendor/sub/target" tag 33000
+  printf 'x\n' > "$PSUB/dohflow-sm/vendor/sub/untracked.txt"
+  run_s() { ( cd "$PSUB" && "$SCRIPT" --repo "$TMP/pedge-main" --projects-root "$PSUB" --scratch-dir "$TMP/no-scratch" --scratch-root "$TMP/no-durable" --no-pr "$@" ); }
+  T2="$TMP/trace2-sub.json"
+  # control: plain git status in that checkout does start a child status in the submodule
+  : > "$T2"; GIT_TRACE2_EVENT="$T2" git -C "$PSUB/dohflow-sm" status --porcelain=v2 --branch >/dev/null 2>&1
+  if grep -q -F '"argv":["git","status"' "$T2"; then sm_control=1; else sm_control=0; echo "    note — this git does not start a child status in a submodule; the trace check below is not discriminating here" >&2; fi
+  : > "$T2"; : > "$TRACELOG"; : > "$TRACELOG.du"
+  sjson="$( export PATH="$TRACEBIN:$PATH" GIT_TRACE2_EVENT="$T2"; run_s --json 2>&1 )"; rcs=$?
+  [ "$rcs" = 0 ] && jq -e '.projects | .present and ([.checkouts[].name] == ["dohflow-sm"]) and .other_directories == 0 and
+      .checkouts[0].nested_checkouts == 1 and .checkouts[0].targets == [] and .checkouts[0].dirty == null and
+      .checkouts[0].head != null and .checkouts[0].branch == "main" and
+      .checkouts[0].kind == "repository"' <<<"$sjson" >/dev/null &&
+    jq -e '.cargo_targets_unique.dirs == 0' <<<"$sjson" >/dev/null &&
+    pass "submodule: counted, not compared, no target taken from it" || fail "submodule JSON (exit $rcs): $sjson"
+  stext="$(run_s --report)"
+  grep -Fq 'main; no own changes; nested checkouts not compared;' <<<"$stext" &&
+    pass "text: incomplete comparison is not clean" || fail "missing not-compared state"
+  if grep -q -F -e '"argv":["git","status"' -e '"cd":"vendor/sub"' "$T2"; then
+    fail "Trace2: git started a status inside the submodule"
+  else
+    pass "Trace2: no status is started inside the submodule (control ${sm_control}: plain git status does start one)"
+  fi
+  sm="$PSUB/dohflow-sm"
+  [ ! -s "$TRACELOG.du" ] && ! grep -Fq -- "$sm/vendor/sub" "$TRACELOG" &&
+    grep -Fq -- "-C $sm status --porcelain=v2 --branch --ignore-submodules=dirty -- . :(exclude,literal)vendor/sub" "$TRACELOG" &&
+    pass "traced: submodule excluded from parent status and measurement" || fail "missing submodule exclusion or nested access"
+  if [ "$EUID" = 0 ]; then
+    echo '    note — root can still read a mode 000 file; skipping permission probe' >&2
+  else
+    chmod 000 "$sm/vendor/sub/.git"
+    git -C "$sm" status --porcelain=v2 --branch --ignore-submodules=dirty >/dev/null 2>&1; control_rc=$?
+    denied="$(run_s --json)"; denied_rc=$?
+    chmod 644 "$sm/vendor/sub/.git"
+    [ "$control_rc" = 128 ] && [ "$denied_rc" = 0 ] &&
+      jq -e --argjson before "$sjson" '.projects.checkouts == $before.projects.checkouts' <<<"$denied" >/dev/null &&
+      pass "denied submodule metadata breaks unrestricted status but not the report" || fail "denied metadata: control $control_rc, report $denied_rc or row changed"
+  fi
+  git -C "$PSUB/dohflow-sm/vendor/sub" commit -q --allow-empty -m moved
+  sjson2="$(run_s --json 2>&1)"
+  jq -e '.projects.checkouts[0] | .dirty == null and .head != null and .nested_checkouts == 1' <<<"$sjson2" >/dev/null &&
+    pass "moved submodule is not compared" || fail "moved submodule: $sjson2"
+  printf '\n' >> "$sm/Cargo.toml"
+  stext="$(run_s --report)"
+  grep -Fq 'main; UNCOMMITTED CHANGES;' <<<"$stext" && pass "text: tracked parent edit" || fail "missed tracked parent edit"
+
+  for nm in embedded untracked deep; do
+    prepo "$PSUB/dohflow-$nm" "https://github.com/dohflow/$nm.git" "$nm"
+  done
+  emb="$PSUB/dohflow-embedded"; un="$PSUB/dohflow-untracked"; deep="$PSUB/dohflow-deep"
+  git init -q -b main "$emb/inner" && git -C "$emb/inner" commit -q --allow-empty -m init
+  git -C "$emb" add inner 2>/dev/null && git -C "$emb" commit -q -m embedded
+  git init -q -b main "$un/tools/inner" && git -C "$un/tools/inner" commit -q --allow-empty -m init
+  # Index-only gitlinks: no .git marker to guide the walk, including one below a target.
+  oid="$(git -C "$deep" rev-parse HEAD)"
+  git -C "$deep" update-index --add --cacheinfo "160000,$oid,a/b/c/d/sub" --cacheinfo "160000,$oid,lib" --cacheinfo "160000,$oid,target/sub"
+  ptarget "$deep/lib/target" tag 1000; ptarget "$deep/target" tag 1000
+  : > "$TRACELOG"; : > "$TRACELOG.du"
+  subrows="$(export PATH="$TRACEBIN:$PATH"; run_s --json)"
+  jq -e '.projects.checkouts | length == 4 and all(.[]; .head != null and .targets == [] and
+    (if .name == "dohflow-sm" then .dirty == true else .dirty == null end) and
+    .nested_checkouts == (if .name == "dohflow-deep" then 0 else 1 end))' <<<"$subrows" >/dev/null &&
+    pass "parent edit detected; embedded, untracked and index-only paths not compared" || fail "nested rows: $subrows"
+  [ ! -s "$TRACELOG.du" ] && grep -Fq ':(exclude,literal)a/b/c/d/sub' "$TRACELOG" &&
+    pass "gitlinks excluded even beyond walk depth; no measurement through a gitlink" || fail "deep gitlink boundary"
+  : > "$un/tools/x.txt"
+  subrows="$(run_s --json)"
+  jq -e '.projects.checkouts[] | select(.name == "dohflow-untracked") | .dirty == true' <<<"$subrows" >/dev/null &&
+    pass "untracked parent file beside nested checkout detected" || fail "missed untracked parent file"
+
+  # --- a gitlink spelled differently from its directory (a case-insensitive volume) ---
+  # Index entries Lib and Build/target/sub; directories lib and build/target hold tagged targets
+  # whose size is a payload only du could add. Whether the two spellings name one directory is a
+  # property of this volume, so the expectation follows it: the same directory is never measured
+  # or listed, and two distinct directories (a case-sensitive volume) still are.
+  PAL="$TMP/progs-alias"; mkdir -p "$PAL"
+  al="$PAL/dohflow-alias"
+  prepo "$al" https://github.com/dohflow/alias-fixture.git alias-fixture
+  al_oid="$(git -C "$al" rev-parse HEAD)"
+  git -C "$al" update-index --add --cacheinfo "160000,$al_oid,Lib" --cacheinfo "160000,$al_oid,Build/target/sub"
+  mkdir -p "$al/lib" "$al/build"
+  ptarget "$al/lib/target" tag 98304; ptarget "$al/build/target" tag 98304; ptarget "$al/src/target" tag 4096
+  if [ "$al/Lib" -ef "$al/lib" ] && [ "$al/Build" -ef "$al/build" ]; then al_same=1; else al_same=0; fi
+  run_a() { ( cd "$PAL" && "$SCRIPT" --repo "$TMP/pedge-main" --projects-root "$PAL" --scratch-dir "$TMP/no-scratch" --scratch-root "$TMP/no-durable" --no-pr "$@" ); }
+  : > "$TRACELOG"; : > "$TRACELOG.du"
+  ajson="$( export PATH="$TRACEBIN:$PATH"; run_a --json 2>&1 )"; rca=$?
+  al_kib=$(( $(pk "$al/src/target") ))
+  if [ "$al_same" = 1 ]; then
+    [ "$rca" = 0 ] && jq -e --arg a "$al/src/target" --argjson k "$al_kib" '.projects.checkouts[0].targets == [{path:$a,kib:$k,tagged:true}] and
+      .cargo_targets_unique.dirs == 1 and .cargo_targets_unique.kib == $k' <<<"$ajson" >/dev/null &&
+      printf '%s\0' -sk "$al/src/target" | cmp -s - "$TRACELOG.du" &&
+      pass "case alias (this volume folds case): the aliased gitlink and the target above one are never measured or listed; a sibling target is" ||
+      fail "case alias: exit $rca $ajson"
+  else
+    echo "    note — this volume keeps Lib and lib apart; checking that distinct paths are still measured" >&2
+    [ "$rca" = 0 ] && jq -e '[.projects.checkouts[0].targets[].path | sub("^.*/dohflow-alias/"; "")] | sort == ["build/target","lib/target","src/target"]' <<<"$ajson" >/dev/null &&
+      pass "case-sensitive volume: distinct spellings are distinct paths and stay measured" || fail "case-sensitive alias: exit $rca $ajson"
+  fi
+
+  # An index path below a nested checkout must not be resolved while walking
+  # a sibling. Trace Bash itself: an external stat wrapper cannot see -ef.
+  mkdir -p "$al/tools/inner/sub"
+  git init -q -b main "$al/tools/inner"
+  git -C "$al" update-index --add --cacheinfo "160000,$al_oid,tools/inner/sub"
+  ptarget "$al/src/a/target" tag 4096
+  boundary="$(/bin/bash -x "$SCRIPT" --repo "$TMP/pedge-main" --projects-root "$PAL" \
+    --scratch-dir "$TMP/no-scratch" --scratch-root "$TMP/no-durable" --no-pr --json 2>"$TMP/walk.trace")"
+  jq -e --arg t "$al/src/a/target" '.projects.checkouts[0] | .head != null and .nested_checkouts == 1 and
+    any(.targets[]; .path == $t and .kib > 0)' <<<"$boundary" >/dev/null &&
+    grep -Fq 'src/a/target' "$TMP/walk.trace" && ! grep -E ' -ef .*tools/inner/sub' "$TMP/walk.trace" >/dev/null &&
+    pass "sibling measured without resolving a gitlink through a nested checkout" || fail "crossed pruned parent or missed sibling"
+
+  # The same boundary must be excluded in the index's spelling, even if
+  # the parent ignores the on-disk name. A distinct tracked sibling stays visible.
+  ax="$PAL/dohflow-prefix"
+  prepo "$ax" https://github.com/dohflow/prefix-fixture.git prefix-fixture
+  git init -q -b main "$ax/vendor/core"
+  mkdir -p "$ax/vendor/Core"
+  cp "$ax/Cargo.toml" "$ax/vendor/Core/a.txt"
+  blob="$(git -C "$ax" rev-parse HEAD:Cargo.toml)"
+  git -C "$ax" update-index --add --cacheinfo "100644,$blob,vendor/Core/a.txt" && git -C "$ax" commit -q -m prefix
+  : > "$TRACELOG"
+  brow="$(export PATH="$TRACEBIN:$PATH"; run_a --json | jq '.projects.checkouts[] | select(.name == "dohflow-prefix")')"
+  if [ "$ax/vendor/Core" -ef "$ax/vendor/core" ]; then
+    jq -e '.dirty == null and .branch == "main" and .head != null' <<<"$brow" >/dev/null &&
+      grep -Fq ':(exclude,literal)vendor/Core' "$TRACELOG" && grep -Fq ':(exclude,literal)vendor/core' "$TRACELOG" &&
+      pass "ignored nested checkout: both spellings excluded, comparison incomplete" || fail "missed tracked alias: $brow"
+    printf 'edit\n' >> "$ax/Cargo.toml"
+  else
+    jq -e '.dirty == false and .head != null' <<<"$brow" >/dev/null && ! grep -Fq ':(exclude,literal)vendor/Core' "$TRACELOG" &&
+      pass "distinct tracked sibling compared" || fail "conflated distinct index path: $brow"
+    printf 'edit\n' >> "$ax/vendor/Core/a.txt"
+  fi
+  run_a --json | jq -e '.projects.checkouts[] | select(.name == "dohflow-prefix") | .dirty == true and .head != null' >/dev/null &&
+    pass "parent edit outside the excluded directory reported" || fail "lost parent edit beside an exclusion"
+
+  # With no complete index, even finding a target may cross a gitlink. Fail
+  # before the first record and after a real prefix, beside a healthy checkout.
+  bounds="$TMP/progs-boundaries"
+  good="$bounds/dohflow-good"
+  prepo "$good" https://github.com/dohflow/good.git good
+  for nm in empty partial; do
+    badidx="$bounds/dohflow-$nm"
+    prepo "$badidx" "https://github.com/dohflow/$nm.git" "$nm"
+    oid="$(git -C "$badidx" rev-parse HEAD)"
+    git -C "$badidx" update-index --add --cacheinfo "160000,$oid,lib" --cacheinfo "160000,$oid,build/target/sub"
+    ptarget "$badidx/lib/target" tag 8192; ptarget "$badidx/build/target" tag 8192
+    mkdir -p "$badidx/build/target/sub"
+  done
+  mkdir "$TMP/fault"
+  cat > "$TMP/fault/git" <<STUB
+#!/bin/bash
+if [ "\$3" = ls-files ] && [ "\$2" = "$bounds/dohflow-partial" ]; then
+  "$TRACEBIN/git" "\$@" -- Cargo.toml
+  exit 128
+fi
+if [ "\$3" = ls-files ] && [ "\$2" = "$bounds/dohflow-empty" ]; then
+  printf 'empty index failure\\n' >> "$TRACELOG"
+  exit 128
+fi
+exec "$TRACEBIN/git" "\$@"
+STUB
+  chmod +x "$TMP/fault/git"
+  # Both live and dangling links are markers for pruning, never regular
+  # Cargo files. Even a dangling tag prevents the no-tag fallback.
+  git init -q -b main "$good/vendor/core"
+  cp "$good/Cargo.toml" "$good/vendor/core/file"
+  for nm in file dangling; do
+    ptarget "$good/$nm/target" tag 8192
+    ln -s "../vendor/core/$nm" "$good/$nm/.git"
+    mkdir -p "$good/tag-$nm/target" "$good/info-$nm/target"
+    ln -s "../../vendor/core/$nm" "$good/tag-$nm/target/CACHEDIR.TAG"
+    : > "$good/tag-$nm/target/.rustc_info.json"
+    ln -s "../../vendor/core/$nm" "$good/info-$nm/target/.rustc_info.json"
+  done
+  mkdir "$bounds/dohflow-linkgit"
+  ln -s "$good/vendor/core/.git" "$bounds/dohflow-linkgit/.git"
+  ptarget "$good/src/target" tag 4096; ptarget "$good/test/target" untagged 4096
+  : > "$TRACELOG"; : > "$TRACELOG.du"
+  bounded="$(PATH="$TMP/fault:$TRACEBIN:$PATH" /bin/bash -x "$SCRIPT" --repo "$TMP/pedge-main" --projects-root "$bounds" \
+    --scratch-dir "$TMP/no-scratch" --scratch-root "$TMP/no-durable" --no-pr --json 2>"$TMP/bounds.trace")"
+  jq -e '.projects.checkouts | map(select(.name != "dohflow-good")) | length == 2 and
+    all(.[]; .head == null and .branch == null and .dirty == null and .targets == [] and .target_kib == 0)' <<<"$bounded" >/dev/null &&
+    grep -Fq 'empty index failure' "$TRACELOG" && grep -Fq 'dohflow-partial ls-files -s -z -- Cargo.toml' "$TRACELOG" &&
+    ! grep -E 'dohflow-(empty|partial) (status|check-ignore)' "$TRACELOG" >/dev/null &&
+    grep -Fq "project_walk $good" "$TMP/bounds.trace" && ! grep -E 'project_walk .*dohflow-(empty|partial)' "$TMP/bounds.trace" >/dev/null &&
+    pass "failed and partial indexes: unreadable rows, no walk or status" || fail "walk or comparison without a complete index"
+  jq -e --argjson k "$(( $(pk "$good/src/target") + $(pk "$good/test/target") ))" '
+    .cargo_targets_unique.dirs == 2 and .cargo_targets_unique.kib == $k and
+    .projects.not_verified == [{name:"dohflow-linkgit",reason:"symbolic link, not followed"}] and
+    (.projects.checkouts[] | select(.name == "dohflow-good") | .head != null and .nested_checkouts == 3 and
+      [.targets[].tagged] == [true,false])' <<<"$bounded" >/dev/null &&
+    printf '%s\0' -sk "$good/src/target" -sk "$good/test/target" | cmp -s - "$TRACELOG.du" &&
+    ! grep -E ' -[ef] .*/(file|dangling)/\.git ' "$TMP/bounds.trace" >/dev/null &&
+    pass "healthy sibling: linked markers pruned without following; only regular markers measured" || fail "marker or sibling measurement boundary"
+  GIT_INDEX_FILE="$TMP/pedge-main/.git/index" run_s --json | jq -e '.projects.checkouts[] |
+    select(.name == "dohflow-deep") | .targets == [] and .head != null and .dirty == null' >/dev/null &&
+    pass "an inherited index cannot hide project gitlinks" || fail "project walk used another index"
+
+  # --- a pathspec mode inherited from the caller must not change the report ---
+  : > "$TRACELOG"
+  ref="$(run_s --json 2>/dev/null)"
+  for mode in GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS; do
+    inherited="$( export "$mode=1"; run_s --json 2>/dev/null )"; rci=$?
+    [ "$rci" = 0 ] && [ "$(jq -S -c .projects <<<"$inherited")" = "$(jq -S -c .projects <<<"$ref")" ] &&
+      pass "$mode=1 inherited: the projects section is identical to the clean-environment report" || fail "$mode=1 changed the report (exit $rci)"
+  done
+  # positive control: with the mode inherited, the parent edit made above is still found, while
+  # the submodule and the nested checkouts stay out of the comparison
+  inherited="$( export GIT_LITERAL_PATHSPECS=1; run_s --json 2>/dev/null )"
+  jq -e '(.projects.checkouts[] | select(.name == "dohflow-sm")) | .dirty == true and .head != null and .branch == "main" and .nested_checkouts == 1' <<<"$inherited" >/dev/null &&
+    jq -e '(.projects.checkouts[] | select(.name == "dohflow-embedded")) | .dirty == null and .head != null' <<<"$inherited" >/dev/null &&
+    pass "GIT_LITERAL_PATHSPECS=1: the parent edit is still found and the nested checkouts are still not compared" || fail "inherited literal mode: positive control"
+  for flag in "" "--scratch"; do
+    : > "$CALLS"; : > "$TRACELOG"; fp_before="$(pfp_others)"
+    # shellcheck disable=SC2086  # $flag is empty or one word
+    cout="$( export PATH="$TRACEBIN:$PATH"; run_p --clean $flag --yes 2>&1 )"; rcc=$?
+    fp_after="$(pfp_others)"
+    [ "$rcc" = 0 ] && pass "--clean ${flag:+$flag }--yes exits 0" || fail "--clean $flag exit $rcc: $cout"
+    [ "$(wc -l < "$CALLS" | tr -d ' ')" = 2 ] && [ "$(grep -c -F -- "clean --manifest-path $PROGS/dohflow-implementation-a/" "$CALLS")" = 2 ] && [ "$(grep -c -F -- "--target-dir $PROGS/dohflow-implementation-a/" "$CALLS")" = 2 ] && pass "--clean ${flag:+$flag }: exactly two cargo clean calls, both on the registered idle worktree's targets" || fail "--clean $flag cargo calls: $(cat "$CALLS")"
+    bad=0
+    for nm in dohflow-shell dohflow-svc dohflow-fork dohflow-labs dohflow-link dohflow-noorigin dohflow-notes dohflow-broken dohflow-token trophal Dohflow-caps; do
+      case "$cout" in *"$nm"*) bad=1; echo "    the output names $nm" >&2 ;; esac
+    done
+    case "$cout" in *"$PROGS/notes"*) bad=1 ;; esac
+    [ "$bad" = 0 ] && pass "--clean ${flag:+$flag }: the plan and the output name no project checkout, not-verified or other directory" || fail "--clean $flag output names a project folder: $cout"
+    bad=0
+    while IFS= read -r line; do
+      rest="$line"
+      while :; do
+        case "$rest" in *"$PROGS/"*) ;; *) break ;; esac
+        rest="${rest#*"$PROGS/"}"
+        comp="${rest%%[/ "$TAB"]*}"
+        case "$comp" in dohflow|dohflow-implementation-a) ;; *) bad=1; echo "    a traced call reaches $PROGS/$comp" >&2 ;; esac
+      done
+    done < "$TRACELOG"
+    [ "$bad" = 0 ] && pass "--clean ${flag:+$flag }: no traced call reaches a path under the projects folder beyond dohflow and dohflow-implementation-a" || fail "--clean $flag reached another project folder"
+    [ "$(grep -c -F -- 'worktree remove' "$TRACELOG")" = 0 ] && pass "--clean ${flag:+$flag }: no worktree was removed" || fail "--clean $flag removed a worktree"
+    [ "$fp_before" = "$fp_after" ] && pass "--clean ${flag:+$flag }: every other entry of the projects folder, and the folder that is itself a checkout, is unchanged" || fail "--clean $flag changed another project folder"
+  done
+else
+  echo "    skip — jq not installed"
+fi
+
 case_start "the script cannot delete user files"
 code="$(grep -v '^[[:space:]]*#' "$SCRIPT")"
 if grep -E -q '(^|[^[:alnum:]_.-])rm([[:space:]]|$)' <<<"$code"; then fail "script calls rm"; else pass "no rm"; fi
