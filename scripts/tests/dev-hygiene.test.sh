@@ -1337,6 +1337,12 @@ TRACED
   done < "$TRACELOG"
   [ "$bad" = 0 ] && pass "traced: no find, du or stat is given the projects folder itself" || fail "traced: the projects folder was walked"
   [ -s "$TRACELOG" ] && pass "traced: the wrappers saw the run (the checks above are not vacuous)" || fail "traced: the log is empty"
+  grep -Fq -- "-C $PROGS/dohflow-shell status --porcelain=v2 --branch --ignore-submodules=dirty -- . :(exclude,literal)vendor/core" "$TRACELOG" &&
+    ! grep -Fq -- "$PROGS/dohflow-shell/vendor/core" "$TRACELOG" &&
+    pass "traced: ignored checkout excluded from parent status" || fail "missing ignored exclusion or nested access"
+  grep -Fq -- "-C $PROGS/dohflow-svc-badidx ls-files -s -z" "$TRACELOG" &&
+    ! grep -Fq -- "-C $PROGS/dohflow-svc-badidx status" "$TRACELOG" &&
+    pass "traced: corrupt index stops status" || fail "index failure did not stop status"
 
   # --- paths that cannot be split, nested checkouts and options without a value ---------
   # A verified checkout whose tree holds: a target under a directory named with a newline
@@ -1470,22 +1476,65 @@ TRACED
   : > "$T2"; : > "$TRACELOG"; : > "$TRACELOG.du"
   sjson="$( export PATH="$TRACEBIN:$PATH" GIT_TRACE2_EVENT="$T2"; run_s --json 2>&1 )"; rcs=$?
   [ "$rcs" = 0 ] && jq -e '.projects | .present and ([.checkouts[].name] == ["dohflow-sm"]) and .other_directories == 0 and
-      .checkouts[0].nested_checkouts == 1 and .checkouts[0].targets == [] and .checkouts[0].dirty == false and
+      .checkouts[0].nested_checkouts == 1 and .checkouts[0].targets == [] and .checkouts[0].dirty == null and
+      .checkouts[0].head != null and .checkouts[0].branch == "main" and
       .checkouts[0].kind == "repository"' <<<"$sjson" >/dev/null &&
     jq -e '.cargo_targets_unique.dirs == 0' <<<"$sjson" >/dev/null &&
-    pass "submodule: one nested checkout counted, no target taken from it, parent clean" || fail "submodule JSON (exit $rcs): $sjson"
+    pass "submodule: counted, not compared, no target taken from it" || fail "submodule JSON (exit $rcs): $sjson"
+  stext="$(run_s --report)"
+  grep -Fq 'main; no own changes; nested checkouts not compared;' <<<"$stext" &&
+    pass "text: incomplete comparison is not clean" || fail "missing not-compared state"
   if grep -q -F -e '"argv":["git","status"' -e '"cd":"vendor/sub"' "$T2"; then
     fail "Trace2: git started a status inside the submodule"
   else
     pass "Trace2: no status is started inside the submodule (control ${sm_control}: plain git status does start one)"
   fi
-  [ ! -s "$TRACELOG.du" ] && ! grep -q -F -- "vendor/sub" "$TRACELOG" &&
-    pass "traced: no du, find or stat is given a path inside the submodule" || fail "traced: the submodule was reached"
-  # a submodule that moved to another commit is still a change of the parent
+  sm="$PSUB/dohflow-sm"
+  [ ! -s "$TRACELOG.du" ] && ! grep -Fq -- "$sm/vendor/sub" "$TRACELOG" &&
+    grep -Fq -- "-C $sm status --porcelain=v2 --branch --ignore-submodules=dirty -- . :(exclude,literal)vendor/sub" "$TRACELOG" &&
+    pass "traced: submodule excluded from parent status and measurement" || fail "missing submodule exclusion or nested access"
+  if [ "$EUID" = 0 ]; then
+    echo '    note — root can still read a mode 000 file; skipping permission probe' >&2
+  else
+    chmod 000 "$sm/vendor/sub/.git"
+    git -C "$sm" status --porcelain=v2 --branch --ignore-submodules=dirty >/dev/null 2>&1; control_rc=$?
+    denied="$(run_s --json)"; denied_rc=$?
+    chmod 644 "$sm/vendor/sub/.git"
+    [ "$control_rc" = 128 ] && [ "$denied_rc" = 0 ] &&
+      jq -e --argjson before "$sjson" '.projects.checkouts == $before.projects.checkouts' <<<"$denied" >/dev/null &&
+      pass "denied submodule metadata breaks unrestricted status but not the report" || fail "denied metadata: control $control_rc, report $denied_rc or row changed"
+  fi
   git -C "$PSUB/dohflow-sm/vendor/sub" commit -q --allow-empty -m moved
   sjson2="$(run_s --json 2>&1)"
-  jq -e '.projects.checkouts[0].dirty == true and .projects.checkouts[0].nested_checkouts == 1' <<<"$sjson2" >/dev/null &&
-    pass "submodule: a moved submodule commit still marks the parent UNCOMMITTED" || fail "moved submodule not seen: $sjson2"
+  jq -e '.projects.checkouts[0] | .dirty == null and .head != null and .nested_checkouts == 1' <<<"$sjson2" >/dev/null &&
+    pass "moved submodule is not compared" || fail "moved submodule: $sjson2"
+  printf '\n' >> "$sm/Cargo.toml"
+  stext="$(run_s --report)"
+  grep -Fq 'main; UNCOMMITTED CHANGES;' <<<"$stext" && pass "text: tracked parent edit" || fail "missed tracked parent edit"
+
+  for nm in embedded untracked deep; do
+    prepo "$PSUB/dohflow-$nm" "https://github.com/dohflow/$nm.git" "$nm"
+  done
+  emb="$PSUB/dohflow-embedded"; un="$PSUB/dohflow-untracked"; deep="$PSUB/dohflow-deep"
+  git init -q -b main "$emb/inner" && git -C "$emb/inner" commit -q --allow-empty -m init
+  git -C "$emb" add inner 2>/dev/null && git -C "$emb" commit -q -m embedded
+  git init -q -b main "$un/tools/inner" && git -C "$un/tools/inner" commit -q --allow-empty -m init
+  # Index-only gitlinks: no .git marker to guide the walk, including one below a target.
+  oid="$(git -C "$deep" rev-parse HEAD)"
+  git -C "$deep" update-index --add --cacheinfo "160000,$oid,a/b/c/d/sub" --cacheinfo "160000,$oid,lib" --cacheinfo "160000,$oid,target/sub"
+  ptarget "$deep/lib/target" tag 1000; ptarget "$deep/target" tag 1000
+  : > "$TRACELOG"; : > "$TRACELOG.du"
+  subrows="$(export PATH="$TRACEBIN:$PATH"; run_s --json)"
+  jq -e '.projects.checkouts | length == 4 and all(.[]; .head != null and .targets == [] and
+    (if .name == "dohflow-sm" then .dirty == true else .dirty == null end) and
+    .nested_checkouts == (if .name == "dohflow-deep" then 0 else 1 end))' <<<"$subrows" >/dev/null &&
+    pass "parent edit detected; embedded, untracked and index-only paths not compared" || fail "nested rows: $subrows"
+  [ ! -s "$TRACELOG.du" ] && grep -Fq ':(exclude,literal)a/b/c/d/sub' "$TRACELOG" &&
+    pass "gitlinks excluded even beyond walk depth; no measurement through a gitlink" || fail "deep gitlink boundary"
+  : > "$un/tools/x.txt"
+  subrows="$(run_s --json)"
+  jq -e '.projects.checkouts[] | select(.name == "dohflow-untracked") | .dirty == true' <<<"$subrows" >/dev/null &&
+    pass "untracked parent file beside nested checkout detected" || fail "missed untracked parent file"
   for flag in "" "--scratch"; do
     : > "$CALLS"; : > "$TRACELOG"; fp_before="$(pfp_others)"
     # shellcheck disable=SC2086  # $flag is empty or one word

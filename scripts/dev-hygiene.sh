@@ -1499,15 +1499,23 @@ project_verify() {
 # directory that holds a .git of its own (a nested checkout, whatever its name),
 # a target or a symbolic link.
 project_walk() {
-  local dir="$1" e name d=$(( $2 + 1 ))
+  local dir="$1" e name link d=$(( $2 + 1 ))
   for e in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
     if [ ! -d "$e" ] || [ -L "$e" ]; then continue; fi
     name="${e##*/}"
     case "$name" in node_modules|.git) continue ;; esac
     if [ -e "$e/.git" ] || [ -L "$e/.git" ]; then
       if [ "$d" -le 3 ]; then PW_NESTED=$((PW_NESTED + 1)); fi
+      PW_DIRS+=("${e#"$p"/}")
       continue
     fi
+    # A gitlink need not be populated. Don't descend through it or give du
+    # a target containing one: du would walk the entire subtree.
+    for link in ${gitlinks[@]+"${gitlinks[@]}"}; do
+      if [ "$e" = "$p/$link" ] || { [ "$name" = target ] && [[ "$p/$link" = "$e"/* ]]; }; then
+        continue 2
+      fi
+    done
     if [ "$name" = target ]; then
       PW_TARGETS+=("$e")
       continue
@@ -1521,17 +1529,43 @@ project_walk() {
 project_inspect() {
   local p="$1" name="$2" slug="$3" kind=repository inwt=0 branch="" head="" dirty="" unpushed="" busy=0
   local st line n t k key tag ntargets=0 tkib=0 utkib=0 tlines="" path_field
-  local -a PW_TARGETS=()
-  local PW_NESTED=0
+  local -a PW_TARGETS=() PW_DIRS=() gitlinks=() tracked=() excludes=()
+  local PW_NESTED=0 index_ok=0 partial=0 rec path dir
   [ -d "$p/.git" ] || kind=linked
   path_field="$(project_field "$p")"
   case "$NL$WT_DIRS" in *"$NL$path_field$NL"*) inwt=1 ;; esac
 
-  # One status call: branch, HEAD and whether anything differs. A nested checkout is
-  # counted and never opened, so --ignore-submodules=dirty keeps git from starting a
-  # status inside an initialized submodule (and from reading its working tree);
-  # a submodule pointer that moved still counts as a change of this checkout.
-  if st="$(git -C "$p" status --porcelain=v2 --branch --ignore-submodules=dirty 2>/dev/null </dev/null)"; then
+  # Read the parent index once, before descent so even markerless gitlinks
+  # are pruned. Only success emits the final non-index record; a partial list
+  # cannot authorize a status call. Paths after the first tab are literal.
+  while IFS= read -r -d '' rec; do
+    if [ "$rec" = OK ]; then index_ok=1; break; fi
+    path="${rec#*"$TAB"}"
+    case "$rec" in
+      '160000 '*) gitlinks+=("$path"); excludes+=(":(exclude,literal)$path"); partial=1 ;;
+      *) tracked+=("$path") ;;
+    esac
+  done < <(git -C "$p" ls-files -s -z 2>/dev/null </dev/null && printf 'OK\0')
+
+  project_walk "$p" 0
+  for dir in ${PW_DIRS[@]+"${PW_DIRS[@]}"}; do
+    for path in ${gitlinks[@]+"${gitlinks[@]}"}; do
+      if [ "$dir" = "$path" ]; then continue 2; fi
+    done
+    excludes+=(":(exclude,literal)$dir")
+    # Only an ignored directory with no tracked paths hides no changes.
+    if [ "$partial" = 1 ] || [ "$index_ok" = 0 ]; then continue; fi
+    for path in ${tracked[@]+"${tracked[@]}"}; do
+      case "$path" in "$dir"|"$dir"/*) partial=1; continue 2 ;; esac
+    done
+    git -C "$p" check-ignore -q -- "./$dir" 2>/dev/null </dev/null || partial=1
+  done
+
+  # Exclusions prevent metadata reads; --ignore-submodules=dirty alone only
+  # prevents recursive status. Git can still recognise untracked repositories
+  # outside the bounded walk (deeper or under a pruned directory).
+  if [ "$index_ok" = 1 ] && st="$(git -C "$p" status --porcelain=v2 --branch --ignore-submodules=dirty \
+      -- . ${excludes[@]+"${excludes[@]}"} 2>/dev/null </dev/null)"; then
     dirty=0
     while IFS= read -r line; do
       case "$line" in
@@ -1544,14 +1578,11 @@ project_inspect() {
     done <<STATUS
 $st
 STATUS
+    if [ "$dirty" = 0 ] && [ "$partial" = 1 ]; then dirty=""; fi
   fi
   unpushed="$(git -C "$p" rev-list --count HEAD --not --remotes 2>/dev/null </dev/null)" || unpushed=""
   if cargo_busy "$p"; then busy=1; fi
 
-  # One walk of the checkout (project_walk): the cargo-shaped directories named
-  # target, and the count of checkouts nested inside this one (a submodule, a
-  # worktree), which are counted and never opened.
-  project_walk "$p" 0
   n="$PW_NESTED"
   # Bash 3.2 with nounset needs the guard for an empty array.
   for t in ${PW_TARGETS[@]+"${PW_TARGETS[@]}"}; do
@@ -1632,7 +1663,10 @@ projects_text() {
         cur="$a"
         state="clean"
         [ "$h" = 1 ] && state="UNCOMMITTED CHANGES"
-        [ -z "$h" ] && state="status unreadable"
+        if [ -z "$h" ]; then
+          if [ -n "$f$g" ]; then state="no own changes; nested checkouts not compared"
+          else state="status unreadable"; fi
+        fi
         if [ -n "$f" ]; then brtxt="$f"
         elif [ -n "$g" ]; then brtxt="(detached at ${g:0:8})"
         else brtxt="(HEAD unreadable)"; fi

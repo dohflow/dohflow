@@ -466,16 +466,26 @@ gone and still pass. So:
   whether a cargo/rustc process is running in it, and each cargo-shaped `target/`
   directory with its size: those with `CACHEDIR.TAG`, and those without it that
   hold `.rustc_info.json`, marked as untagged. A checkout nested inside one (a
-  submodule, a worktree) is counted and not opened. The section ends with one
-  total in which each physical target directory is counted once across the
-  registered worktrees, both scratch roots and the project checkouts (`--json`:
-  `projects` and `cargo_targets_unique`). **It is a size list and nothing more.**
-  A size there is not space a clean would return, and nothing there is marked
-  eligible, safe or over a cap. `--clean`, `--clean --scratch` and `--cap-check`
-  never use the projects root or this list, and never treat an untagged directory
-  as a cargo target, so what they and the role rules below allow is exactly what
-  they allowed before. It costs one `du` per target directory not already
-  measured and a few `git` calls per checkout, and makes no `gh` call.
+  submodule, a worktree) is counted and not opened, as far down as this section
+  walks (four levels): the section reads nothing inside it, and its `git status`
+  call leaves out that directory and every submodule entry of the checkout. The
+  uncommitted changes shown are therefore those of the checkout's own files.
+  Where something left out could hide a change and the own files show none, the
+  row does not say `clean`; it says
+  `no own changes; nested checkouts not compared` (`dirty` is `null` in `--json`).
+  A nested checkout that its parent ignores and tracks nothing in hides nothing,
+  because `git status` never looks at it. The worktree and scratch reports above
+  keep their plain `git status`; this rule does not cover them. The section ends
+  with one total in which each physical target directory is counted once across
+  the registered worktrees, both scratch roots and the project checkouts
+  (`--json`: `projects` and `cargo_targets_unique`). **It is a size list and
+  nothing more.** A size there is not space a clean would return, and nothing
+  there is marked eligible, safe or over a cap. `--clean`, `--clean --scratch`
+  and `--cap-check` never use the projects root or this list, and never treat an
+  untagged directory as a cargo target, so what they and the role rules below
+  allow is exactly what they allowed before. It costs one `du` per target
+  directory not already measured and a few `git` calls per checkout, and makes
+  no `gh` call.
 - `scripts/dev-hygiene.sh --clean [--idle-days N] [--yes]` shows its plan and asks
   for confirmation (`--yes` skips the question). It does exactly two things:
   `cargo clean` in worktrees idle for at least N days (default 3) that have no
