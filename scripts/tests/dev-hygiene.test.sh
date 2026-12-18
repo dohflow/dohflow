@@ -1439,6 +1439,53 @@ TRACED
   [ "$rcu" = 64 ] && pass "--projects-root without a value: usage error 64" || fail "--projects-root alone (exit $rcu): $um"
   um="$(run_p --projects-root "" 2>&1)"; rcu=$?
   [ "$rcu" = 64 ] && pass "--projects-root with an empty value: usage error 64" || fail "--projects-root '' (exit $rcu): $um"
+  # --clean anywhere on the line is refused, even when a later --report puts the mode back
+  for combo in "--clean --report --projects-root X --json" "--projects-root X --clean --report --json" \
+               "--report --projects-root X --clean --report"; do
+    : > "$CALLS"; : > "$TRACELOG"
+    # the folder name holds spaces, so substitute it for the placeholder word by word
+    set --
+    for w in $combo; do if [ "$w" = X ]; then set -- "$@" "$PROGS"; else set -- "$@" "$w"; fi; done
+    um="$( export PATH="$TRACEBIN:$PATH"; run_p "$@" 2>&1 )"; rcu=$?
+    [ "$rcu" = 64 ] && grep -q -F -- "--projects-root" <<<"$um" && [ ! -s "$CALLS" ] && [ ! -s "$TRACELOG" ] &&
+      pass "mixed mode ($combo): usage error 64 before any inspection" || fail "mixed mode ($combo) exit $rcu: $um"
+  done
+
+  # --- a nested checkout is counted and never opened: a real initialized submodule ---
+  # `git status` starts a status of its own inside an initialized submodule and reads that
+  # working tree, unless told not to. The checkout below holds one, with a tagged target and an
+  # untracked file inside it that only an opened submodule could show.
+  PSUB="$TMP/progs-sub"; mkdir -p "$PSUB"
+  git init -q -b main "$TMP/sm-src"; git -C "$TMP/sm-src" commit -q --allow-empty -m sm
+  prepo "$PSUB/dohflow-sm" https://github.com/dohflow/sm-fixture.git sm-fixture
+  git -C "$PSUB/dohflow-sm" -c protocol.file.allow=always submodule add -q "$TMP/sm-src" vendor/sub >/dev/null 2>&1
+  git -C "$PSUB/dohflow-sm" commit -q -m "add submodule" && git -C "$PSUB/dohflow-sm" push -q 2>/dev/null
+  ptarget "$PSUB/dohflow-sm/vendor/sub/target" tag 33000
+  printf 'x\n' > "$PSUB/dohflow-sm/vendor/sub/untracked.txt"
+  run_s() { ( cd "$PSUB" && "$SCRIPT" --repo "$TMP/pedge-main" --projects-root "$PSUB" --scratch-dir "$TMP/no-scratch" --scratch-root "$TMP/no-durable" --no-pr "$@" ); }
+  T2="$TMP/trace2-sub.json"
+  # control: plain git status in that checkout does start a child status in the submodule
+  : > "$T2"; GIT_TRACE2_EVENT="$T2" git -C "$PSUB/dohflow-sm" status --porcelain=v2 --branch >/dev/null 2>&1
+  if grep -q -F '"argv":["git","status"' "$T2"; then sm_control=1; else sm_control=0; echo "    note — this git does not start a child status in a submodule; the trace check below is not discriminating here" >&2; fi
+  : > "$T2"; : > "$TRACELOG"; : > "$TRACELOG.du"
+  sjson="$( export PATH="$TRACEBIN:$PATH" GIT_TRACE2_EVENT="$T2"; run_s --json 2>&1 )"; rcs=$?
+  [ "$rcs" = 0 ] && jq -e '.projects | .present and ([.checkouts[].name] == ["dohflow-sm"]) and .other_directories == 0 and
+      .checkouts[0].nested_checkouts == 1 and .checkouts[0].targets == [] and .checkouts[0].dirty == false and
+      .checkouts[0].kind == "repository"' <<<"$sjson" >/dev/null &&
+    jq -e '.cargo_targets_unique.dirs == 0' <<<"$sjson" >/dev/null &&
+    pass "submodule: one nested checkout counted, no target taken from it, parent clean" || fail "submodule JSON (exit $rcs): $sjson"
+  if grep -q -F -e '"argv":["git","status"' -e '"cd":"vendor/sub"' "$T2"; then
+    fail "Trace2: git started a status inside the submodule"
+  else
+    pass "Trace2: no status is started inside the submodule (control ${sm_control}: plain git status does start one)"
+  fi
+  [ ! -s "$TRACELOG.du" ] && ! grep -q -F -- "vendor/sub" "$TRACELOG" &&
+    pass "traced: no du, find or stat is given a path inside the submodule" || fail "traced: the submodule was reached"
+  # a submodule that moved to another commit is still a change of the parent
+  git -C "$PSUB/dohflow-sm/vendor/sub" commit -q --allow-empty -m moved
+  sjson2="$(run_s --json 2>&1)"
+  jq -e '.projects.checkouts[0].dirty == true and .projects.checkouts[0].nested_checkouts == 1' <<<"$sjson2" >/dev/null &&
+    pass "submodule: a moved submodule commit still marks the parent UNCOMMITTED" || fail "moved submodule not seen: $sjson2"
   for flag in "" "--scratch"; do
     : > "$CALLS"; : > "$TRACELOG"; fp_before="$(pfp_others)"
     # shellcheck disable=SC2086  # $flag is empty or one word

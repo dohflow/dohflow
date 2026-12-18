@@ -143,7 +143,7 @@ SCRATCH_DIR="/private/tmp/claude-$(id -u)"
 DURABLE_DIR="${HOME:-/nonexistent}/dohflow-scratch"
 VERIFY_PATH="" VERIFY=0
 REPO=""
-PROJECTS_ROOT="" PROJECTS_ROOT_SET=0
+PROJECTS_ROOT="" PROJECTS_ROOT_SET=0 CLEAN_SEEN=0
 
 usage() {
   sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
@@ -153,6 +153,9 @@ usage() {
 die() { echo "dev-hygiene: $*" >&2; exit 64; }
 
 while [ $# -gt 0 ]; do
+  # Seen at option position only (a value option shifts its operand away), so a
+  # later --report cannot hide an earlier --clean from the --projects-root check.
+  if [ "$1" = --clean ]; then CLEAN_SEEN=1; fi
   case "$1" in
     --report) MODE=report ;;
     --json) FORMAT=json ;;
@@ -221,7 +224,7 @@ fi
 if [ "$FORMAT" = json ] && [ "$MODE" = clean ]; then
   die "--json is a report format; it cannot be combined with --clean"
 fi
-if [ "$PROJECTS_ROOT_SET" = 1 ] && { [ "$MODE" = clean ] || [ "$CAP_CHECK" = 1 ] || [ "$VERIFY" = 1 ]; }; then
+if [ "$PROJECTS_ROOT_SET" = 1 ] && { [ "$MODE" = clean ] || [ "$CLEAN_SEEN" = 1 ] || [ "$CAP_CHECK" = 1 ] || [ "$VERIFY" = 1 ]; }; then
   die "--projects-root only changes what the report lists; it cannot be combined with --clean, --cap-check or --verify-tree"
 fi
 
@@ -1524,8 +1527,11 @@ project_inspect() {
   path_field="$(project_field "$p")"
   case "$NL$WT_DIRS" in *"$NL$path_field$NL"*) inwt=1 ;; esac
 
-  # One status call: branch, HEAD and whether anything differs.
-  if st="$(git -C "$p" status --porcelain=v2 --branch 2>/dev/null </dev/null)"; then
+  # One status call: branch, HEAD and whether anything differs. A nested checkout is
+  # counted and never opened, so --ignore-submodules=dirty keeps git from starting a
+  # status inside an initialized submodule (and from reading its working tree);
+  # a submodule pointer that moved still counts as a change of this checkout.
+  if st="$(git -C "$p" status --porcelain=v2 --branch --ignore-submodules=dirty 2>/dev/null </dev/null)"; then
     dirty=0
     while IFS= read -r line; do
       case "$line" in
