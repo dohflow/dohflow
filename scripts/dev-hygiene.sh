@@ -180,7 +180,9 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || die "--repo needs a path"
       REPO="$2"; shift ;;
     --projects-root)
-      [ $# -ge 2 ] && [ -n "$2" ] || die "--projects-root needs a path"
+      # an operand that is empty or starts with a dash is a missing path, not a folder
+      [ $# -ge 2 ] || die "--projects-root needs a path"
+      case "$2" in ''|-*) die "--projects-root needs a path" ;; esac
       PROJECTS_ROOT="$2" PROJECTS_ROOT_SET=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown option: $1 (try --help)" ;;
@@ -1464,10 +1466,39 @@ project_verify() {
   return 0
 }
 
+# project_walk DIR DEPTH: the one walk of a verified checkout. It records the
+# cargo-shaped directories (a directory named target, at most four levels down) in
+# PW_TARGETS, one per line, and counts the checkouts nested inside in PW_NESTED
+# (a .git two to four levels down). It is a shell glob walk, so a path is never
+# split or re-read: a directory is pruned at the moment it is found, never listed
+# first and filtered afterwards. Pruned and never opened: node_modules, .git, a
+# directory that holds a .git of its own (a nested checkout, whatever its name),
+# a target, a symbolic link, and a directory whose name holds a control character
+# (it cannot be listed safely).
+PW_TARGETS="" PW_NESTED=0
+project_walk() {
+  local dir="$1" e name d=$(( $2 + 1 ))
+  for e in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    if [ ! -d "$e" ] || [ -L "$e" ]; then continue; fi
+    name="${e##*/}"
+    case "$name" in node_modules|.git|*[[:cntrl:]]*) continue ;; esac
+    if [ -e "$e/.git" ] || [ -L "$e/.git" ]; then
+      if [ "$d" -le 3 ]; then PW_NESTED=$((PW_NESTED + 1)); fi
+      continue
+    fi
+    if [ "$name" = target ]; then
+      PW_TARGETS="${PW_TARGETS}${e}${NL}"
+      continue
+    fi
+    if [ "$d" -lt 4 ]; then project_walk "$e" "$d"; fi
+  done
+  return 0
+}
+
 # project_inspect PHYS NAME SLUG: appends the C and T records of one verified checkout.
 project_inspect() {
   local p="$1" name="$2" slug="$3" kind=repository inwt=0 branch="" head="" dirty="" unpushed="" busy=0
-  local st line nested nn n found t k key tag skip ntargets=0 tkib=0 utkib=0 tlines=""
+  local st line n found t k key tag ntargets=0 tkib=0 utkib=0 tlines=""
   [ -d "$p/.git" ] || kind=linked
   case "$NL$WT_DIRS" in *"$NL$p$NL"*) inwt=1 ;; esac
 
@@ -1489,22 +1520,15 @@ STATUS
   unpushed="$(git -C "$p" rev-list --count HEAD --not --remotes 2>/dev/null </dev/null)" || unpushed=""
   if cargo_busy "$p"; then busy=1; fi
 
-  # A checkout nested inside this one (a submodule, a worktree) is counted and not
-  # opened: its targets belong to it.
-  nested="$(find "$p" -mindepth 2 -maxdepth 4 -name node_modules -prune -o -name .git -print -prune 2>/dev/null | sed 's|/\.git$||')"
-  n="$(printf '%s' "$nested" | awk 'length > 0 { c++ } END { print c + 0 }')"
-
-  found="$(find "$p" -maxdepth 4 \( -name node_modules -o -name .git \) -prune -o -type d -name target -print -prune 2>/dev/null)"
+  # One walk of the checkout (project_walk): the cargo-shaped directories named
+  # target, and the count of checkouts nested inside this one (a submodule, a
+  # worktree), which are counted and never opened.
+  PW_TARGETS="" PW_NESTED=0
+  project_walk "$p" 0
+  n="$PW_NESTED"
+  found="$PW_TARGETS"
   while IFS= read -r t; do
     [ -n "$t" ] || continue
-    skip=0
-    while IFS= read -r nn; do
-      [ -n "$nn" ] || continue
-      case "$t" in "$nn"/*) skip=1; break ;; esac
-    done <<NESTED
-$nested
-NESTED
-    [ "$skip" = 0 ] || continue
     if [ -f "$t/CACHEDIR.TAG" ]; then
       tag=1
     elif [ ! -e "$t/CACHEDIR.TAG" ] && [ -f "$t/.rustc_info.json" ]; then
@@ -1531,16 +1555,20 @@ projects_scan() {
   PROJ_ROOT="" PROJ_PRESENT=0 PROJ_ROWS="" PROJ_NV="" PROJ_OTHER=0
   tally_scratch
   if [ "$PROJECTS_ROOT_SET" = 1 ]; then raw="$PROJECTS_ROOT"; else raw="$(projects_default_root)"; fi
+  # A root whose path holds a control character cannot be listed safely: it is
+  # reported as not present, with no root named.
+  case "$raw" in *[[:cntrl:]]*) return 0 ;; esac
   PROJ_ROOT="$raw"
   [ -n "$raw" ] && [ -d "$raw" ] || return 0
   root="$(cd "$raw" 2>/dev/null && pwd -P)" && [ -n "$root" ] || return 0
+  case "$root" in *[[:cntrl:]]*) PROJ_ROOT=""; return 0 ;; esac
   PROJ_ROOT="$root" PROJ_PRESENT=1
   for d in "$root"/*/; do
     d="${d%/}"
     [ -d "$d" ] || continue
     name="${d##*/}"
     case "$name" in
-      *"$NL"*) PROJ_OTHER=$((PROJ_OTHER + 1)); continue ;;
+      *[[:cntrl:]]*) PROJ_OTHER=$((PROJ_OTHER + 1)); continue ;;
       dohflow|dohflow-*) ;;
       *) PROJ_OTHER=$((PROJ_OTHER + 1)); continue ;;
     esac
@@ -1565,7 +1593,6 @@ projects_text() {
   projects_scan
   if [ "$PROJ_PRESENT" != 1 ]; then
     echo "DohFlow project checkouts (${PROJ_ROOT:-no projects root}): not present"
-    projects_total_text
     return 0
   fi
   echo "DohFlow project checkouts under $PROJ_ROOT (report only):"

@@ -1221,7 +1221,10 @@ if command -v jq >/dev/null 2>&1; then
   [ "$(jq -c '.projects | [.present, .report_only, .other_directories, (.checkouts|length), (.not_verified|length)]' <<<"$pnone")" = "[false,true,0,0,0]" ] && pass "JSON: a root that does not exist is present false, with empty lists and 0 other directories" || fail "JSON missing root: $(jq -c .projects <<<"$pnone")"
   [ "$(jq -r '.projects.root' <<<"$pnone")" = "$TMP/never-made" ] && pass "JSON: and its root is the path as given" || fail "JSON missing root path"
   pmiss="$(run_p --projects-root "$TMP/never-made" 2>&1)"; rcm=$?
-  [ "$rcm" = 0 ] && grep -q -F -- "DohFlow project checkouts ($TMP/never-made): not present" <<<"$pmiss" && pass "text: a root that does not exist is one line and exit 0" || fail "text missing root (exit $rcm): $(grep 'project checkouts' <<<"$pmiss")"
+  # the whole section, not just its first line: one line and nothing after it
+  pmiss_sec="$(awk '/^DohFlow project checkouts/ { f = 1 } /^Idle threshold for --clean/ { f = 0 } f' <<<"$pmiss")"
+  [ "$rcm" = 0 ] && [ "$pmiss_sec" = "DohFlow project checkouts ($TMP/never-made): not present" ] && pass "text: a root that does not exist is one line, with nothing after it, and exit 0" || fail "text missing root (exit $rcm): $pmiss_sec"
+  [ "$(jq -c '.cargo_targets_unique | [.dirs, has("kib"), has("untagged_dirs")]' <<<"$pnone")" = "[3,true,true]" ] && pass "JSON: the total is kept when the projects root does not exist (the three registered-worktree targets, none from the projects folder)" || fail "JSON missing root total: $(jq -c .cargo_targets_unique <<<"$pnone")"
 
   # --- rows ---------------------------------------------------------------------------
   pnames="$(jq -r '[.projects.checkouts[].name] | join(" ")' <<<"$pjson")"
@@ -1333,6 +1336,67 @@ TRACED
   done < "$TRACELOG"
   [ "$bad" = 0 ] && pass "traced: no find, du or stat is given the projects folder itself" || fail "traced: the projects folder was walked"
   [ -s "$TRACELOG" ] && pass "traced: the wrappers saw the run (the checks above are not vacuous)" || fail "traced: the log is empty"
+
+  # --- paths that cannot be split, nested checkouts and options without a value ---------
+  # A verified checkout whose tree holds: a target under a directory named with a newline
+  # (its last component alone, "notes/target", is a real tagged target of a sibling folder
+  # when read relative to the working directory), a node_modules holding a checkout, a nested
+  # checkout holding another, and a nested checkout that is itself named target.
+  PEDGE="$TMP/progs-edge"
+  mkdir -p "$PEDGE"
+  prepo "$TMP/pedge-main" https://github.com/dohflow/pedge-main.git pedge-main
+  prepo "$PEDGE/dohflow-demo" https://github.com/dohflow/demo-fixture.git demo-fixture
+  pcommit "$PEDGE/dohflow-demo" crates/x/Cargo.toml
+  ptarget "$PEDGE/dohflow-demo/crates/x/target" tag 120000
+  ptarget "$PEDGE/dohflow-demo/build${NL}notes/target" untagged 84000
+  ptarget "$PEDGE/notes/target" tag 84000
+  mkdir -p "$PEDGE/dohflow-demo/node_modules/test"; git init -q "$PEDGE/dohflow-demo/node_modules/test"
+  git init -q "$PEDGE/dohflow-demo/vendor"; git init -q "$PEDGE/dohflow-demo/vendor/inner"
+  ptarget "$PEDGE/dohflow-demo/vendor/target" tag 70000
+  ptarget "$PEDGE/dohflow-demo/vendor/inner/target" tag 70000
+  mkdir -p "$PEDGE/dohflow-demo/sub"; git init -q "$PEDGE/dohflow-demo/sub/target"
+  : > "$PEDGE/dohflow-demo/sub/target/CACHEDIR.TAG"; head -c 60000 /dev/zero > "$PEDGE/dohflow-demo/sub/target/blob"
+  mkdir -p "$PEDGE/dohflow-x${TAB}y" "$PEDGE/dohflow-y${NL}z"
+  run_e() { ( cd "$PEDGE" && "$SCRIPT" --repo "$TMP/pedge-main" --projects-root "$PEDGE" --scratch-dir "$TMP/no-scratch" --scratch-root "$TMP/no-durable" --no-pr "$@" ); }
+  : > "$TRACELOG"
+  ejson="$( export PATH="$TRACEBIN:$PATH"; run_e --json 2>&1 )"; rce=$?
+  etext="$(run_e 2>&1)"
+  [ "$rce" = 0 ] && printf '%s' "$ejson" | jq -e . >/dev/null 2>&1 && pass "JSON: valid when a folder name holds a tab or a newline" || fail "JSON edge (exit $rce): $ejson"
+  [ "$(jq -c '[.projects.checkouts[].name, .projects.other_directories, (.projects.not_verified | length)]' <<<"$ejson")" = '["dohflow-demo",3,0]' ] && pass "JSON: a name with a tab or a newline is counted as an other directory, never listed or opened" || fail "JSON edge rows: $(jq -c .projects <<<"$ejson")"
+  [ "$(jq -c '.projects.checkouts[0] | [(.targets | map(.path)), .nested_checkouts]' <<<"$ejson")" = "[[\"$PEDGE/dohflow-demo/crates/x/target\"],2]" ] && pass "JSON: only the real target is listed; a path with a newline is skipped whole, never split into fragments" || fail "JSON edge targets: $(jq -c '.projects.checkouts[0]' <<<"$ejson")"
+  [ "$(jq -c '.cargo_targets_unique | [.dirs, .kib, .untagged_dirs]' <<<"$ejson")" = "[1,$(pk "$PEDGE/dohflow-demo/crates/x/target"),0]" ] && pass "JSON: the total holds that one target and nothing foreign" || fail "JSON edge total: $(jq -c .cargo_targets_unique <<<"$ejson")"
+  bad=0
+  while IFS="$TAB" read -r tool _cwd args; do
+    case "$tool" in du) ;; *) continue ;; esac
+    case "$args" in
+      "-sk $PEDGE/dohflow-demo/crates/x/target") ;;
+      *"$PEDGE"*|*notes/target*|*vendor*) bad=1; echo "    du was given: $args" >&2 ;;
+    esac
+  done < "$TRACELOG"
+  [ "$bad" = 0 ] && grep -q -F -- "du${TAB}$PEDGE${TAB}-sk $PEDGE/dohflow-demo/crates/x/target" "$TRACELOG" && pass "traced: du measures the real target only; no nested, node_modules, split-path or sibling directory is measured" || fail "traced: du reached a foreign directory"
+  bad=0
+  while IFS="$TAB" read -r tool _cwd args; do
+    case "$tool" in find|stat) ;; *) continue ;; esac
+    case "$args" in *"$PEDGE"*|*notes/target*|*vendor*) bad=1; echo "    $tool was given: $args" >&2 ;; esac
+  done < "$TRACELOG"
+  [ "$bad" = 0 ] && pass "traced: no find or stat is given anything under the checkout or the projects folder" || fail "traced: find or stat reached a project path"
+  eall="$(sed "s|$TMP|TMP|g" <<<"$ejson$NL$etext")"
+  if grep -q -E -- 'notes|vendor|node_modules|sub/target|inner|dohflow-x|dohflow-y' <<<"$eall"; then fail "the output names a foreign or nested path: $(grep -E -- 'notes|vendor|node_modules|sub/target|inner|dohflow-x|dohflow-y' <<<"$eall" | head -n 3)"; else pass "no output line names the sibling, node_modules, nested or odd-named directories"; fi
+  grep -q -F -- "nested checkouts: 2 (counted, not opened)" <<<"$etext" && pass "text: two nested checkouts are counted (the one holding another, and the one named target); the one in node_modules is not" || fail "text nested: $(grep -F nested <<<"$etext")"
+
+  # a projects root whose own path holds a control character is reported as not present
+  mkdir -p "$TMP/ctl${TAB}root/dohflow-z"
+  cjson="$(run_p --json --projects-root "$TMP/ctl${TAB}root" 2>&1)"
+  printf '%s' "$cjson" | jq -e . >/dev/null 2>&1 && [ "$(jq -c '.projects | [.root, .present, .other_directories]' <<<"$cjson")" = "[null,false,0]" ] && pass "JSON: a projects root with a tab in its path is valid JSON, not present, and not walked" || fail "JSON control root: $cjson"
+  ctext="$(run_p --projects-root "$TMP/ctl${TAB}root" 2>&1)"
+  [ "$(awk '/^DohFlow project checkouts/ { f = 1 } /^Idle threshold for --clean/ { f = 0 } f' <<<"$ctext")" = "DohFlow project checkouts (no projects root): not present" ] && pass "text: and it is one line" || fail "text control root: $ctext"
+
+  # an option in place of the value is a missing value
+  for opt in --json --cap-check --clean --report -x; do
+    : > "$CALLS"
+    um="$(run_p --projects-root "$opt" 2>&1)"; rcu=$?
+    [ "$rcu" = 64 ] && grep -q -F -- "--projects-root needs a path" <<<"$um" && [ ! -s "$CALLS" ] && pass "--projects-root $opt: usage error 64 before anything runs" || fail "--projects-root $opt (exit $rcu): $um"
+  done
 
   # --- --clean, --clean --scratch and --cap-check never use the projects folder ---
   : > "$CALLS"
