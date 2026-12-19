@@ -485,3 +485,204 @@ describe("a host re-read that is out of date", () => {
     expect(client.getQueryData(["balances"])).toBeUndefined();
   });
 });
+
+// personal-cfo-7ie.24: when a host re-read says the vault is not unlocked but a status stored while
+// it was in flight says Unlocked, the two cannot be ordered, so the status is read once more.
+describe("a host re-read behind a stored Unlocked", () => {
+  test("Q1 an older status re-read stores Unlocked, then the host re-read issued after it says Locked: locked, cache dropped", async () => {
+    const client = await setupReread();
+    const reread: HeldStatus = deferred();
+    const hostRead: HeldStatus = deferred();
+    mocks.vaultStatus
+      .mockReturnValueOnce(reread.promise)
+      .mockReturnValueOnce(hostRead.promise)
+      .mockResolvedValueOnce(ok(locked));
+
+    press("Reread");
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(2);
+    setVisibility("visible");
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(3);
+
+    reread.resolve(ok(unlocked));
+    await settle();
+    expect(state()).toHaveTextContent("Unlocked");
+    hostRead.resolve(ok(locked));
+    await settle();
+
+    expect(state()).toHaveTextContent("Locked");
+    expect(client.getQueryData(["balances"])).toBeUndefined();
+  });
+
+  test("Q2 the same two replies in one step: locked, cache dropped", async () => {
+    const client = await setupReread();
+    const reread: HeldStatus = deferred();
+    const hostRead: HeldStatus = deferred();
+    mocks.vaultStatus
+      .mockReturnValueOnce(reread.promise)
+      .mockReturnValueOnce(hostRead.promise)
+      .mockResolvedValueOnce(ok(locked));
+
+    press("Reread");
+    setVisibility("visible");
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(3);
+
+    reread.resolve(ok(unlocked));
+    hostRead.resolve(ok(locked));
+    await settle();
+
+    expect(state()).toHaveTextContent("Locked");
+    expect(client.getQueryData(["balances"])).toBeUndefined();
+  });
+
+  test("Q3 a command issued before the host re-read stores Unlocked, then the host re-read says Locked: locked, cache dropped", async () => {
+    const heldUnlock = deferred<ReturnType<typeof ok<VaultStatusDto>>>();
+    mocks.unlockVault.mockReturnValueOnce(heldUnlock.promise);
+    const client = await setup();
+    const hostRead: HeldStatus = deferred();
+    mocks.vaultStatus.mockReturnValueOnce(hostRead.promise).mockResolvedValueOnce(ok(locked));
+
+    press("Unlock");
+    expect(mocks.unlockVault).toHaveBeenCalledTimes(1);
+    setVisibility("visible");
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(2);
+
+    heldUnlock.resolve(ok(unlocked));
+    await settle();
+    hostRead.resolve(ok(locked));
+    await settle();
+
+    expect(state()).toHaveTextContent("Locked");
+    expect(client.getQueryData(["balances"])).toBeUndefined();
+  });
+
+  test("Q4 the second read says Unlocked: nothing changes, and it is the only extra read", async () => {
+    const client = await setupReread();
+    const hostRead: HeldStatus = deferred();
+    const reread: HeldStatus = deferred();
+    mocks.vaultStatus
+      .mockReturnValueOnce(hostRead.promise)
+      .mockReturnValueOnce(reread.promise)
+      .mockResolvedValueOnce(ok(unlocked))
+      .mockResolvedValue(ok(locked));
+
+    setVisibility("visible");
+    press("Reread");
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(3);
+
+    reread.resolve(ok(unlocked));
+    await settle();
+    hostRead.resolve(ok(locked));
+    await settle();
+
+    expect(state()).toHaveTextContent("Unlocked");
+    expect(client.getQueryData(["balances"])).toEqual(seed);
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(4);
+  });
+
+  test("Q5 the second read is itself out of date behind a newer Unlocked: nothing stored, no third read", async () => {
+    const client = await setupReread();
+    const reread: HeldStatus = deferred();
+    const hostRead: HeldStatus = deferred();
+    const secondRead: HeldStatus = deferred();
+    const laterReread: HeldStatus = deferred();
+    mocks.vaultStatus
+      .mockReturnValueOnce(reread.promise)
+      .mockReturnValueOnce(hostRead.promise)
+      .mockReturnValueOnce(secondRead.promise)
+      .mockReturnValueOnce(laterReread.promise)
+      .mockResolvedValue(ok(locked));
+
+    press("Reread");
+    setVisibility("visible");
+    reread.resolve(ok(unlocked));
+    await settle();
+    hostRead.resolve(ok(locked));
+    await waitFor(() => expect(mocks.vaultStatus).toHaveBeenCalledTimes(4));
+
+    press("Reread");
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(5);
+    laterReread.resolve(ok(unlocked));
+    await settle();
+    secondRead.resolve(ok(locked));
+    await settle();
+
+    expect(state()).toHaveTextContent("Unlocked");
+    expect(client.getQueryData(["balances"])).toEqual(seed);
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(5);
+  });
+
+  test("Q6 the second read is out of date behind a newer state that is not Unlocked: that state stays, cache dropped", async () => {
+    const client = await setupReread();
+    const reread: HeldStatus = deferred();
+    const hostRead: HeldStatus = deferred();
+    const secondRead: HeldStatus = deferred();
+    const laterReread: HeldStatus = deferred();
+    mocks.vaultStatus
+      .mockReturnValueOnce(reread.promise)
+      .mockReturnValueOnce(hostRead.promise)
+      .mockReturnValueOnce(secondRead.promise)
+      .mockReturnValueOnce(laterReread.promise)
+      .mockResolvedValue(ok(locked));
+
+    press("Reread");
+    setVisibility("visible");
+    reread.resolve(ok(unlocked));
+    await settle();
+    hostRead.resolve(ok(locked));
+    await waitFor(() => expect(mocks.vaultStatus).toHaveBeenCalledTimes(4));
+
+    press("Reread");
+    laterReread.resolve(ok(recovery));
+    await waitFor(() => expect(state()).toHaveTextContent("CorruptNeedsRecovery"));
+    secondRead.resolve(ok(locked));
+    await settle();
+
+    expect(state()).toHaveTextContent("CorruptNeedsRecovery");
+    expect(client.getQueryData(["balances"])).toBeUndefined();
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(5);
+  });
+
+  test("Q7 the second read returns a typed error: the screen stays as it is", async () => {
+    const client = await setupReread();
+    const reread: HeldStatus = deferred();
+    const hostRead: HeldStatus = deferred();
+    mocks.vaultStatus
+      .mockReturnValueOnce(reread.promise)
+      .mockReturnValueOnce(hostRead.promise)
+      .mockResolvedValueOnce(fail(statusError))
+      .mockResolvedValue(ok(locked));
+
+    press("Reread");
+    setVisibility("visible");
+    reread.resolve(ok(unlocked));
+    await settle();
+    hostRead.resolve(ok(locked));
+    await settle();
+
+    expect(state()).toHaveTextContent("Unlocked");
+    expect(client.getQueryData(["balances"])).toEqual(seed);
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(4);
+  });
+
+  test("Q8 the second read throws: the screen stays as it is", async () => {
+    const client = await setupReread();
+    const reread: HeldStatus = deferred();
+    const hostRead: HeldStatus = deferred();
+    mocks.vaultStatus
+      .mockReturnValueOnce(reread.promise)
+      .mockReturnValueOnce(hostRead.promise)
+      .mockRejectedValueOnce(new Error("synthetic read failure"))
+      .mockResolvedValue(ok(locked));
+
+    press("Reread");
+    setVisibility("visible");
+    reread.resolve(ok(unlocked));
+    await settle();
+    hostRead.resolve(ok(locked));
+    await settle();
+
+    expect(state()).toHaveTextContent("Unlocked");
+    expect(client.getQueryData(["balances"])).toEqual(seed);
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(4);
+  });
+});

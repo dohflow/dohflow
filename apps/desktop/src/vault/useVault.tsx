@@ -162,18 +162,26 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       if (document.visibilityState !== "visible") return;
       if (statusRef.current?.state !== "Unlocked") return;
       try {
-        const seen = statusVersion.current;
-        const result = await commands.vaultStatus();
-        if (result.status !== "ok" || result.data.state === "Unlocked") return;
-        // A newer status arrived while this read was in flight; this one is out of date and is not
-        // stored. If the newest stored status is not Unlocked, the cached read-models are dropped
-        // all the same (personal-cfo-7ie.24).
-        if (statusVersion.current !== seen) {
-          if (latestStatus.current?.state !== "Unlocked") queryClient.clear();
+        for (let read = 0; read < 2; read += 1) {
+          const seen = statusVersion.current;
+          const result = await commands.vaultStatus();
+          if (result.status !== "ok" || result.data.state === "Unlocked") return;
+          // A status was stored while this read was in flight, so this read is out of date and is
+          // not stored. If the newest stored status is not Unlocked, the cached read-models are
+          // dropped all the same. If it is Unlocked, the engine has just said otherwise and the two
+          // cannot be ordered from here, so the status is read once more, and that second read is
+          // held to the same rule (personal-cfo-7ie.24).
+          if (statusVersion.current !== seen) {
+            if (latestStatus.current?.state !== "Unlocked") {
+              queryClient.clear();
+              return;
+            }
+            continue;
+          }
+          queryClient.clear();
+          applyStatus(result.data);
           return;
         }
-        queryClient.clear();
-        applyStatus(result.data);
       } catch {
         // A failed read leaves the screen as it is; the next IPC call reports the real state.
       }
