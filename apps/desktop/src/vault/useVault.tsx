@@ -108,8 +108,10 @@ export function VaultProvider({ children }: { children: ReactNode }) {
   // step, so a read that was issued earlier can tell that a newer status arrived while it was in
   // flight and leave it alone (personal-cfo-7ie.24).
   const statusVersion = useRef(0);
+  const latestStatus = useRef<VaultStatusDto | null>(null);
   const applyStatus = useCallback((next: VaultStatusDto) => {
     statusVersion.current += 1;
+    latestStatus.current = next;
     setStatus(next);
   }, []);
 
@@ -163,8 +165,13 @@ export function VaultProvider({ children }: { children: ReactNode }) {
         const seen = statusVersion.current;
         const result = await commands.vaultStatus();
         if (result.status !== "ok" || result.data.state === "Unlocked") return;
-        // A newer status arrived while this read was in flight; this one is out of date.
-        if (statusVersion.current !== seen) return;
+        // A newer status arrived while this read was in flight; this one is out of date and is not
+        // stored. If the newest stored status is not Unlocked, the cached read-models are dropped
+        // all the same (personal-cfo-7ie.24).
+        if (statusVersion.current !== seen) {
+          if (latestStatus.current?.state !== "Unlocked") queryClient.clear();
+          return;
+        }
         queryClient.clear();
         applyStatus(result.data);
       } catch {

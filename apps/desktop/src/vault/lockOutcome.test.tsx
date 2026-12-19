@@ -334,3 +334,154 @@ describe("lock outcome", () => {
     expect(client.getQueryData(["balances"])).toBeUndefined();
   });
 });
+
+// personal-cfo-7ie.24: a host re-read that is out of date stores nothing, but it still must not
+// leave read-models cached behind a status that already says the vault is not unlocked.
+function RereadProbe() {
+  const { status, refresh, lockVaultChecked } = useVault();
+  return (
+    <div>
+      <div data-testid="state">{status?.state ?? "loading"}</div>
+      <button onClick={() => void refresh()}>Reread</button>
+      <button
+        onClick={async () => {
+          checkedResults.push(await lockVaultChecked());
+        }}
+      >
+        Check
+      </button>
+    </div>
+  );
+}
+
+async function setupReread() {
+  mocks.vaultStatus.mockResolvedValueOnce(ok(unlocked));
+  const client = new QueryClient();
+  client.setQueryData(["balances"], seed);
+  render(
+    <QueryClientProvider client={client}>
+      <VaultProvider>
+        <RereadProbe />
+      </VaultProvider>
+    </QueryClientProvider>,
+  );
+  await waitFor(() => expect(state()).toHaveTextContent("Unlocked"));
+  return client;
+}
+
+type HeldStatus = ReturnType<typeof deferred<ReturnType<typeof ok<VaultStatusDto>>>>;
+
+describe("a host re-read that is out of date", () => {
+  test("S1 a status re-read stores Locked, then the host re-read issued after it lands: cache dropped", async () => {
+    const client = await setupReread();
+    const reread: HeldStatus = deferred();
+    const hostRead: HeldStatus = deferred();
+    mocks.vaultStatus.mockReturnValueOnce(reread.promise).mockReturnValueOnce(hostRead.promise);
+
+    press("Reread");
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(2);
+    setVisibility("visible");
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(3);
+
+    reread.resolve(ok(locked));
+    await waitFor(() => expect(state()).toHaveTextContent("Locked"));
+    expect(client.getQueryData(["balances"])).toEqual(seed);
+    hostRead.resolve(ok(locked));
+    await settle();
+
+    expect(state()).toHaveTextContent("Locked");
+    expect(client.getQueryData(["balances"])).toBeUndefined();
+  });
+
+  test("S2 the same two replies in one step, before the screen has re-rendered: cache dropped", async () => {
+    const client = await setupReread();
+    const reread: HeldStatus = deferred();
+    const hostRead: HeldStatus = deferred();
+    mocks.vaultStatus.mockReturnValueOnce(reread.promise).mockReturnValueOnce(hostRead.promise);
+
+    press("Reread");
+    setVisibility("visible");
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(3);
+
+    reread.resolve(ok(locked));
+    hostRead.resolve(ok(locked));
+    await settle();
+
+    expect(state()).toHaveTextContent("Locked");
+    expect(client.getQueryData(["balances"])).toBeUndefined();
+  });
+
+  test("S3 an out-of-date host re-read never replaces a newer state, and the cache is dropped", async () => {
+    const client = await setupReread();
+    const hostRead: HeldStatus = deferred();
+    const reread: HeldStatus = deferred();
+    mocks.vaultStatus.mockReturnValueOnce(hostRead.promise).mockReturnValueOnce(reread.promise);
+
+    setVisibility("visible");
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(2);
+    press("Reread");
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(3);
+
+    reread.resolve(ok(recovery));
+    await waitFor(() => expect(state()).toHaveTextContent("CorruptNeedsRecovery"));
+    hostRead.resolve(ok(locked));
+    await settle();
+
+    expect(state()).toHaveTextContent("CorruptNeedsRecovery");
+    expect(client.getQueryData(["balances"])).toBeUndefined();
+  });
+
+  test("S4 an out-of-date host re-read changes nothing when the newer status is Unlocked", async () => {
+    const client = await setupReread();
+    const hostRead: HeldStatus = deferred();
+    const reread: HeldStatus = deferred();
+    mocks.vaultStatus.mockReturnValueOnce(hostRead.promise).mockReturnValueOnce(reread.promise);
+
+    setVisibility("visible");
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(2);
+    press("Reread");
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(3);
+
+    reread.resolve(ok(unlocked));
+    await settle();
+    hostRead.resolve(ok(locked));
+    await settle();
+
+    expect(state()).toHaveTextContent("Unlocked");
+    expect(client.getQueryData(["balances"])).toEqual(seed);
+  });
+
+  test("S5 an out-of-date host re-read stores nothing, so a lock re-read issued after it is still followed", async () => {
+    const heldLock = deferred<ReturnType<typeof fail>>();
+    mocks.lockVault.mockReturnValueOnce(heldLock.promise);
+    const client = await setupReread();
+    const hostRead: HeldStatus = deferred();
+    const reread: HeldStatus = deferred();
+    const lockReread: HeldStatus = deferred();
+    mocks.vaultStatus
+      .mockReturnValueOnce(hostRead.promise)
+      .mockReturnValueOnce(reread.promise)
+      .mockReturnValueOnce(lockReread.promise);
+
+    press("Check");
+    expect(mocks.lockVault).toHaveBeenCalledTimes(1);
+    setVisibility("visible");
+    press("Reread");
+    expect(mocks.vaultStatus).toHaveBeenCalledTimes(3);
+
+    reread.resolve(ok(recovery));
+    await waitFor(() => expect(state()).toHaveTextContent("CorruptNeedsRecovery"));
+    heldLock.resolve(fail(busy));
+    await waitFor(() => expect(mocks.vaultStatus).toHaveBeenCalledTimes(4));
+    hostRead.resolve(ok(locked));
+    await settle();
+    expect(state()).toHaveTextContent("CorruptNeedsRecovery");
+
+    lockReread.resolve(ok(locked));
+    await waitFor(() => expect(checkedResults).toHaveLength(1));
+
+    expect(checkedResults[0]).toBe("locked");
+    expect(state()).toHaveTextContent("Locked");
+    expect(client.getQueryData(["balances"])).toBeUndefined();
+  });
+});
