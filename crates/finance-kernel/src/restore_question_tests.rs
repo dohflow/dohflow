@@ -1197,3 +1197,974 @@ fn a_key_reused_for_another_question_or_generation_is_refused_and_changes_nothin
     // Nothing was skipped by the refused calls: the upload is still held.
     assert_eq!(before[0].held_batches.len(), 1);
 }
+
+// ---- The read-only restore preview (`personal-cfo-0g528.3`, S3c part 3a) ---------------------------
+//
+// A pending question's payload carries `restore_preview` on the item, `import_preview` on each held
+// batch, and `uploaded_at` on every held batch. The tests below compare each preview with what the
+// answer then does on the same fixture, on a vault of its own for each answer. Fixtures are synthetic.
+
+use std::collections::BTreeMap;
+
+/// A row of a routed test file: its fingerprint, its amount in minor units, the source account label
+/// that routes it, and its currency.
+#[derive(Clone)]
+struct RoutedRow {
+    fingerprint: String,
+    minor: i64,
+    label: &'static str,
+    currency: Currency,
+}
+
+/// A test importer whose rows carry a source account label, so one file can span several accounts,
+/// and whose source format is chosen, so a second source type can stand in the vault.
+struct Routed {
+    format: &'static str,
+    rows: Vec<RoutedRow>,
+}
+
+impl ImporterPlugin for Routed {
+    fn id(&self) -> &'static str {
+        "routed-csv"
+    }
+    fn display_name(&self) -> &'static str {
+        "Routed CSV"
+    }
+    fn version(&self) -> Version {
+        Version::new(1, 0, 0)
+    }
+    fn supported_extensions(&self) -> &'static [&'static str] {
+        &["csv"]
+    }
+    fn detect_confidence(&self, _: &ParserInput) -> u16 {
+        10_000
+    }
+    fn parse(&self, _: &ParserInput, _: &ParserHints) -> Result<ParsedBatch, ParseError> {
+        Ok(ParsedBatch {
+            source_format: self.format.to_owned(),
+            accounts: vec![],
+            records: self
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(row, parsed)| ParsedRecord {
+                    external_id: None,
+                    source_hash: format!("row-{row}-{}", parsed.fingerprint),
+                    normalized_json: "{}".to_owned(),
+                    parse_confidence_bps: Some(10_000),
+                    transaction: Some(ParsedTransaction {
+                        posted_date: NaiveDate::from_ymd_opt(2026, 6, 20).unwrap(),
+                        transaction_date: None,
+                        raw_date: "2026-06-20".to_owned(),
+                        date_confidence_bps: 10_000,
+                        amount: Money::new(parsed.minor, parsed.currency),
+                        description: Some(format!("row {row}")),
+                        category: None,
+                        normalized_merchant: Some(format!("merchant {row}")),
+                        external_account: Some(parsed.label.to_owned()),
+                        txn_fingerprint: parsed.fingerprint.clone(),
+                    }),
+                    balance: None,
+                })
+                .collect(),
+            warnings: vec![],
+            skipped: Vec::new(),
+        })
+    }
+}
+
+/// One dollar-denominated row.
+fn row(fingerprint: &str, minor: i64, label: &'static str) -> RoutedRow {
+    RoutedRow {
+        fingerprint: fingerprint.to_owned(),
+        minor,
+        label,
+        currency: Currency::Usd,
+    }
+}
+
+/// `count` rows with distinct fingerprints and amounts, numbered from `start`, all under one label.
+fn distinct_rows(count: usize, label: &'static str, start: usize) -> Vec<RoutedRow> {
+    (start..start + count)
+        .map(|n| row(&format!("fp-{n}"), -i64::try_from(1000 + n).unwrap(), label))
+        .collect()
+}
+
+/// A test file's plugin, which the ingest takes as `'static`: leaked, a few bytes per test.
+fn leaked(format: &'static str, rows: Vec<RoutedRow>) -> &'static Routed {
+    Box::leak(Box::new(Routed { format, rows }))
+}
+
+/// A vault with no account in it.
+fn empty_vault() -> (TempDir, Kernel) {
+    let dir = TempDir::new().unwrap();
+    let kernel = Kernel::create_vault(dir.path().join("vault.db"), PW).unwrap();
+    (dir, kernel)
+}
+
+fn open_account(kernel: &Kernel, name: &str, subtype: AccountSubtype) -> AccountId {
+    let account = Account::new(
+        AccountId::new(),
+        LedgerAccountId::new(),
+        name,
+        CashflowRole::LiquidCash,
+        Currency::Usd,
+        AccountFlags::default(),
+    )
+    .with_subtype(Some(subtype));
+    let id = account.id();
+    kernel
+        .dispatch(CommandEnvelope::new(meta(), CreateAccount::new(account)))
+        .unwrap();
+    id
+}
+
+/// An upload of the file `tag` through `plugin`, each source account label sent to the account the
+/// routes name.
+fn upload_routed(
+    kernel: &Kernel,
+    plugin: &'static Routed,
+    tag: &str,
+    routes: &[(&str, AccountId)],
+) -> BatchResult {
+    let map: BTreeMap<String, Uuid> = routes
+        .iter()
+        .map(|(label, account)| ((*label).to_owned(), account.as_uuid()))
+        .collect();
+    kernel
+        .ingest_batch_routed(
+            plugin,
+            input(tag),
+            &ParserHints::default(),
+            &map,
+            &ParserLimits::default(),
+            &meta(),
+        )
+        .unwrap()
+}
+
+fn batch_of(result: &BatchResult) -> Uuid {
+    result.source_batch_id.as_ref().unwrap().parse().unwrap()
+}
+
+/// The payload text of the one restore question the vault lists.
+fn restore_payload_text(kernel: &Kernel) -> String {
+    let items: Vec<_> = kernel
+        .money_inbox_list()
+        .unwrap()
+        .into_iter()
+        .filter(|item| item.item_kind == "restore_question")
+        .collect();
+    assert_eq!(items.len(), 1, "one item per question");
+    items.into_iter().next().unwrap().payload_json
+}
+
+fn restore_payload(kernel: &Kernel) -> serde_json::Value {
+    serde_json::from_str(&restore_payload_text(kernel)).unwrap()
+}
+
+/// How many active transactions each account has a posting on.
+fn active_by_account(kernel: &Kernel) -> BTreeMap<String, i64> {
+    let conn = kernel.worker.read_connection().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, COUNT(DISTINCT lt.id) FROM accounts a
+               JOIN ledger_postings lp ON lp.ledger_account_id = a.ledger_account_id
+               JOIN ledger_transactions lt ON lt.id = lp.transaction_id
+              WHERE lt.voided_at IS NULL
+              GROUP BY a.id",
+        )
+        .unwrap();
+    let counts: BTreeMap<String, i64> = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, Uuid>(0)?.to_string(), r.get::<_, i64>(1)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    drop(stmt);
+    counts
+}
+
+/// What an answer added to each account: the accounts whose count of active transactions moved.
+fn gained(before: &BTreeMap<String, i64>, after: &BTreeMap<String, i64>) -> BTreeMap<String, i64> {
+    after
+        .iter()
+        .filter_map(|(account, count)| {
+            let added = count - before.get(account).copied().unwrap_or(0);
+            if added == 0 {
+                None
+            } else {
+                Some((account.clone(), added))
+            }
+        })
+        .collect()
+}
+
+/// A preview's targets as `(account id, rows)`, in the order the payload lists them.
+fn target_rows(preview: &serde_json::Value) -> Vec<(String, i64)> {
+    preview["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|target| {
+            (
+                target["account_id"].as_str().unwrap().to_owned(),
+                target["rows"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// A target's account facts are the account's current ones.
+fn assert_account_facts(kernel: &Kernel, target: &serde_json::Value) {
+    let id: Uuid = target["account_id"].as_str().unwrap().parse().unwrap();
+    let (name, active): (String, i64) = kernel
+        .worker
+        .read_connection()
+        .unwrap()
+        .query_row(
+            "SELECT name, active FROM accounts WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(target["account_name"], name.as_str());
+    assert_eq!(target["account_active"], active != 0);
+}
+
+/// A vault of one fixture: its accounts and the held uploads, oldest first.
+struct Case {
+    dir: TempDir,
+    kernel: Kernel,
+    accounts: Vec<AccountId>,
+    batches: Vec<Uuid>,
+}
+
+/// What a fixture's preview must say: the restore's targets as `(account index, rows)`, and for each
+/// held upload its import targets, the rows that will not import, and its staged rows.
+struct Expect {
+    restore: Vec<(usize, i64)>,
+    imports: Vec<Imp>,
+}
+
+struct Imp {
+    targets: Vec<(usize, i64)>,
+    not_imported: i64,
+    held: i64,
+}
+
+fn imp(targets: &[(usize, i64)], not_imported: i64, held: i64) -> Imp {
+    Imp {
+        targets: targets.to_vec(),
+        not_imported,
+        held,
+    }
+}
+
+/// The preview of a pending question is what the fixture's `Expect` says, and every target carries
+/// its account as it is now.
+fn assert_preview(name: &str, case: &Case, payload: &serde_json::Value, expect: &Expect) {
+    let ids = |targets: &[(usize, i64)]| -> Vec<(String, i64)> {
+        targets
+            .iter()
+            .map(|(account, rows)| (case.accounts[*account].as_uuid().to_string(), *rows))
+            .collect()
+    };
+    assert_eq!(payload["state"], "pending", "{name}");
+    let restore = &payload["restore_preview"];
+    let restore_rows: i64 = expect.restore.iter().map(|(_, rows)| rows).sum();
+    assert_eq!(restore["status"], "verified", "{name}");
+    assert!(restore["reason"].is_null(), "{name}");
+    assert_eq!(restore["rows"], restore_rows, "{name}");
+    assert_eq!(payload["voided_rows"], restore_rows, "{name}");
+    assert_eq!(target_rows(restore), ids(&expect.restore), "{name}");
+    for target in restore["targets"].as_array().unwrap() {
+        assert_account_facts(&case.kernel, target);
+    }
+
+    let held = payload["held_batches"].as_array().unwrap();
+    assert_eq!(held.len(), expect.imports.len(), "{name}: held uploads");
+    for (n, (batch, want)) in held.iter().zip(&expect.imports).enumerate() {
+        assert_eq!(
+            batch["batch_id"],
+            case.batches[n].to_string().as_str(),
+            "{name}"
+        );
+        assert_eq!(batch["held_rows"], want.held, "{name}: held_rows");
+        assert!(batch["uploaded_at"].is_string(), "{name}: uploaded_at");
+        let preview = &batch["import_preview"];
+        let rows: i64 = want.targets.iter().map(|(_, rows)| rows).sum();
+        assert_eq!(preview["status"], "verified", "{name}");
+        assert!(preview["reason"].is_null(), "{name}");
+        assert_eq!(preview["rows"], rows, "{name}");
+        assert_eq!(preview["not_imported_rows"], want.not_imported, "{name}");
+        assert_eq!(
+            rows + want.not_imported,
+            want.held,
+            "{name}: rows reconcile"
+        );
+        assert_eq!(target_rows(preview), ids(&want.targets), "{name}");
+        for target in preview["targets"].as_array().unwrap() {
+            assert_account_facts(&case.kernel, target);
+        }
+    }
+}
+
+/// F1: twelve rows in A, all voided, uploaded again to B.
+fn f1_one_account_each_way() -> (Case, Expect) {
+    let (dir, kernel) = empty_vault();
+    let a = open_account(&kernel, "Account A", AccountSubtype::Checking);
+    let b = open_account(&kernel, "Account B", AccountSubtype::Savings);
+    let file = leaked("csv", distinct_rows(12, "x", 0));
+    upload_routed(&kernel, file, "a", &[("x", a)]);
+    void_all(&kernel);
+    let again = upload_routed(&kernel, file, "a", &[("x", b)]);
+    assert_eq!(again.status, "restore_question");
+    let case = Case {
+        dir,
+        kernel,
+        accounts: vec![a, b],
+        batches: vec![batch_of(&again)],
+    };
+    let expect = Expect {
+        restore: vec![(0, 12)],
+        imports: vec![imp(&[(1, 12)], 0, 12)],
+    };
+    (case, expect)
+}
+
+/// F2: five rows in A, all voided, uploaded again to A.
+fn f2_the_same_account() -> (Case, Expect) {
+    let (dir, kernel) = empty_vault();
+    let a = open_account(&kernel, "Account A", AccountSubtype::Checking);
+    let file = leaked("csv", distinct_rows(5, "x", 0));
+    upload_routed(&kernel, file, "a", &[("x", a)]);
+    void_all(&kernel);
+    let again = upload_routed(&kernel, file, "a", &[("x", a)]);
+    assert_eq!(again.status, "restore_question");
+    let case = Case {
+        dir,
+        kernel,
+        accounts: vec![a],
+        batches: vec![batch_of(&again)],
+    };
+    let expect = Expect {
+        restore: vec![(0, 5)],
+        imports: vec![imp(&[(0, 5)], 0, 5)],
+    };
+    (case, expect)
+}
+
+/// F3: two accounts with one name, a checking and a savings. The original routed 8 and 4. The upload
+/// again is the same file read with other rows (the test importer decides the rows, as a different
+/// mapping would): rows 7 and 8 repeat row 1's fingerprint, and row 12 is in a currency its account
+/// does not hold.
+fn f3_two_accounts_with_one_name() -> (Case, Expect) {
+    let (dir, kernel) = empty_vault();
+    let checking = open_account(&kernel, "Account A", AccountSubtype::Checking);
+    let savings = open_account(&kernel, "Account A", AccountSubtype::Savings);
+    let mut original = distinct_rows(8, "chk", 0);
+    original.extend(distinct_rows(4, "sav", 8));
+    let mut read_again = original.clone();
+    read_again[6].fingerprint = read_again[0].fingerprint.clone();
+    read_again[7].fingerprint = read_again[0].fingerprint.clone();
+    read_again[11].currency = Currency::Eur;
+    let routes = [("chk", checking), ("sav", savings)];
+    upload_routed(&kernel, leaked("csv", original), "a", &routes);
+    void_all(&kernel);
+    let again = upload_routed(&kernel, leaked("csv", read_again), "a", &routes);
+    assert_eq!(again.status, "restore_question");
+    let case = Case {
+        dir,
+        kernel,
+        accounts: vec![checking, savings],
+        batches: vec![batch_of(&again)],
+    };
+    let expect = Expect {
+        restore: vec![(0, 8), (1, 4)],
+        imports: vec![imp(&[(0, 6), (1, 3)], 3, 12)],
+    };
+    (case, expect)
+}
+
+/// F5: one fingerprint routed to A, B, A. The third row repeats the first, in the same account.
+fn f5_one_fingerprint_in_two_accounts() -> (Case, Expect) {
+    let (dir, kernel) = empty_vault();
+    let a = open_account(&kernel, "Account A", AccountSubtype::Checking);
+    let b = open_account(&kernel, "Account B", AccountSubtype::Checking);
+    let file = leaked(
+        "csv",
+        vec![
+            row("fp-x", -500, "a"),
+            row("fp-x", -500, "b"),
+            row("fp-x", -500, "a"),
+        ],
+    );
+    let routes = [("a", a), ("b", b)];
+    upload_routed(&kernel, file, "a", &routes);
+    void_all(&kernel);
+    let again = upload_routed(&kernel, file, "a", &routes);
+    assert_eq!(again.status, "restore_question");
+    let case = Case {
+        dir,
+        kernel,
+        accounts: vec![a, b],
+        batches: vec![batch_of(&again)],
+    };
+    let expect = Expect {
+        restore: vec![(0, 1), (1, 1)],
+        imports: vec![imp(&[(0, 1), (1, 1)], 1, 3)],
+    };
+    (case, expect)
+}
+
+/// F8: four rows in A, all voided. A committed row of another source type matches row 1, and an
+/// entry with no provenance matches row 2.
+fn f8_other_source_and_no_provenance() -> (Case, Expect) {
+    let (dir, kernel) = empty_vault();
+    let a = open_account(&kernel, "Account A", AccountSubtype::Checking);
+    let file = leaked("csv", distinct_rows(4, "x", 0));
+    upload_routed(&kernel, file, "a", &[("x", a)]);
+    void_all(&kernel);
+    let bank = leaked("ofx", vec![row("bank-1", -1000, "x")]);
+    let landed = upload_routed(&kernel, bank, "b", &[("x", a)]);
+    assert_eq!(landed.committed, 1);
+    kernel
+        .dispatch(CommandEnvelope::new(
+            meta(),
+            RecordTransaction::new(
+                TransactionId::new(),
+                a,
+                Money::new(-1001, Currency::Usd),
+                "2026-06-20T12:00:00Z".parse().unwrap(),
+            ),
+        ))
+        .unwrap();
+    let again = upload_routed(&kernel, file, "a", &[("x", a)]);
+    assert_eq!(again.status, "restore_question");
+    let case = Case {
+        dir,
+        kernel,
+        accounts: vec![a],
+        batches: vec![batch_of(&again)],
+    };
+    let expect = Expect {
+        restore: vec![(0, 4)],
+        imports: vec![imp(&[(0, 2)], 2, 4)],
+    };
+    (case, expect)
+}
+
+/// F9: A is renamed and archived, and B is archived, after the upload.
+fn f9_renamed_and_archived() -> (Case, Expect) {
+    let (dir, kernel) = empty_vault();
+    let a = open_account(&kernel, "Account A", AccountSubtype::Checking);
+    let b = open_account(&kernel, "Account B", AccountSubtype::Checking);
+    let file = leaked("csv", distinct_rows(3, "x", 0));
+    upload_routed(&kernel, file, "a", &[("x", a)]);
+    void_all(&kernel);
+    let again = upload_routed(&kernel, file, "a", &[("x", b)]);
+    assert_eq!(again.status, "restore_question");
+    kernel
+        .dispatch(CommandEnvelope::new(
+            meta(),
+            UpdateAccount::new(a, "Renamed A"),
+        ))
+        .unwrap();
+    for account in [a, b] {
+        kernel
+            .dispatch(CommandEnvelope::new(meta(), ArchiveAccount::new(account)))
+            .unwrap();
+    }
+    let case = Case {
+        dir,
+        kernel,
+        accounts: vec![a, b],
+        batches: vec![batch_of(&again)],
+    };
+    let expect = Expect {
+        restore: vec![(0, 3)],
+        imports: vec![imp(&[(1, 3)], 0, 3)],
+    };
+    (case, expect)
+}
+
+/// F10: two held uploads of the file, to B and then to C.
+fn f10_two_held_uploads() -> (Case, Expect) {
+    let (dir, kernel) = empty_vault();
+    let a = open_account(&kernel, "Account A", AccountSubtype::Checking);
+    let b = open_account(&kernel, "Account B", AccountSubtype::Checking);
+    let c = open_account(&kernel, "Account C", AccountSubtype::Checking);
+    let file = leaked("csv", distinct_rows(4, "x", 0));
+    upload_routed(&kernel, file, "a", &[("x", a)]);
+    void_all(&kernel);
+    let to_b = upload_routed(&kernel, file, "a", &[("x", b)]);
+    let to_c = upload_routed(&kernel, file, "a", &[("x", c)]);
+    assert_eq!(
+        (to_b.status.as_str(), to_c.status.as_str()),
+        ("restore_question", "restore_question")
+    );
+    let case = Case {
+        dir,
+        kernel,
+        accounts: vec![a, b, c],
+        batches: vec![batch_of(&to_b), batch_of(&to_c)],
+    };
+    let expect = Expect {
+        restore: vec![(0, 4)],
+        imports: vec![imp(&[(1, 4)], 0, 4), imp(&[(2, 4)], 0, 4)],
+    };
+    (case, expect)
+}
+
+/// F12: six rows held for A, of which one is skipped and one flagged before the read.
+fn f12_a_skipped_and_a_flagged_row() -> (Case, Expect) {
+    let (dir, kernel) = empty_vault();
+    let a = open_account(&kernel, "Account A", AccountSubtype::Checking);
+    let file = leaked("csv", distinct_rows(6, "x", 0));
+    upload_routed(&kernel, file, "a", &[("x", a)]);
+    void_all(&kernel);
+    let again = upload_routed(&kernel, file, "a", &[("x", a)]);
+    assert_eq!(again.status, "restore_question");
+    let batch = batch_of(&again);
+    let staged = kernel.worker.held_staged_rows(batch).unwrap();
+    assert_eq!(staged.len(), 6);
+    kernel.skip_staged(staged[0]).unwrap();
+    kernel
+        .worker
+        .read_connection()
+        .unwrap()
+        .execute(
+            "UPDATE staged_transactions SET commit_status = 'flagged' WHERE id = ?1",
+            [staged[1].as_uuid()],
+        )
+        .unwrap();
+    let case = Case {
+        dir,
+        kernel,
+        accounts: vec![a],
+        batches: vec![batch],
+    };
+    let expect = Expect {
+        restore: vec![(0, 6)],
+        imports: vec![imp(&[(0, 4)], 0, 4)],
+    };
+    (case, expect)
+}
+
+/// F18: the original routed A 3 and B 2, and the upload again maps only B's label.
+fn f18_an_upload_that_maps_one_label() -> (Case, Expect) {
+    let (dir, kernel) = empty_vault();
+    let a = open_account(&kernel, "Account A", AccountSubtype::Checking);
+    let b = open_account(&kernel, "Account B", AccountSubtype::Checking);
+    let mut rows = distinct_rows(3, "a", 0);
+    rows.extend(distinct_rows(2, "b", 3));
+    let file = leaked("csv", rows);
+    upload_routed(&kernel, file, "a", &[("a", a), ("b", b)]);
+    void_all(&kernel);
+    let again = upload_routed(&kernel, file, "a", &[("b", b)]);
+    assert_eq!(again.status, "restore_question");
+    let case = Case {
+        dir,
+        kernel,
+        accounts: vec![a, b],
+        batches: vec![batch_of(&again)],
+    };
+    let expect = Expect {
+        restore: vec![(0, 3), (1, 2)],
+        imports: vec![imp(&[(1, 2)], 0, 2)],
+    };
+    (case, expect)
+}
+
+const FIXTURES: [&str; 9] = ["F1", "F2", "F3", "F5", "F8", "F9", "F10", "F12", "F18"];
+
+fn fixture(name: &str) -> (Case, Expect) {
+    match name {
+        "F1" => f1_one_account_each_way(),
+        "F2" => f2_the_same_account(),
+        "F3" => f3_two_accounts_with_one_name(),
+        "F5" => f5_one_fingerprint_in_two_accounts(),
+        "F8" => f8_other_source_and_no_provenance(),
+        "F9" => f9_renamed_and_archived(),
+        "F10" => f10_two_held_uploads(),
+        "F12" => f12_a_skipped_and_a_flagged_row(),
+        "F18" => f18_an_upload_that_maps_one_label(),
+        other => panic!("no fixture {other}"),
+    }
+}
+
+#[test]
+fn the_preview_is_what_restore_and_import_then_do() {
+    for name in FIXTURES {
+        // The preview, read from the fixture as it stands.
+        let (case, expect) = fixture(name);
+        let payload = restore_payload(&case.kernel);
+        assert_preview(name, &case, &payload, &expect);
+
+        // Restore, on this vault: the copies it creates are the preview's rows, in its accounts.
+        let question = case.kernel.restore_questions().unwrap().remove(0);
+        let before = active_by_account(&case.kernel);
+        let restored = case
+            .kernel
+            .answer_restore_question(
+                meta(),
+                question.question_id,
+                question.generation,
+                RestoreAnswer::Restore,
+            )
+            .unwrap();
+        assert!(restored.won, "{name}");
+        let promised: BTreeMap<String, i64> = target_rows(&payload["restore_preview"])
+            .into_iter()
+            .collect();
+        assert_eq!(
+            gained(&before, &active_by_account(&case.kernel)),
+            promised,
+            "{name}: restore destinations"
+        );
+        assert_eq!(
+            promised.values().sum::<i64>(),
+            payload["restore_preview"]["rows"].as_i64().unwrap(),
+            "{name}: restore rows"
+        );
+
+        // Import, on another instance of the fixture for each held upload.
+        for n in 0..expect.imports.len() {
+            let (other, _) = fixture(name);
+            let payload = restore_payload(&other.kernel);
+            let preview = &payload["held_batches"][n]["import_preview"];
+            let question = other.kernel.restore_questions().unwrap().remove(0);
+            let before = active_by_account(&other.kernel);
+            let imported = other
+                .kernel
+                .answer_restore_question(
+                    meta(),
+                    question.question_id,
+                    question.generation,
+                    RestoreAnswer::ImportAnyway {
+                        batch: SourceBatchId::from_uuid(other.batches[n]),
+                    },
+                )
+                .unwrap();
+            assert!(imported.won, "{name} upload {n}");
+            assert_eq!(
+                i64::from(imported.committed),
+                preview["rows"].as_i64().unwrap(),
+                "{name} upload {n}: committed"
+            );
+            let promised: BTreeMap<String, i64> = target_rows(preview).into_iter().collect();
+            assert_eq!(
+                gained(&before, &active_by_account(&other.kernel)),
+                promised,
+                "{name} upload {n}: import destinations"
+            );
+        }
+    }
+
+    // F3: each of the two same-named accounts lists the other with its type, and the shipped dry run
+    // counts 11 where the preview counts 9.
+    let (case, _) = fixture("F3");
+    let payload = restore_payload(&case.kernel);
+    let ids: Vec<String> = case
+        .accounts
+        .iter()
+        .map(|account| account.as_uuid().to_string())
+        .collect();
+    let targets = payload["restore_preview"]["targets"].as_array().unwrap();
+    for (n, (own, other, subtype)) in [(0, 1, "savings"), (1, 0, "checking")]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(targets[n]["account_id"], ids[own].as_str());
+        let listed = targets[n]["same_name_accounts"].as_array().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["account_id"], ids[other].as_str());
+        assert_eq!(listed[0]["account_subtype"], subtype);
+        assert_eq!(listed[0]["account_cashflow_role"], "liquid_cash");
+        assert_eq!(listed[0]["account_active"], true);
+    }
+    assert_eq!(targets[0]["account_subtype"], "checking");
+    assert_eq!(targets[1]["account_subtype"], "savings");
+    assert_eq!(
+        case.kernel
+            .worker
+            .restore_claim_candidates(case.batches[0])
+            .unwrap()
+            .len(),
+        11,
+        "the shipped dry run plans each row alone"
+    );
+
+    // F9: the destinations are listed under their names now, archived.
+    let (case, _) = fixture("F9");
+    let payload = restore_payload(&case.kernel);
+    let restore = &payload["restore_preview"]["targets"][0];
+    assert_eq!(restore["account_name"], "Renamed A");
+    assert_eq!(restore["account_active"], false);
+    let import = &payload["held_batches"][0]["import_preview"]["targets"][0];
+    assert_eq!(import["account_name"], "Account B");
+    assert_eq!(import["account_active"], false);
+
+    // F10: the uploads are listed oldest first, each with its own time and preview.
+    let (case, _) = fixture("F10");
+    let payload = restore_payload(&case.kernel);
+    let held = payload["held_batches"].as_array().unwrap();
+    assert_eq!(held.len(), 2);
+    assert_eq!(held[0]["batch_id"], case.batches[0].to_string().as_str());
+    assert_eq!(held[1]["batch_id"], case.batches[1].to_string().as_str());
+    assert!(held[0]["uploaded_at"].as_str().unwrap() <= held[1]["uploaded_at"].as_str().unwrap());
+}
+
+#[test]
+fn the_preview_is_not_the_staged_or_the_dry_run_count() {
+    let (_dir, kernel, _account, again, question) = voided_and_uploaded_again(&THREE_ROWS);
+    let batch = again.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    let payload = restore_payload(&kernel);
+    let held = &payload["held_batches"][0];
+    // Control: the staged count and the shipped dry run both say 3.
+    assert_eq!(held["held_rows"], 3);
+    assert_eq!(
+        kernel.worker.restore_claim_candidates(batch).unwrap().len(),
+        3
+    );
+    // Row 3 repeats row 1, so only two rows are imported.
+    assert_eq!(held["import_preview"]["status"], "verified");
+    assert_eq!(held["import_preview"]["rows"], 2);
+    assert_eq!(held["import_preview"]["not_imported_rows"], 1);
+    let result = kernel
+        .answer_restore_question(
+            meta(),
+            question.question_id,
+            1,
+            RestoreAnswer::ImportAnyway {
+                batch: SourceBatchId::from_uuid(batch),
+            },
+        )
+        .unwrap();
+    assert_eq!(result.committed, 2);
+}
+
+#[test]
+fn a_known_zero_is_a_verified_zero_and_the_answer_is_refused() {
+    // Every row repeats an active row of another file; every row is in a currency its account lacks.
+    for other_file in [true, false] {
+        let (_dir, kernel) = empty_vault();
+        let a = open_account(&kernel, "Account A", AccountSubtype::Checking);
+        let e = open_account(&kernel, "Account E", AccountSubtype::Checking);
+        let file = leaked("csv", distinct_rows(3, "x", 0));
+        upload_routed(&kernel, file, "a", &[("x", a)]);
+        void_all(&kernel);
+        let held = if other_file {
+            let elsewhere = leaked("csv", distinct_rows(3, "x", 0));
+            upload_routed(&kernel, elsewhere, "b", &[("x", a)]);
+            upload_routed(&kernel, file, "a", &[("x", a)])
+        } else {
+            let euros = distinct_rows(3, "x", 0)
+                .into_iter()
+                .map(|parsed| RoutedRow {
+                    currency: Currency::Eur,
+                    ..parsed
+                })
+                .collect();
+            upload_routed(&kernel, leaked("csv", euros), "a", &[("x", e)])
+        };
+        assert_eq!(held.status, "restore_question");
+
+        let payload = restore_payload(&kernel);
+        assert_eq!(payload["restore_preview"]["status"], "verified");
+        assert_eq!(payload["restore_preview"]["rows"], 3);
+        let batch = &payload["held_batches"][0];
+        assert_eq!(batch["held_rows"], 3);
+        let preview = &batch["import_preview"];
+        assert_eq!(preview["status"], "verified");
+        assert!(preview["reason"].is_null());
+        assert_eq!(preview["rows"], 0);
+        assert_eq!(preview["not_imported_rows"], 3);
+        assert!(preview["targets"].as_array().unwrap().is_empty());
+
+        // Control: the answer is refused as it is today.
+        let question = kernel.restore_questions().unwrap().remove(0);
+        let refused = kernel.answer_restore_question(
+            meta(),
+            question.question_id,
+            1,
+            RestoreAnswer::ImportAnyway {
+                batch: SourceBatchId::from_uuid(batch_of(&held)),
+            },
+        );
+        assert!(matches!(refused, Err(KernelError::Validation(_))));
+    }
+}
+
+#[test]
+fn the_preview_is_the_same_after_the_vault_is_reopened() {
+    let (case, _) = fixture("F3");
+    let before = restore_payload_text(&case.kernel);
+    assert!(before.contains("\"restore_preview\""));
+    assert!(before.contains("\"import_preview\""));
+    let Case { dir, kernel, .. } = case;
+    drop(kernel);
+    let reopened = Kernel::unlock_vault(dir.path().join("vault.db"), PW).unwrap();
+    assert_eq!(restore_payload_text(&reopened), before);
+}
+
+#[test]
+fn a_device_without_the_upload_previews_the_restore_only() {
+    let (_dir, kernel, account) = voided_with_a_pulled_raise();
+    let payload = restore_payload(&kernel);
+    assert_eq!(payload["state"], "pending");
+    assert!(payload["held_batches"].as_array().unwrap().is_empty());
+    let restore = &payload["restore_preview"];
+    assert_eq!(restore["status"], "verified");
+    assert_eq!(restore["rows"], 2);
+    assert_eq!(
+        target_rows(restore),
+        vec![(account.as_uuid().to_string(), 2)]
+    );
+    assert_eq!(restore["targets"][0]["account_name"], "Checking");
+}
+
+#[test]
+fn a_reopened_question_previews_at_its_new_generation() {
+    let (_dir, kernel, account) = kernel();
+    let b = open_account(&kernel, "Account B", AccountSubtype::Checking);
+    let file = leaked("csv", distinct_rows(3, "x", 0));
+    upload_routed(&kernel, file, "a", &[("x", account)]);
+    void_all(&kernel);
+    upload_routed(&kernel, file, "a", &[("x", b)]);
+    let question = kernel.restore_questions().unwrap().remove(0);
+    assert_eq!(question.generation, 1);
+    let restored = kernel
+        .answer_restore_question(meta(), question.question_id, 1, RestoreAnswer::Restore)
+        .unwrap();
+    assert!(restored.won);
+
+    // The copies are voided and the file is uploaded again: the question reopens at generation 2.
+    void_all(&kernel);
+    let again = upload_routed(&kernel, file, "a", &[("x", b)]);
+    assert_eq!(again.status, "restore_question");
+    let payload = restore_payload(&kernel);
+    assert_eq!(payload["generation"], 2);
+    assert_eq!(payload["state"], "pending");
+    assert_eq!(payload["restore_preview"]["status"], "verified");
+    assert_eq!(
+        target_rows(&payload["restore_preview"]),
+        vec![(account.as_uuid().to_string(), 3)]
+    );
+    let held = payload["held_batches"].as_array().unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0]["batch_id"], batch_of(&again).to_string().as_str());
+    assert_eq!(
+        target_rows(&held[0]["import_preview"]),
+        vec![(b.as_uuid().to_string(), 3)]
+    );
+
+    // Control: an answer at generation 1 loses and changes nothing.
+    let transactions = kernel.transactions(100).unwrap().len();
+    let shown = restore_payload_text(&kernel);
+    let stale = kernel
+        .answer_restore_question(meta(), question.question_id, 1, RestoreAnswer::Restore)
+        .unwrap();
+    assert!(!stale.won);
+    assert_eq!(kernel.transactions(100).unwrap().len(), transactions);
+    assert_eq!(restore_payload_text(&kernel), shown);
+}
+
+#[test]
+fn an_answered_question_carries_no_preview() {
+    // Answered by another device's command, with this device's upload still held.
+    let (_dir1, answered, _, _, question) = voided_and_uploaded_again(&TWO_ROWS);
+    answered
+        .worker
+        .dispatch(
+            meta(),
+            WriteCommand::DismissRestore {
+                question_id: question.question_id,
+                generation: 1,
+            },
+        )
+        .unwrap();
+
+    // Claimed for a batch this device holds, no row landed yet.
+    let (_dir2, importing, _, again, question) = voided_and_uploaded_again(&TWO_ROWS);
+    let candidate = importing
+        .worker
+        .restore_claim_candidates(batch_of(&again))
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    importing
+        .worker
+        .dispatch(
+            meta(),
+            WriteCommand::ClaimImportAnyway {
+                question_id: question.question_id,
+                generation: 1,
+                source_record_id: candidate.source_record_id,
+            },
+        )
+        .unwrap();
+
+    // Claimed for another device's upload.
+    let (_dir3, elsewhere, _, _, question) = voided_and_uploaded_again(&TWO_ROWS);
+    let other = SourceBatchId::new();
+    let record = SourceRecordId::new();
+    elsewhere
+        .worker
+        .dispatch(
+            meta(),
+            WriteCommand::CreateSourceBatch {
+                id: other,
+                source_type: "csv".to_owned(),
+                source_name: None,
+                file_fingerprint: Some(content_fingerprint(&input("a").bytes)),
+                parser_version: None,
+                connector_connection_id: None,
+            },
+        )
+        .unwrap();
+    elsewhere
+        .worker
+        .dispatch(
+            meta(),
+            WriteCommand::AttachSourceRecord {
+                id: record,
+                batch_id: other,
+                external_id: None,
+                source_hash: "sha256:remote".to_owned(),
+                normalized_json: "{}".to_owned(),
+                parse_confidence_bps: None,
+            },
+        )
+        .unwrap();
+    elsewhere
+        .worker
+        .dispatch(
+            meta(),
+            WriteCommand::ClaimImportAnyway {
+                question_id: question.question_id,
+                generation: 1,
+                source_record_id: record,
+            },
+        )
+        .unwrap();
+
+    for (kernel, state) in [
+        (&answered, "answered"),
+        (&importing, "importing_here"),
+        (&elsewhere, "being_imported_elsewhere"),
+    ] {
+        let payload = restore_payload(kernel);
+        assert_eq!(payload["state"], state);
+        assert!(payload.get("restore_preview").is_none(), "{state}");
+        let held = payload["held_batches"].as_array().unwrap();
+        assert!(!held.is_empty(), "{state}: this device's upload is held");
+        for batch in held {
+            assert!(batch.get("import_preview").is_none(), "{state}");
+            assert!(batch["uploaded_at"].is_string(), "{state}");
+        }
+    }
+}

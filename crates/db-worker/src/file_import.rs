@@ -562,3 +562,153 @@ impl DbWorker {
         Ok(u32::try_from(reset).unwrap_or(u32::MAX))
     }
 }
+
+/// An account as one preview reads it, in the vocabulary `AccountView` ships. The values are the
+/// account's current ones in the snapshot the preview is read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AccountFacts {
+    pub(crate) account_id: Uuid,
+    pub(crate) account_name: String,
+    pub(crate) account_subtype: Option<String>,
+    pub(crate) account_cashflow_role: String,
+    pub(crate) account_active: bool,
+}
+
+/// One destination of a preview: an account and the rows a restore or an import would put in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreviewTarget {
+    pub(crate) account: AccountFacts,
+    pub(crate) rows: u32,
+    /// Every other account of the vault, active or archived, whose name equals this one's after
+    /// trimming outer whitespace and lowercasing, sorted by id. It leans toward listing.
+    pub(crate) same_name_accounts: Vec<AccountFacts>,
+}
+
+/// What a restore of one question would do, read from class-1 rows only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RestorePreview {
+    /// Computed and not verified: no number and no account is given.
+    Unavailable { reason: &'static str },
+    /// Exact: `rows` is the question's voided rows and the sum of the targets' rows.
+    Verified {
+        rows: u32,
+        targets: Vec<PreviewTarget>,
+    },
+}
+
+/// The name a person would read as the same: outer whitespace trimmed, Unicode lowercased.
+fn same_name_key(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+/// The targets of a preview, in the order the payload lists them (rows descending, then the
+/// normalized name, then the id), each with the account as it is now. `None` when a counted
+/// account is not in the vault, which the caller reports as inconsistent.
+pub(crate) fn preview_targets_on(
+    conn: &rusqlite::Connection,
+    counts: &std::collections::BTreeMap<Uuid, u32>,
+) -> Result<Option<Vec<PreviewTarget>>, DbError> {
+    let mut stmt =
+        conn.prepare("SELECT id, name, subtype, cashflow_role, active FROM accounts ORDER BY id")?;
+    let accounts = stmt
+        .query_map([], |r| {
+            Ok(AccountFacts {
+                account_id: r.get(0)?,
+                account_name: r.get(1)?,
+                account_subtype: r.get(2)?,
+                account_cashflow_role: r.get(3)?,
+                account_active: r.get::<_, i64>(4)? != 0,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let keys: Vec<String> = accounts
+        .iter()
+        .map(|account| same_name_key(&account.account_name))
+        .collect();
+    let mut targets = Vec::with_capacity(counts.len());
+    for (id, rows) in counts {
+        let Some(at) = accounts
+            .iter()
+            .position(|account| account.account_id == *id)
+        else {
+            return Ok(None);
+        };
+        let same_name_accounts = accounts
+            .iter()
+            .zip(&keys)
+            .filter(|(other, key)| other.account_id != *id && **key == keys[at])
+            .map(|(other, _)| other.clone())
+            .collect();
+        targets.push((
+            keys[at].clone(),
+            PreviewTarget {
+                account: accounts[at].clone(),
+                rows: *rows,
+                same_name_accounts,
+            },
+        ));
+    }
+    targets.sort_by(|(a_key, a), (b_key, b)| {
+        b.rows
+            .cmp(&a.rows)
+            .then_with(|| a_key.cmp(b_key))
+            .then_with(|| a.account.account_id.cmp(&b.account.account_id))
+    });
+    Ok(Some(
+        targets.into_iter().map(|(_, target)| target).collect(),
+    ))
+}
+
+/// What a restore of the file `file_fingerprint` (in the form a batch stores) would do, derived from
+/// the rows Restore reads and writing nothing. An identity is placed when exactly one posting of its
+/// voided transaction is on a ledger account that an account names: that account is where a copy
+/// would go. Any identity that is not placed makes the preview unavailable, as a restore of that
+/// vault is refused. `voided_rows` is the question's own count, which the targets must add up to.
+/// Read inside the snapshot of the caller.
+pub(crate) fn restore_preview_on(
+    conn: &rusqlite::Connection,
+    file_fingerprint: &str,
+    voided_rows: u32,
+) -> Result<RestorePreview, DbError> {
+    let inconsistent = RestorePreview::Unavailable {
+        reason: "inconsistent",
+    };
+    let Ok(parsed) = core_ids::FileFingerprint::parse(file_fingerprint) else {
+        return Ok(inconsistent);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT COUNT(a.id), MIN(a.id)
+           FROM import_identities i
+           JOIN ledger_transactions lt ON lt.id = i.transaction_id AND lt.voided_at IS NOT NULL
+           LEFT JOIN ledger_postings lp ON lp.transaction_id = i.transaction_id
+           LEFT JOIN accounts a ON a.ledger_account_id = lp.ledger_account_id
+          WHERE i.kind = 'file' AND i.file_fingerprint = ?1
+          GROUP BY i.identity_id",
+    )?;
+    let placed = stmt
+        .query_map([parsed.as_bytes().as_slice()], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Uuid>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut counts = std::collections::BTreeMap::<Uuid, u32>::new();
+    let mut total = 0u32;
+    for (accounts, account) in placed {
+        let (1, Some(account)) = (accounts, account) else {
+            return Ok(RestorePreview::Unavailable {
+                reason: "unplaced_rows",
+            });
+        };
+        *counts.entry(account).or_insert(0) += 1;
+        total = total.saturating_add(1);
+    }
+    if total == 0 || total != voided_rows {
+        return Ok(inconsistent);
+    }
+    Ok(match preview_targets_on(conn, &counts)? {
+        Some(targets) => RestorePreview::Verified {
+            rows: total,
+            targets,
+        },
+        None => inconsistent,
+    })
+}
