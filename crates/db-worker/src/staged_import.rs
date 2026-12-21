@@ -738,3 +738,207 @@ impl DbWorker {
         Ok(rows)
     }
 }
+
+/// What an import of one held upload would do, derived without planning its rows one by one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ImportPreview {
+    /// Computed and not verified: no number and no account is given.
+    Unavailable { reason: &'static str },
+    /// Exact. A known zero is `rows == 0` with no targets.
+    Verified {
+        rows: u32,
+        not_imported_rows: u32,
+        targets: Vec<crate::file_import::PreviewTarget>,
+    },
+}
+
+/// A staged row, read in the shape the shipped planner reads it.
+fn preview_staged_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ingestion::StagedTransaction> {
+    Ok(ingestion::StagedTransaction {
+        id: r.get(0)?,
+        source_record_id: r.get(1)?,
+        proposed_account_id: r.get(2)?,
+        posted_at: r.get(3)?,
+        transaction_date: r.get(4)?,
+        amount_minor: r.get(5)?,
+        currency: r.get(6)?,
+        normalized_merchant: r.get(7)?,
+        description: r.get(8)?,
+        imported_category: r.get(9)?,
+        txn_fingerprint: r.get(10)?,
+        dedupe_status: r.get(11)?,
+        commit_status: r.get(12)?,
+        committed_transaction_id: r.get(13)?,
+        created_at: r.get(14)?,
+        row_ordinal: r.get(15)?,
+    })
+}
+
+/// The ids a statement of the preview returns, as a set.
+fn preview_flagged(
+    conn: &Connection,
+    sql: &str,
+    batch: Uuid,
+) -> Result<std::collections::HashSet<Uuid>, DbError> {
+    let mut stmt = conn.prepare(sql)?;
+    let ids = stmt
+        .query_map([batch], |r| r.get::<_, Uuid>(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    Ok(ids)
+}
+
+/// What importing the held upload `batch` would commit, for a question the listing found pending and
+/// not moot. Its caller reads inside one snapshot, where every identity of the file is voided, so a
+/// held row either holds a voided identity and is authorized, or holds none: both paths of the
+/// planner then go straight to the two duplicate layers and the row check. Those are applied here to
+/// the whole upload at once, with the statements the planner uses, and the commit order is walked in
+/// memory: a row that passed is counted unless an earlier counted row has the same fingerprint and
+/// account, which the fingerprint layer flags once that row has committed. The planner is not run per
+/// row, so no new `plan_staged` call is made and no row is written.
+///
+/// The preview withholds itself (`unverifiable_rows`) when the commit order cannot be read: a row
+/// with no usable ordinal, a repeated ordinal, an upload a transaction was already made from, or a
+/// row the build cannot read the currency of. `held_rows` is the listing's own count of the upload's
+/// staged rows, which the preview must add up to.
+pub(crate) fn held_import_preview_on(
+    conn: &Connection,
+    batch: Uuid,
+    held_rows: i64,
+) -> Result<ImportPreview, DbError> {
+    let unverifiable = ImportPreview::Unavailable {
+        reason: "unverifiable_rows",
+    };
+    let inconsistent = ImportPreview::Unavailable {
+        reason: "inconsistent",
+    };
+    let rows = {
+        let mut stmt = conn.prepare(
+            "SELECT st.id, st.source_record_id, st.proposed_account_id, st.posted_at,
+                    st.transaction_date, st.amount_minor, st.currency, st.normalized_merchant,
+                    st.description, st.imported_category, st.txn_fingerprint, st.dedupe_status,
+                    st.commit_status, st.committed_transaction_id, st.created_at, st.row_ordinal
+               FROM staged_transactions st
+               JOIN source_records sr ON sr.id = st.source_record_id
+              WHERE sr.source_batch_id = ?1 AND st.commit_status = 'staged'
+              ORDER BY st.row_ordinal, st.id",
+        )?;
+        let rows = stmt
+            .query_map([batch], preview_staged_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let mut ordinals = std::collections::HashSet::new();
+    for row in &rows {
+        let usable = row
+            .row_ordinal
+            .is_some_and(|ordinal| (1..=i64::from(u32::MAX)).contains(&ordinal));
+        if !usable || !ordinals.insert(row.row_ordinal) {
+            return Ok(unverifiable);
+        }
+    }
+    if crate::apply::restore_question::claimed_rows_landed(conn, batch)? {
+        return Ok(unverifiable);
+    }
+
+    // The fingerprint layer, driven by the fingerprint index: the unary plus keeps the account and
+    // amount index out of the plan, which would scan the account's staged rows once per row.
+    let mut flagged = preview_flagged(
+        conn,
+        "SELECT DISTINCT r.id
+           FROM staged_transactions r
+           JOIN source_records rr ON rr.id = r.source_record_id
+           JOIN staged_transactions s ON s.txn_fingerprint = r.txn_fingerprint
+          WHERE rr.source_batch_id = ?1 AND r.commit_status = 'staged' AND s.id != r.id
+            AND s.commit_status = 'committed' AND +s.proposed_account_id IS r.proposed_account_id
+            AND s.committed_transaction_id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM ledger_transactions lt
+                             WHERE lt.id = s.committed_transaction_id
+                               AND lt.voided_at IS NOT NULL)",
+        batch,
+    )?;
+    // The cross-source layer: a committed row of another source type, or of another connection.
+    flagged.extend(preview_flagged(
+        conn,
+        "SELECT DISTINCT r.id
+           FROM staged_transactions r
+           JOIN source_records rr ON rr.id = r.source_record_id
+           JOIN source_batches rb ON rb.id = rr.source_batch_id
+           JOIN accounts a ON a.id = r.proposed_account_id
+           JOIN staged_transactions s ON s.proposed_account_id = r.proposed_account_id
+                                     AND s.amount_minor = r.amount_minor
+           JOIN source_records sr ON sr.id = s.source_record_id
+           JOIN source_batches sb ON sb.id = sr.source_batch_id
+          WHERE rr.source_batch_id = ?1 AND r.commit_status = 'staged' AND s.id != r.id
+            AND s.commit_status = 'committed'
+            AND substr(s.posted_at, 1, 10) = substr(r.posted_at, 1, 10)
+            AND (sb.source_type != rb.source_type
+                 OR (rb.connector_connection_id IS NOT NULL
+                     AND sb.connector_connection_id IS NOT NULL
+                     AND sb.connector_connection_id != rb.connector_connection_id))
+            AND s.committed_transaction_id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM ledger_transactions lt
+                             WHERE lt.id = s.committed_transaction_id
+                               AND lt.voided_at IS NOT NULL)",
+        batch,
+    )?);
+    // The cross-source layer: an entry with no provenance on the same account, day and amount.
+    flagged.extend(preview_flagged(
+        conn,
+        "SELECT DISTINCT r.id
+           FROM staged_transactions r
+           JOIN source_records rr ON rr.id = r.source_record_id
+           JOIN accounts a ON a.id = r.proposed_account_id
+           JOIN ledger_postings lp ON lp.ledger_account_id = a.ledger_account_id
+                                  AND lp.posting_date = substr(r.posted_at, 1, 10)
+                                  AND lp.minor_units = r.amount_minor
+           JOIN ledger_transactions lt ON lt.id = lp.transaction_id
+          WHERE rr.source_batch_id = ?1 AND r.commit_status = 'staged'
+            AND lt.voided_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM source_provenance_links spl
+                             WHERE spl.entity_type = 'ledger_transaction'
+                               AND spl.entity_id = lt.id)",
+        batch,
+    )?);
+
+    // The commit order.
+    let mut seen = std::collections::HashSet::new();
+    let mut counts = std::collections::BTreeMap::<Uuid, u32>::new();
+    let mut counted = 0u32;
+    for row in &rows {
+        if flagged.contains(&row.id) {
+            continue;
+        }
+        let target = match commit_target(conn, row) {
+            Ok(target) => target,
+            Err(DbError::InvalidCommand { .. }) => return Ok(unverifiable),
+            Err(other) => return Err(other),
+        };
+        let Ok(target) = target else {
+            continue;
+        };
+        let Some(account) = row.proposed_account_id else {
+            continue;
+        };
+        if !import_date_is_valid(target.occurred_at)
+            || !seen.insert((&row.txn_fingerprint, account))
+        {
+            continue;
+        }
+        *counts.entry(account).or_insert(0) += 1;
+        counted = counted.saturating_add(1);
+    }
+    let held = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+    if i64::from(held) != held_rows {
+        return Ok(inconsistent);
+    }
+    Ok(
+        match crate::file_import::preview_targets_on(conn, &counts)? {
+            Some(targets) => ImportPreview::Verified {
+                rows: counted,
+                not_imported_rows: held - counted,
+                targets,
+            },
+            None => inconsistent,
+        },
+    )
+}
