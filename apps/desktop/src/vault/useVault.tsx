@@ -28,6 +28,12 @@ type VaultResult =
   | { status: "ok"; data: VaultStatusDto }
   | { status: "error"; error: IpcError };
 
+/// How a lock attempt ended once the engine's own status was consulted (personal-cfo-7ie.24):
+/// `locked` the vault is locked, `open` it is still unlocked, `unknown` the attempt could not tell.
+export type LockOutcome = "locked" | "open" | "unknown";
+
+type LockAttempt = { error: IpcError | null; outcome: LockOutcome };
+
 type VaultContextValue = {
   /// The current vault status, or `null` while the first status load is pending.
   status: VaultStatusDto | null;
@@ -44,6 +50,10 @@ type VaultContextValue = {
   /// password unlock does. Anything else leaves the vault locked for the password field.
   unlockWithTouchId: () => Promise<TouchIdUnlockResult>;
   lockVault: () => Promise<IpcError | null>;
+  /// A lock attempt that reports how it ended (personal-cfo-7ie.24). It never rejects. After an
+  /// error it reads the engine's status once: `locked` when the vault is locked (the screen and the
+  /// cache follow), `open` when it is still unlocked, `unknown` when that could not be settled.
+  lockVaultChecked: () => Promise<LockOutcome>;
   /// Permanently delete the vault and all its data (j0cg.5); on success the status
   /// flips to NoVault and the app returns to the create-vault screen. Recoverable
   /// only by restoring an encrypted backup.
@@ -94,11 +104,22 @@ export function VaultProvider({ children }: { children: ReactNode }) {
     useState<RestoreRecoveryStatusDto>("clear");
   const queryClient = useQueryClient();
 
+  // Every status the provider stores goes through here. The counter moves in the same synchronous
+  // step, so a read that was issued earlier can tell that a newer status arrived while it was in
+  // flight and leave it alone (personal-cfo-7ie.24).
+  const statusVersion = useRef(0);
+  const latestStatus = useRef<VaultStatusDto | null>(null);
+  const applyStatus = useCallback((next: VaultStatusDto) => {
+    statusVersion.current += 1;
+    latestStatus.current = next;
+    setStatus(next);
+  }, []);
+
   const refresh = useCallback(async () => {
     try {
       const result = await commands.vaultStatus();
       if (result.status === "ok") {
-        setStatus(result.data);
+        applyStatus(result.data);
         setLoadError(null);
       } else {
         setLoadError(describeIpcError(result.error));
@@ -106,7 +127,7 @@ export function VaultProvider({ children }: { children: ReactNode }) {
     } catch {
       setLoadError("The vault service is unavailable.");
     }
-  }, []);
+  }, [applyStatus]);
 
   const refreshVaults = useCallback(async () => {
     try {
@@ -141,28 +162,44 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       if (document.visibilityState !== "visible") return;
       if (statusRef.current?.state !== "Unlocked") return;
       try {
-        const result = await commands.vaultStatus();
-        if (result.status !== "ok" || result.data.state === "Unlocked") return;
-        queryClient.clear();
-        setStatus(result.data);
+        for (let read = 0; read < 2; read += 1) {
+          const seen = statusVersion.current;
+          const result = await commands.vaultStatus();
+          if (result.status !== "ok" || result.data.state === "Unlocked") return;
+          // A status was stored while this read was in flight, so this read is out of date and is
+          // not stored. If the newest stored status is not Unlocked, the cached read-models are
+          // dropped all the same. If it is Unlocked, the engine has just said otherwise and the two
+          // cannot be ordered from here, so the status is read once more, and that second read is
+          // held to the same rule (personal-cfo-7ie.24).
+          if (statusVersion.current !== seen) {
+            if (latestStatus.current?.state !== "Unlocked") {
+              queryClient.clear();
+              return;
+            }
+            continue;
+          }
+          queryClient.clear();
+          applyStatus(result.data);
+          return;
+        }
       } catch {
         // A failed read leaves the screen as it is; the next IPC call reports the real state.
       }
     }
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
-  }, [queryClient]);
+  }, [queryClient, applyStatus]);
 
   const run = useCallback(
     async (call: Promise<VaultResult>): Promise<IpcError | null> => {
       const result = await call;
       if (result.status === "ok") {
-        setStatus(result.data);
+        applyStatus(result.data);
         return null;
       }
       return result.error;
     },
-    [],
+    [applyStatus],
   );
 
   const createVault = useCallback(
@@ -191,10 +228,10 @@ export function VaultProvider({ children }: { children: ReactNode }) {
           console.error("failed to set the base currency", cur.error);
         }
       }
-      setStatus(result.data);
+      applyStatus(result.data);
       return null;
     },
-    [],
+    [applyStatus],
   );
   const unlockVault = useCallback(
     (password: string) => run(commands.unlockVault(password)),
@@ -205,17 +242,46 @@ export function VaultProvider({ children }: { children: ReactNode }) {
     if (result.status !== "ok") return { kind: "error", error: result.error };
     const { unlocked, vault, reason } = result.data;
     if (unlocked && vault) {
-      setStatus(vault);
+      applyStatus(vault);
       return { kind: "unlocked" };
     }
     return { kind: "password", reason: reason ?? "unlock_unavailable" };
-  }, []);
-  const lockVault = useCallback(async () => {
-    const error = await run(commands.lockVault());
-    // No financial read-model data may linger in the cache after lock (ADR 0003).
-    if (error === null) queryClient.clear();
-    return error;
-  }, [run, queryClient]);
+  }, [applyStatus]);
+  // One lock attempt, reported two ways below. It never rejects. A lock that returned ok is as it
+  // always was. A lock that returned an error, or never returned, can still have locked the vault (a
+  // busy checkpoint after the lock, or a host that locked first), so the engine's status is read once
+  // and followed unless something newer was stored meanwhile (personal-cfo-7ie.24).
+  const attemptLock = useCallback(async (): Promise<LockAttempt> => {
+    let result: VaultResult;
+    try {
+      result = await commands.lockVault();
+    } catch {
+      result = { status: "error", error: { Unavailable: "The vault service is unavailable." } };
+    }
+    if (result.status === "ok") {
+      applyStatus(result.data);
+      // No financial read-model data may linger in the cache after lock (ADR 0003).
+      queryClient.clear();
+      const { state } = result.data;
+      return { error: null, outcome: state === "Locked" ? "locked" : state === "Unlocked" ? "open" : "unknown" };
+    }
+    const error = result.error;
+    const seen = statusVersion.current;
+    let read: VaultResult;
+    try {
+      read = await commands.vaultStatus();
+    } catch {
+      return { error, outcome: "unknown" };
+    }
+    if (read.status !== "ok" || statusVersion.current !== seen) return { error, outcome: "unknown" };
+    if (read.data.state === "Unlocked") return { error, outcome: "open" };
+    queryClient.clear();
+    applyStatus(read.data);
+    if (read.data.state === "Locked") return { error: null, outcome: "locked" };
+    return { error, outcome: "unknown" };
+  }, [applyStatus, queryClient]);
+  const lockVault = useCallback(async () => (await attemptLock()).error, [attemptLock]);
+  const lockVaultChecked = useCallback(async () => (await attemptLock()).outcome, [attemptLock]);
   const deleteVault = useCallback(async () => {
     const error = await run(commands.deleteVault());
     if (error === null) {
@@ -311,6 +377,7 @@ export function VaultProvider({ children }: { children: ReactNode }) {
         unlockVault,
         unlockWithTouchId,
         lockVault,
+        lockVaultChecked,
         deleteVault,
         rotateVaultKey,
         restoreVault,
