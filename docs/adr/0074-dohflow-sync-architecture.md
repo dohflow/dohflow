@@ -1758,3 +1758,72 @@ addendum fixes how the mark is carried. It changes no decision above. Nothing he
 7. **No ADR 0073 row.** No command is added, so no disposition is. The confirmation's owner-facing
    dialog is outside this addendum; until a Sync settings surface exists it ships as a command contract
    only.
+
+## Addendum N — The envelope counter is reserved at the seal (2026-12-24, `personal-cfo-elciw`; provisional letter, it settles in merge order)
+
+An engineering correction ruled by planning inside this ADR, as Addenda F and K were: no
+cryptographic rule, no wire byte and no user-visible outcome changes.
+
+**What Decision 8 requires, unchanged.** A device owns a durable `next_counter` for each
+`(key_epoch, device_key_fingerprint, object_type)` context and persists the advance before
+encrypting. An independent witness detects a rolled-back register (`NonceStateLost`). A crash or a
+changed retry burns the counter, and an exact-byte retransmission reuses the saved ciphertext. The
+invariant is the uniqueness of `(derived AEAD key, nonce)`.
+
+**What changes.** `vault-format.md` C.4 had the producer commit the counter advance together with
+the command's op-log row. The producer now reserves the counter when it seals the envelope
+(spec-version 60): the register advance is committed in a transaction of its own, the witness is
+advanced, and only then is the counter used, once.
+
+**Why.**
+
+1. The op-log transaction can never be the only place a counter is reserved. A re-seal after a
+   crash, after a rebase onto a new base, after an application update, under a new epoch or under a
+   new device key needs a counter when no op-log row is being written, and a command taken before
+   the device was armed enters the outbox with its op-log row already committed. One place to
+   reserve is simpler to prove correct than two.
+2. A counter belongs to the context that seals: the key epoch in force and the sealing device's
+   fingerprint. Either can change between the local apply and the push (Decision 9: a restore or a
+   `NonceStateLost` recovery mints a new device key and keeps the outbox), so a counter taken at
+   the apply can belong to a context that never seals.
+3. A local edit needs no counter, so it waits on neither the counter register, the witness's
+   counter entries nor Sync key material, which keeps the offline local path of Decision 12 whole.
+   Reserved at the seal, a witness that cannot be reached stops the seal; it does not refuse or
+   undo a local edit.
+4. The register hands out a counter only after its advance is committed and the witness has
+   recorded it, in that order. An advance that sits inside a larger transaction is not committed
+   yet; if that transaction rolled back after the witness moved, the register would be behind the
+   witness, which is `NonceStateLost` with nothing lost.
+
+**Rules.**
+
+1. A command is sealed only after its op-log row is committed.
+2. A counter is used to encrypt only after the register advance of its context is committed and the
+   witness has recorded the same value, in that order.
+3. The register advance of an envelope is committed when the envelope is sealed, in a transaction
+   of its own under the vault's writer lock. It is never part of the op-log row's transaction, and
+   an unsealed outbox entry holds no counter.
+4. The local apply of a command neither reads nor writes the counter register or the witness's
+   counter entries. A register or witness failure at the reservation stops the seal; it does not
+   refuse or undo the local apply: the command stays applied and stays in the outbox.
+5. The context of the reservation is the sealing context in force at the seal, and the sealed
+   header carries the reserved counter and the nonce domain of that context.
+6. One reservation seals at most one envelope. A failure or a crash after the register advance and
+   before the sealed bytes are persisted burns the counter; the next seal reserves a later one.
+7. The verified bytes are persisted with the outbox entry before the first send. Every later send
+   of that entry sends those bytes and reserves nothing.
+8. Every re-seal is a new reservation under rules 2 to 6.
+
+**Rejected.** Reserving in the op-log transaction: it puts the witness and the sealing context (the
+key epoch and the device fingerprint) on the path of every local edit, it needs a second way to
+obtain a counter for every re-seal anyway, and a counter taken there has to be kept until the
+seal, in memory or in a row, outside the one step in which the register hands a counter out.
+Allowing both: two conforming behaviors, and two sets of tests, for one rule.
+
+**Tests.** The register's own suite is unchanged (a counter is never reissued, a failed commit
+burns nothing, a failed witness advance burns the counter, a rolled-back register is
+`NonceStateLost`). The producer's tests must show: applying commands reserves nothing; the advance
+is committed and the bytes are persisted before the first send; a retry sends the same bytes and
+reserves nothing; a register or witness failure seals and sends nothing and keeps the command; a
+burned counter is never sealed with; a reservation for another context seals nothing; and a source
+scan keeps the envelope and snapshot seals the only places that reserve.

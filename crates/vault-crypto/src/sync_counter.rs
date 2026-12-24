@@ -9,9 +9,9 @@
 //!
 //! # The order, per encryption (W2)
 //!
-//! 1. **Commit the register advance** ([`RegisterStore::commit_advance`]). For an envelope the
-//!    store makes it part of the same transaction as the command's op-log row (C.4 producer rule 1),
-//!    which is the store's business, not this module's.
+//! 1. **Commit the register advance** ([`RegisterStore::commit_advance`]), durable before the call
+//!    returns. For an envelope this happens when it is sealed, in a transaction of its own and
+//!    never in the op-log row's (C.4 "The counter is reserved at the seal").
 //! 2. **Advance the witness** ([`RollbackWitness::advance_counter`]) to the same value.
 //! 3. **Only then** return a [`CounterReservation`], the one value a sealer accepts as a counter.
 //!
@@ -95,9 +95,9 @@ pub struct SavedSealed {
 ///
 /// An implementation must make [`Self::commit_advance`] durable before it returns `Ok`, and must
 /// refuse it with [`RegisterStoreError::Conflict`] unless the persisted value equals `from`
-/// (a compare-and-set, so two writers can never hand out one counter). The SQLite store, which
-/// commits the advance in the same transaction as the op-log row, comes with the first consumer
-/// that has a transaction (the snapshot publish and the command engine).
+/// (a compare-and-set, so two writers can never hand out one counter). The SQLite store is
+/// `db-worker`'s `SqliteRegisterStore`: each advance is a transaction of its own, for a snapshot
+/// and for an envelope alike.
 pub trait RegisterStore {
     /// The persisted `next_counter` of `context`, or `None` if it has no entry.
     ///
