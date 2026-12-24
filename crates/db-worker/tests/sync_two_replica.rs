@@ -20,6 +20,11 @@
 //!   group is chosen again (T5 composes the choice by hand, once);
 //! * K1's "no service call" and K2's "nothing applied", which need a caller to observe;
 //! * installing the rebuilt vault as the live one. A reopened scratch file is not an install.
+//!
+//! The last three tests are different: they call the client interface `db_worker::sync_push`, which
+//! is not implemented and answers `Unavailable`, so they are **expected to fail** until a push
+//! exists. They state the lost-acknowledgement retry with an honest pull, with the accepted
+//! position missing from it, and with another envelope there.
 
 #![allow(dead_code)]
 
@@ -46,9 +51,14 @@ use db_worker::sync_bootstrap::{bootstrap_replica, ReplicaSource};
 use db_worker::sync_enable::{enable_sync, EnableOutcome, EnablingDevice};
 use db_worker::sync_genesis;
 use db_worker::sync_genesis_gap::{fetch_genesis, reconcile_genesis_gap_with, Armed, GenesisProof};
+use db_worker::sync_push::{
+    push_pending, Accepted, Confirmed, LogError, LogService as ClientLog, PulledEntry, PushDevice,
+    PushError,
+};
 use db_worker::{ActorType, DbWorker, Outcome, WriteCommand};
 use log_service::{LogService, Refused};
 use platform_mock::{MockSecretStore, MockWitness};
+use rusqlite::OptionalExtension;
 use snapshot_service::{Credential, FakeSnapshotService};
 use sync_core::envelope::{
     check_envelope, BoundManifest, EnvelopePlaintext, IdempotencyKey, ImmutableMeta, ReceiverError,
@@ -1223,4 +1233,253 @@ fn t6_an_exact_retry_keeps_its_seq_and_the_same_entry_is_not_applied_twice() {
     assert_eq!(causes(scratch.worker(), conflict.from_a).len(), 1);
     drop(scratch);
     assert!(vault_files(&conflict.b) == live, "the live vault changed");
+}
+
+/// One command's committed outbox state, saved bytes and `bound_seq`, or `None` once the entry is
+/// gone.
+type OutboxRow = Option<(String, Option<Vec<u8>>, Option<i64>)>;
+
+fn outbox_row(worker: &DbWorker, command_id: Uuid) -> OutboxRow {
+    worker
+        .read_connection()
+        .unwrap()
+        .query_row(
+            "SELECT state, sealed_container, bound_seq FROM sync_outbox WHERE command_id = ?1",
+            [command_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .unwrap()
+}
+
+/// The committed next counter of every context this key has reserved in.
+fn next_counters(worker: &DbWorker, keys: &DeviceKeys) -> Vec<i64> {
+    let conn = worker.read_connection().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT next_counter FROM sync_counter_register WHERE fingerprint = ?1")
+        .unwrap();
+    stmt.query_map([*keys.public().fingerprint.as_bytes()], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// What had been committed, read on another connection, when a send reached the service.
+struct Sent {
+    base_seq: u64,
+    bytes: Vec<u8>,
+    row: OutboxRow,
+    counters: Vec<i64>,
+}
+
+/// What a pull shows at position 1, where the pushed envelope was accepted.
+enum Tail {
+    /// What the log holds.
+    Honest,
+    /// Nothing.
+    Omitted,
+    /// Another envelope.
+    Replaced(Vec<u8>),
+}
+
+/// The in-memory log behind the client's interface. It can drop the answer to a push **after**
+/// the log has handled it, and can misreport position 1 on a pull.
+struct Wire<'a> {
+    log: &'a mut LogService,
+    worker: &'a DbWorker,
+    keys: &'a DeviceKeys,
+    command_id: Uuid,
+    lose_answer: bool,
+    tail: Tail,
+    sent: Vec<Sent>,
+    /// Whether a push has been answered with an acceptance.
+    answered: bool,
+    /// The outbox row, read on another connection, at the first pull after that answer.
+    row_at_pull: Option<OutboxRow>,
+}
+
+impl ClientLog for Wire<'_> {
+    fn push(&mut self, base_seq: u64, approved: &UploadApproved) -> Result<Accepted, LogError> {
+        self.sent.push(Sent {
+            base_seq,
+            bytes: approved.bytes().to_vec(),
+            row: outbox_row(self.worker, self.command_id),
+            counters: next_counters(self.worker, self.keys),
+        });
+        let answer = self.log.push(base_seq, approved);
+        if self.lose_answer {
+            return Err(LogError::ResponseLost);
+        }
+        self.answered |= answer.is_ok();
+        answer
+            .map(|seq| Accepted {
+                seq,
+                result_ref: None,
+            })
+            .map_err(|refused| match refused {
+                Refused::HeadMismatch { head_seq } => LogError::HeadMismatch { head_seq },
+                Refused::ProtocolFork => LogError::ProtocolFork,
+            })
+    }
+
+    fn pull(&mut self, after_seq: u64) -> Result<Vec<PulledEntry>, LogError> {
+        if self.answered && self.row_at_pull.is_none() {
+            self.row_at_pull = Some(outbox_row(self.worker, self.command_id));
+        }
+        let mut page: Vec<PulledEntry> = self
+            .log
+            .pull(after_seq)
+            .into_iter()
+            .map(|(seq, envelope)| PulledEntry { seq, envelope })
+            .collect();
+        match &self.tail {
+            Tail::Honest => {}
+            Tail::Omitted => page.retain(|entry| entry.seq != 1),
+            Tail::Replaced(other) => {
+                for entry in page.iter_mut().filter(|entry| entry.seq == 1) {
+                    entry.envelope.clone_from(other);
+                }
+            }
+        }
+        Ok(page)
+    }
+}
+
+/// What position 1 shows when the retry pulls it.
+#[derive(Clone, Copy)]
+enum AfterRetry {
+    Honest,
+    Omitted,
+    Replaced,
+}
+
+/// B pushes its rename, the log accepts it and the answer is lost; B reopens and pushes again.
+/// The entry is cleared only if the pulled position 1 holds the saved envelope.
+fn lose_the_answer_then_retry(after_retry: AfterRetry) {
+    let founder = Founder::armed();
+    let enrolled = enroll(&founder);
+    let dek = Arc::new(vault_crypto::generate_dek().unwrap());
+    let (dir, worker) = second_replica_keyed(&founder, &enrolled, &dek);
+    let command_id = rename(&worker, founder.account, "B");
+    let mut log = LogService::new(founder.vault_id(), enrolled.chain_a.clone());
+    let b = sealer(
+        founder.vault_id(),
+        SECOND_DEVICE_ID,
+        &enrolled.enrollment.secrets,
+        &enrolled.chain_b,
+    );
+    let device = PushDevice {
+        device_id: b.device_id,
+        keys: &b.keys,
+        epoch_key: &b.key,
+        tag_secret: &b.secret,
+        chain: b.chain,
+    };
+    // The witness outlives the reopen, as the platform's does.
+    let witness = MockWitness::new();
+
+    let mut wire = Wire {
+        log: &mut log,
+        worker: &worker,
+        keys: &b.keys,
+        command_id,
+        lose_answer: true,
+        tail: Tail::Honest,
+        sent: Vec::new(),
+        answered: false,
+        row_at_pull: None,
+    };
+    assert_eq!(
+        push_pending(&worker, &mut wire, &device, &witness),
+        Err(PushError::Log(LogError::ResponseLost))
+    );
+    assert_eq!(wire.sent.len(), 1);
+    let first = wire.sent.remove(0);
+    let approved = Some(("Approved".to_owned(), Some(first.bytes.clone()), None));
+    assert_eq!(first.base_seq, 0);
+    assert_eq!(first.row, approved, "committed before the first send");
+    assert_eq!(first.counters, [1], "reserved before the first send");
+    assert_eq!(outbox_row(&worker, command_id), approved);
+    assert_eq!(log.head_seq(), 1, "the service had accepted it");
+
+    drop(worker);
+    let path = dir.path().join("b.vault");
+    let worker = DbWorker::open_with_raw_key(&path, copy_dek(&dek)).unwrap();
+    assert_eq!(outbox_row(&worker, command_id), approved);
+
+    let (tail, expected) = match after_retry {
+        AfterRetry::Honest => (Tail::Honest, Ok(vec![Confirmed { command_id, seq: 1 }])),
+        AfterRetry::Omitted => (
+            Tail::Omitted,
+            Err(PushError::LostWrite { command_id, seq: 1 }),
+        ),
+        AfterRetry::Replaced => {
+            // A's rename, properly sealed for the same position: valid, but not B's.
+            rename(&founder.worker, founder.account, "A");
+            let a = sealer(
+                founder.vault_id(),
+                FOUNDER.device_id,
+                &founder.secrets,
+                &enrolled.chain_a,
+            );
+            let other = a.approve(&founder.worker, &only_local(&founder.worker), 0);
+            (
+                Tail::Replaced(other.bytes().to_vec()),
+                Err(PushError::Fork { command_id, seq: 1 }),
+            )
+        }
+    };
+    let bound = Some(("Bound".to_owned(), Some(first.bytes.clone()), Some(1)));
+    let left = match after_retry {
+        AfterRetry::Honest => None,
+        AfterRetry::Omitted | AfterRetry::Replaced => bound.clone(),
+    };
+
+    let mut wire = Wire {
+        log: &mut log,
+        worker: &worker,
+        keys: &b.keys,
+        command_id,
+        lose_answer: false,
+        tail,
+        sent: Vec::new(),
+        answered: false,
+        row_at_pull: None,
+    };
+    assert_eq!(
+        push_pending(&worker, &mut wire, &device, &witness),
+        expected
+    );
+    assert_eq!(wire.sent.len(), 1);
+    assert_eq!(wire.sent[0].base_seq, 0);
+    assert!(wire.sent[0].bytes == first.bytes, "the retry sealed again");
+    assert_eq!(wire.sent[0].counters, [1], "the retry reserved again");
+    assert_eq!(
+        wire.row_at_pull,
+        Some(bound),
+        "Bound and committed when the accepted position is pulled"
+    );
+    assert_eq!(log.head_seq(), 1, "one append");
+    assert_eq!(next_counters(&worker, &b.keys), [1]);
+    assert_eq!(outbox_row(&worker, command_id), left);
+
+    drop(worker);
+    let worker = DbWorker::open_with_raw_key(&path, copy_dek(&dek)).unwrap();
+    assert_eq!(outbox_row(&worker, command_id), left);
+    assert_eq!(account_name(&worker, founder.account), "B");
+}
+
+#[test]
+fn a_push_whose_answer_is_lost_is_retried_after_reopen_and_cleared_only_once_pulled() {
+    lose_the_answer_then_retry(AfterRetry::Honest);
+}
+
+#[test]
+fn a_bound_command_missing_from_the_pulled_log_is_kept_as_a_lost_write() {
+    lose_the_answer_then_retry(AfterRetry::Omitted);
+}
+
+#[test]
+fn a_different_envelope_at_the_bound_position_is_a_fork_and_keeps_the_command() {
+    lose_the_answer_then_retry(AfterRetry::Replaced);
 }
