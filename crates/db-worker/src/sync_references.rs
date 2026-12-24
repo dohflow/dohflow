@@ -29,6 +29,13 @@ pub fn closure_references(command: &WriteCommand) -> Vec<PayloadRef> {
         WriteCommand::ClaimImportAnyway {
             source_record_id, ..
         } => vec![PayloadRef::Record(*source_record_id.as_uuid().as_bytes())],
+        // The attachment's bytes are an artifact the receiver must hold before `apply` (it creates the
+        // row from the staging the materializer wrote for it): the delta carries the artifact ahead of
+        // the Create. A link or an unlink names the class-1 row the Create made, not the artifact.
+        WriteCommand::CreateAttachment { attachment_id, .. } => {
+            vec![PayloadRef::Attachment(*attachment_id.as_uuid().as_bytes())]
+        }
+        WriteCommand::LinkAttachment { .. } | WriteCommand::UnlinkAttachment { .. } => Vec::new(),
         // The local import path. It creates and updates class-1b rows of this device (`write_set`
         // `none` in `table_columns.toml`): a batch travels as an artifact when a commit first
         // references it, never as the payload of these commands, so none names an existing artifact.

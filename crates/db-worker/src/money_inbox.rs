@@ -24,7 +24,11 @@
 //! **Soft actions (ADR 0014 §7 / personal-cfo-3d3).** Snooze and dismiss don't change
 //! canonical state, so they're recorded in `change_journal_entries` and re-applied to
 //! the regenerated items by [`apply_change_journal`] on every rebuild — the user's
-//! triage state survives. The snooze *expiry* is evaluated at read time
+//! triage state survives. The journal is **class 3** (device-local, personal-cfo-5ymg8.6): the
+//! only stored item kind is the staging-backed imported one, whose id is a staged row's, so no
+//! other device has the item and a replicated snooze would hide nothing there. The soft actions
+//! are worker methods ([`crate::DbWorker::snooze_inbox_item`], `dismiss_inbox_item`), not
+//! commands; the retired command variants still replay, and write the same journal row. The snooze *expiry* is evaluated at read time
 //! ([`crate::DbWorker::money_inbox_list`]) so this rebuild stays clock-independent.
 //!
 //! **Time-derived kinds** (stale balances, personal-cfo-r52x) are *not* generated here
@@ -164,6 +168,16 @@ pub(crate) fn record_dismiss(
         &format!("{{\"reason\":{}}}", json_str(reason)),
         at,
     )
+}
+
+/// Whether the read model stores an item with this id (device-local state: the staging-backed
+/// imported item is the only stored kind).
+pub(crate) fn item_is_stored(conn: &Connection, item_id: Uuid) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM money_inbox_read_model WHERE item_id = ?1)",
+        params![item_id],
+        |r| r.get(0),
+    )?)
 }
 
 /// Re-apply soft-action state to the just-regenerated items: the latest dismiss
@@ -452,8 +466,17 @@ const PRIORITY_RESTORE_QUESTION: i64 = 15;
 /// resolution is intrinsic (the question drops out once nothing is left to tell this device). The payload carries the machine state only (`pending`,
 /// `importing_here`, `being_imported_elsewhere`, `answered`); every user-visible string belongs to the
 /// design route (S3c part 3).
+///
+/// A **pending** question also carries a read-only preview (S3c part 3a): `restore_preview` on the
+/// item, `import_preview` on each held batch, and `uploaded_at` on every held batch. A preview is
+/// `verified` (exact, and a zero is a known zero) or `unavailable` (computed, not verified, and no
+/// number or account is given), and the key is absent when nothing was computed. Everything is read
+/// inside one deferred read transaction on the connection given, which is dropped without commit, so
+/// the item, its previews and its account facts come from one snapshot, and nothing is written.
 pub(crate) fn restore_question_items(conn: &Connection) -> Result<Vec<MoneyInboxItem>, DbError> {
     use crate::file_import::{RestoreOutcome, RestoreQuestionState};
+    let snapshot = conn.unchecked_transaction()?;
+    let conn: &Connection = &snapshot;
     let mut out = Vec::new();
     for question in crate::file_import::restore_questions_on(conn)? {
         let (state, outcome, claimed, own_lost) = match question.state {
@@ -479,25 +502,50 @@ pub(crate) fn restore_question_items(conn: &Connection) -> Result<Vec<MoneyInbox
                 own_answer_lost,
             ),
         };
+        let pending = matches!(question.state, RestoreQuestionState::Pending);
         let mut held = Vec::new();
         for batch in &question.held_batches {
-            let (name, staged): (Option<String>, i64) = conn.query_row(
+            let (name, staged, uploaded_at): (Option<String>, i64, String) = conn.query_row(
                 "SELECT sb.source_name,
                         (SELECT COUNT(*) FROM staged_transactions st
                            JOIN source_records sr ON sr.id = st.source_record_id
-                          WHERE sr.source_batch_id = sb.id AND st.commit_status = 'staged')
+                          WHERE sr.source_batch_id = sb.id AND st.commit_status = 'staged'),
+                        sb.created_at
                    FROM source_batches sb WHERE sb.id = ?1",
                 [batch],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
+            let import_preview = if pending {
+                format!(
+                    ",\"import_preview\":{}",
+                    import_preview_json(crate::staged_import::held_import_preview_on(
+                        conn, *batch, staged
+                    )?)
+                )
+            } else {
+                String::new()
+            };
             held.push(format!(
-                "{{\"batch_id\":{},\"source_name\":{},\"held_rows\":{staged}}}",
+                "{{\"batch_id\":{},\"source_name\":{},\"held_rows\":{staged},\"uploaded_at\":{}{import_preview}}}",
                 json_str(&batch.to_string()),
                 json_opt(name.as_deref()),
+                json_str(&uploaded_at),
             ));
         }
+        let restore_preview = if pending {
+            format!(
+                ",\"restore_preview\":{}",
+                restore_preview_json(crate::file_import::restore_preview_on(
+                    conn,
+                    &question.file_fingerprint,
+                    question.voided_rows,
+                )?)
+            )
+        } else {
+            String::new()
+        };
         let payload = format!(
-            "{{\"question_id\":{},\"generation\":{},\"file_name\":{},\"voided_rows\":{},\"state\":{},\"outcome\":{},\"claimed_batch_id\":{},\"own_answer_lost\":{},\"held_batches\":[{}]}}",
+            "{{\"question_id\":{},\"generation\":{},\"file_name\":{},\"voided_rows\":{},\"state\":{},\"outcome\":{},\"claimed_batch_id\":{},\"own_answer_lost\":{},\"held_batches\":[{}]{restore_preview}}}",
             json_str(&question.question_id.to_string()),
             question.generation,
             json_opt(question.file_name.as_deref()),
@@ -522,6 +570,76 @@ pub(crate) fn restore_question_items(conn: &Connection) -> Result<Vec<MoneyInbox
         });
     }
     Ok(out)
+}
+
+/// The preview's accounts as JSON: each target carries the account as it is now, the rows, and the
+/// other accounts that share its name.
+fn preview_targets_json(targets: &[crate::file_import::PreviewTarget]) -> String {
+    let listed: Vec<String> = targets
+        .iter()
+        .map(|target| {
+            let same_name: Vec<String> = target
+                .same_name_accounts
+                .iter()
+                .map(|other| {
+                    format!(
+                        "{{\"account_id\":{},\"account_subtype\":{},\"account_cashflow_role\":{},\"account_active\":{}}}",
+                        json_str(&other.account_id.to_string()),
+                        json_opt(other.account_subtype.as_deref()),
+                        json_str(&other.account_cashflow_role),
+                        other.account_active,
+                    )
+                })
+                .collect();
+            format!(
+                "{{\"account_id\":{},\"account_name\":{},\"account_subtype\":{},\"account_cashflow_role\":{},\"account_active\":{},\"rows\":{},\"same_name_accounts\":[{}]}}",
+                json_str(&target.account.account_id.to_string()),
+                json_str(&target.account.account_name),
+                json_opt(target.account.account_subtype.as_deref()),
+                json_str(&target.account.account_cashflow_role),
+                target.account.account_active,
+                target.rows,
+                same_name.join(","),
+            )
+        })
+        .collect();
+    listed.join(",")
+}
+
+/// The restore preview of a pending question: `verified` with its rows and targets, or
+/// `unavailable` with a machine reason and neither.
+fn restore_preview_json(preview: crate::file_import::RestorePreview) -> String {
+    use crate::file_import::RestorePreview;
+    match preview {
+        RestorePreview::Unavailable { reason } => format!(
+            "{{\"status\":\"unavailable\",\"reason\":{},\"rows\":null,\"targets\":null}}",
+            json_str(reason)
+        ),
+        RestorePreview::Verified { rows, targets } => format!(
+            "{{\"status\":\"verified\",\"reason\":null,\"rows\":{rows},\"targets\":[{}]}}",
+            preview_targets_json(&targets)
+        ),
+    }
+}
+
+/// The import preview of a held batch of a pending question: `verified` (a zero is a known zero) or
+/// `unavailable`, like [`restore_preview_json`].
+fn import_preview_json(preview: crate::staged_import::ImportPreview) -> String {
+    use crate::staged_import::ImportPreview;
+    match preview {
+        ImportPreview::Unavailable { reason } => format!(
+            "{{\"status\":\"unavailable\",\"reason\":{},\"rows\":null,\"not_imported_rows\":null,\"targets\":null}}",
+            json_str(reason)
+        ),
+        ImportPreview::Verified {
+            rows,
+            not_imported_rows,
+            targets,
+        } => format!(
+            "{{\"status\":\"verified\",\"reason\":null,\"rows\":{rows},\"not_imported_rows\":{not_imported_rows},\"targets\":[{}]}}",
+            preview_targets_json(&targets)
+        ),
+    }
 }
 
 /// The freshness threshold (days) for an account role: liquid cash should be

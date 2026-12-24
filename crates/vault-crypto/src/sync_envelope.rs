@@ -123,6 +123,14 @@ impl EpochKey {
     pub const fn key_epoch(&self) -> u64 {
         self.key_epoch
     }
+
+    /// The key's commitment, the `key_commitment_ke` of its epoch record. A public value: it names
+    /// which attempt's key this is without revealing it, so a device-local table can key an
+    /// attempt's rows by it (`personal-cfo-1cltt.6`).
+    #[must_use]
+    pub fn commitment(&self) -> [u8; 32] {
+        epoch_key_commitment(&self.bytes)
+    }
 }
 
 impl core::fmt::Debug for EpochKey {

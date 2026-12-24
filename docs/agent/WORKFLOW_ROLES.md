@@ -18,26 +18,41 @@ observation rather than defending the initial design.
 
 Each runs in its own worktree.
 
-**The parallel-lane model** (owner decision `personal-cfo-915.9`, 2026-10-18,
-replacing the pilot's "one implementation agent at a time"). Work is organized in
-durable **lanes**. Each lane has its own implementation, escalation and review
-sessions, suffixed with the lane's letter (`02a`/`03a`/`04a`, `02b`/`03b`/`04b`,
-and so on); the table above names the roles without a suffix.
+**Scheduling by capacity** (owner decision `personal-cfo-0rein.17`, 2026-12-18,
+replacing the parallel-lane model of `personal-cfo-915.9`). Work is not organized
+in standing lanes. Each piece of work is a task on the task board, assigned to one
+role at a time, and it starts when the machine has room for it (see "Usage and
+hardware constraints"), not when a lane of its own is free. The roles in the table
+above keep their names and their separation. No change needs a lane letter, and no
+lane, set of sessions or disk budget is held in advance for a track of work.
 
-| Lane | Work | Sessions |
-|---|---|---|
-| a | the Sync engine (the priority lane) | `02a`, `03a`, `04a` |
-| b | the iPhone app | `02b`, `03b`, `04b` |
-| c | the Sync substrate: accounts, billing, storage, the ops floor, the public Sync protocol | `02c`, `03c`, `04c` |
+**Historical names.** From 2026-10-18 to 2026-12-18 the same roles ran as durable
+**lanes**. Each lane had its own implementation, escalation and review sessions,
+suffixed with the lane's letter: `02a`/`03a`/`04a` for lane a (the Sync engine),
+`02b`/`03b`/`04b` for lane b (the iPhone app), `02c`/`03c`/`04c` for lane c (the
+Sync substrate), and the next letter for a further lane. Those names remain in
+older beads, pull-request comments, checkout names and scratch paths. They say who
+did past work, and they assign nothing now. Three things in this file still use
+the old names and are read as follows:
 
-A further lane adds the next letter. Three sessions stay single and shared by every
-lane: `00-overseer` (routing, notifications, build-machine hygiene),
-`01-planning` (plans, beads, and the docket) and `05-decisions` (owner decisions).
+- `00-overseer` (routing, notifications, build-machine hygiene), `01-planning`
+  (plans, beads, and the docket) and `05-decisions` (owner decisions) are the
+  single roles they always were.
+- In the scratch layout `<lane>/<purpose>/<worktree>` ("Build-machine hygiene"),
+  the first folder is any short name for the role or task. The tool does not
+  interpret it.
+- Where the hygiene rules say "lane worktree", they mean a standing implementation
+  checkout, as they did when they were written. A per-change worktree under the
+  scratch root is scratch, under the two tiers. Neither permission changes here.
 
-- **One owner per bead at a time** (`AGENTS.md` section 16, rule 1) still holds. Two
-  lanes never edit the same bead or the same file at once.
-- **Each lane records its file-ownership split** on its milestone beads: which
-  crates, directories and docs it owns.
+The rules that held across lanes hold across tasks:
+
+- **One owner per bead at a time** (`AGENTS.md` section 16, rule 1) still holds.
+  Each active change has one named owner and its own isolated worktree. Two tasks
+  never edit the same bead or the same file at once.
+- **Each change records its file scope** on its bead or its plan: which crates,
+  directories and docs it may edit. The per-lane splits on older milestone beads
+  are history.
 - **Shared hotspots are coordinated by `01-planning`.** Ask before editing a
   migration number, a shared frontend file, `Cargo.lock`, `pnpm-lock.yaml`, a
   shared CI workflow (`ci.yml`), or a shared policy document such as this one.
@@ -53,10 +68,13 @@ lane: `00-overseer` (routing, notifications, build-machine hygiene),
   place, with no bump. The test says which case applies. Ask `01-planning` before touching either
   file, and whichever pull request merges second re-runs the pin after rebasing (two bumps in
   flight take consecutive numbers in merge order).
-- **The two cargo-heavy jobs limit is unchanged and is across all lanes** (see
-  "Usage and hardware constraints").
-- **A lane's review session reviews that lane's pull requests.** The review gate,
-  the SHA binding and the no-self-merge rule are the same in every lane.
+- **One heavy local build at a time, across all DohFlow work** (see "Usage and
+  hardware constraints").
+- **A review session other than the change's implementer reviews its pull
+  request.** The review gate, the SHA binding and the no-self-merge rule are
+  unchanged.
+- **Sync engine work keeps its priority.** It wins contention for a review or for
+  the owner's time, as it did as the priority lane.
 
 Role permissions come from `.claude/role-settings/*.json`, merged by hand into
 each worktree's `.claude/settings.local.json`. They are **tool-level guardrails,
@@ -162,7 +180,8 @@ have no merge queue, so the cross-check still applies there:**
   rebase on the other, and remove the `merge-ready` label from the one that must
   change.
 - This is the reviewer's job, not the implementer's, and it costs one extra build
-  per concurrent pair, so it counts toward the two-cargo-heavy-jobs limit.
+  per concurrent pair, each of them a heavy local build ("Usage and hardware
+  constraints").
 
 This rule ends for a repository when a merge queue is enabled in its `main` ruleset;
 delete the repository from the list above then.
@@ -194,7 +213,8 @@ A pull request that has a `PASS` (`APPROVED_TO_MERGE`) verdict at an exact SHA a
 now needs the owner's merge must be unmistakable. The procedure
 (`personal-cfo-0rein.5`):
 
-1. **The lane's review session applies the `merge-ready` label** when it posts the
+1. **The review session that gives the verdict applies the `merge-ready` label**
+   when it posts the
    verdict, after re-checking that the head still equals the reviewed SHA. **It applies
    the label only to the exact head it reviewed**, because the Review gate (item 6) turns
    the label into a merge condition. On any other verdict it makes sure the label is
@@ -204,8 +224,8 @@ now needs the owner's merge must be unmistakable. The procedure
    `pull_request` `synchronize` event, so a label cannot outlive the SHA it
    approved. It cannot do so for a pull request from a fork (read-only token); for
    those, check the head against the verdict before merging.
-3. **`00-overseer` sends the owner a push notification** naming the pull request,
-   its SHA and its lane, when a pull request becomes merge-ready.
+3. **`00-overseer` sends the owner a push notification** naming the pull request
+   and its SHA, when a pull request becomes merge-ready.
 4. **`05-decisions` lists the merge-ready pull requests first** in every ledger
    presentation to the owner:
    ```bash
@@ -331,16 +351,69 @@ technically possible.
 
 Since 2026-10-11, the working and build machine is a Mac Mini (Apple M5 Pro,
 15 cores: 5 performance + 10 efficiency, 64 GB). It replaced an 8 GB M3 MacBook,
-whose one-build-at-a-time limit no longer applies. A clean aarch64 release
+whose one-build-at-a-time limit came from its memory. A clean aarch64 release
 build of the desktop app takes about a minute on the Mac Mini.
 
-**At most two cargo-heavy jobs at once across sessions.** Cargo-heavy means
-`cargo test --workspace`, the desktop `cargo test`, `cargo clippy` over a full
-graph, or a Tauri/release build. Each one already uses every core. Each
-worktree has its own `target/`, so two jobs don't block each other on cargo's
-lock, but a third mostly queues for CPU. Frontend builds and tests don't count
-towards the two. All four sessions may be open, and they may generate at the
-same time.
+**One heavy local build at a time, across all DohFlow work** (owner decision
+`personal-cfo-0rein.17`, 2026-12-18; from 2026-10-11 until then the limit was two
+cargo-heavy jobs). Heavy means `cargo test --workspace`, the desktop `cargo test`,
+`cargo clippy` over a full graph, a Tauri or release build (an iOS or Simulator
+build included), or any other job that compiles a full Rust graph, together with
+every process it starts. Each one already uses every core and writes gigabytes of
+build output, and a full disk blocks builds and releases ("Build-machine
+hygiene"). Frontend builds and tests are not heavy. Hosted CI is not local and
+does not count. Planning, design, reading for a review and other read-only or
+light work run alongside a heavy build, as long as each change has its own
+worktree and no two edit the same files.
+
+**Admission.** Before a heavy build starts, the session that owns the change
+records on its task:
+
+1. the volume the build writes to;
+2. the free space on that volume, measured then with `df -k`: what is free, not
+   the size of the disk;
+3. the measured peak of a comparable build: the most space the same kind of
+   build was observed to take on that volume while it ran on this machine, with
+   the date and where it was recorded. An estimate is not a measurement, and
+   neither is a reading taken only after a build has ended;
+4. the reserve that must stay free beyond that peak, as a number with its reason;
+5. that no other heavy build is admitted or running: no other task carries an
+   admission that has not reported its end, and no cargo, rustc or xcodebuild
+   process is running that this session did not start;
+6. the owning session (one, named) and the worktree.
+
+The build is admitted only when the free space is at least the peak plus the
+reserve and item 5 holds. If the volume has less than 15% free, or the peak would
+take it below 15% (the line the hygiene report flags), the record also needs the
+owner's approval before the build starts. The session repeats items 2 and 5
+immediately before starting, because free space on this machine moves by
+gigabytes with no build running. If any input is unknown, out of date or not
+enough, the build does not start: the task is held and says which input failed. A
+kind of build with no measured comparison is held until the owner approves a
+first measured run.
+
+A build that writes to more than one volume records items 1 to 4 for each of
+them, and the test above applies to each. The reserve covers what the readings
+behind the peak could have missed, as well as the machine's drift, so its
+reason says how that peak was observed. A comparison whose peak was not
+observed while the build ran, or was read too seldom to support a reserve, is
+not a measured comparison: a build that relies on it is held like one that has
+none.
+
+Nothing reserves the slot mechanically. The record and the check at the start
+are the whole protection, so the routing role (`00-overseer`) admits heavy builds
+one at a time and does not release a second task that needs one while the first
+has not reported its end. When the build ends, its session says so on the task
+and records the peak it observed on each volume the build wrote to: the free
+space at the start, the lowest free space it read while the build ran (`df -k`
+on that volume), and how often it read. That observed peak is the measured
+comparison for the next build of that kind. The free space after the build and
+the size of its build output are recorded too, as context only: a build can
+take more space while it runs than it leaves behind, so they are not evidence
+of a peak. A record with no observed peak, or with too few readings to support
+a reserve, leaves that kind of build without a measured comparison. If a
+session stops without reporting, the routing role records the end once it has
+checked that the task's run is over and no such process remains.
 
 The desktop suite has one known parallel-test race
 (`connector_spans_carry_the_adapter_and_never_the_token`, `personal-cfo-56w.5`),
@@ -453,6 +526,39 @@ gone and still pass. So:
   scratch root appear as a size and are never opened. It is read-only, and costs
   one `du` walk per session folder plus the `git` and `gh` calls per checkout
   (`--no-pr` skips `gh`).
+- The project checkouts report (`personal-cfo-0rein.15`, report only). The report
+  also lists the DohFlow checkouts that sit beside the repository: each directory
+  directly inside the projects root (`--projects-root DIR`; the default is the
+  parent directory of the repository's main worktree, the folder that holds the
+  standing role checkouts) that is named `dohflow` or `dohflow-<something>`, is the
+  top of a git checkout, and has an `origin` at `github.com/dohflow/`. All three
+  must hold. A directory with that name that fails a check is listed by name with
+  the reason, and every other directory is only counted; neither is opened or
+  measured. For each verified checkout the report shows the origin repository,
+  the branch or HEAD, uncommitted changes, commits that exist on no remote,
+  whether a cargo/rustc process is running in it, and each cargo-shaped `target/`
+  directory with its size: those with `CACHEDIR.TAG`, and those without it that
+  hold `.rustc_info.json`, marked as untagged. A checkout nested inside one (a
+  submodule, a worktree) is counted and not opened, as far down as this section
+  walks (four levels): the section reads nothing inside it, and its `git status`
+  call leaves out that directory and every submodule entry of the checkout. The
+  uncommitted changes shown are therefore those of the checkout's own files.
+  Where something left out could hide a change and the own files show none, the
+  row does not say `clean`; it says
+  `no own changes; nested checkouts not compared` (`dirty` is `null` in `--json`).
+  A nested checkout that its parent ignores and tracks nothing in hides nothing,
+  because `git status` never looks at it. The worktree and scratch reports above
+  keep their plain `git status`; this rule does not cover them. The section ends
+  with one total in which each physical target directory is counted once across
+  the registered worktrees, both scratch roots and the project checkouts
+  (`--json`: `projects` and `cargo_targets_unique`). **It is a size list and
+  nothing more.** A size there is not space a clean would return, and nothing
+  there is marked eligible, safe or over a cap. `--clean`, `--clean --scratch`
+  and `--cap-check` never use the projects root or this list, and never treat an
+  untagged directory as a cargo target, so what they and the role rules below
+  allow is exactly what they allowed before. It costs one `du` per target
+  directory not already measured and a few `git` calls per checkout, and makes
+  no `gh` call.
 - `scripts/dev-hygiene.sh --clean [--idle-days N] [--yes]` shows its plan and asks
   for confirmation (`--yes` skips the question). It does exactly two things:
   `cargo clean` in worktrees idle for at least N days (default 3) that have no
@@ -524,6 +630,31 @@ change the default in the script and here together.
   `scripts/dev-hygiene.sh --verify-tree <path>` first, and run the gates only if
   it exits 0. A tree it refuses is recreated from the PR head, never
   repaired in place and never pruned by an agent.
+
+- **Everyone, at closeout** (owner requirement, 2026-12-18,
+  `personal-cfo-0rein.17`). Retiring a worktree is a required step of finishing
+  the work that used it, not a periodic sweep. Before a session reports its work
+  finished, it lists every worktree it used, the cargo target directories it
+  generated there and its local branch. For each one it either retires it under
+  the rules below, or records why it cannot yet and the next point at which it
+  is checked again (for example "pull request open: check again when it merges
+  or closes"); an item left open stays open on the task for the routing role to
+  bring back then. **This step adds no permission.** What may be cleaned is only
+  what the rules below and the two tiers already allow: your own, clean and
+  pushed, with its pull request in the state that rule requires (merged for a
+  per-bead worktree and its local branch; merged or closed for scratch), shown
+  by the live pull request and remote ref at that moment and never by memory or
+  a branch name; ignored files checked first (`git status --short --ignored`);
+  no cargo/rustc process running in it; and nobody else's. After a merge, an
+  eligible per-bead worktree and its local branch are retired, not kept by
+  default. A long-lived shared checkout, the worktree of a pull request that is
+  open or whose state is unknown, uncommitted or unpushed work, a branch on
+  `origin`, a backup and a snapshot are never retired by this step. Cleanup that
+  the rules give to another session or to the owner is reported to the routing
+  role, not done. When free space is under 15%, the overseer still asks the
+  owner before any `--clean`. The session records the free space before and
+  after (`df -k` on the same volume); a difference within the machine's normal
+  drift is not evidence that space returned.
 
 - **Implementation.** Any probe worktree you made in session scratch gets the
   Tier 1 treatment below once its PR is merged or closed. After a PR merges,
@@ -684,3 +815,13 @@ without improving quality. Use these to simplify or strengthen the workflow.
   (the Sync engine lane wins ties); whether per-lane review keeps findings per
   PR where they were; whether the `merge-ready` label is ever stale or missing;
   and the cargo-heavy limit across lanes.
+- **2026-12-18 — scheduling by capacity adopted** (`personal-cfo-0rein.17`, owner
+  decision). It supersedes the lane model in the entry above
+  (`personal-cfo-915.9`) and the disk gate for opening a fourth lane
+  (`personal-cfo-0rein.14`); both stay as history. Standing lanes and disk
+  budgets held for them are replaced by tasks admitted against measured free
+  space, one heavy local build at a time, and worktree retirement becomes a
+  required closeout step. Watch: whether the admission record is written before
+  every heavy build; holds caused by a missing measured comparison; two heavy
+  builds found running together (nothing prevents it mechanically); worktrees
+  left unretired at closeout; and the free space at each admission.

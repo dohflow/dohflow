@@ -1072,6 +1072,11 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
             "genesis_snapshot_id",
             vault_crypto::sync_snapshot_flow::genesis_snapshot_id(&[0x5a; 32]).to_vec(),
         ),
+        // The id of the snapshot that starts a key-changing epoch (C.8) for a fixed epoch record id.
+        (
+            "key_changing_snapshot_id",
+            vault_crypto::sync_snapshot_flow::key_changing_snapshot_id(&[0x5a; 32]).to_vec(),
+        ),
         ("artifact_manifest_commitment", man_commit.to_vec()),
         // The sample delta's binding commitment: the hashes 0x31 and 0x32 repeated, in id order.
         ("artifact_binding_commitment", bind_commit.to_vec()),

@@ -49,9 +49,15 @@ pub(crate) enum Class3Effect {
     /// token-removed audit row.
     ScrubDeletedConnection,
     /// The apply arm touches device-local import staging through a helper. The staged rows are
-    /// device-local, so a pulled command from another device cannot name one of them; routing the
-    /// staging effect is personal-cfo-5ymg8.6's.
+    /// device-local, so a pulled command from another device cannot name one of them. Both commands
+    /// that do so are retired and nothing produces them (ADR 0073 Addenda L and O).
     DeferredStaging,
+    /// A `CreateAttachment` consumed this device's staging for the attachment (the peer's
+    /// `sync_artifacts` fields, or an `attachment_staging` row). The overlay put the live vault's
+    /// staging back over what the scratch vault's apply left, so the same settlement runs again:
+    /// kept as an applied `attachment_staging` row on an armed vault, deleted otherwise, and the
+    /// peer's staging cleared (`apply::attachment_cmds::settle_after_overlay`).
+    ConsumeAttachmentStaging,
 }
 
 /// The class-3 effect of `cmd`. No wildcard arm: a new [`WriteCommand`] must be classified here.
@@ -60,6 +66,10 @@ pub(crate) enum Class3Effect {
 pub(crate) const fn effect_of(cmd: &WriteCommand) -> Class3Effect {
     use WriteCommand as W;
     match cmd {
+        W::CreateAttachment { .. } => Class3Effect::ConsumeAttachmentStaging,
+        // A link or an unlink writes class-1 rows only; the blob file an unlink may free is reclaimed
+        // by the sweep, never by a pulled command.
+        W::LinkAttachment { .. } | W::UnlinkAttachment { .. } => Class3Effect::None,
         W::SetConnectorLinkAccount { .. } => Class3Effect::ClearLinkCursor,
         W::DeleteConnectorConnection { .. } => Class3Effect::ScrubDeletedConnection,
         W::SetHouseholdTimezone { .. }
@@ -69,7 +79,11 @@ pub(crate) const fn effect_of(cmd: &WriteCommand) -> Class3Effect {
         | W::ConfirmRestore { .. }
         | W::DismissRestore { .. }
         | W::ClaimImportAnyway { .. }
-        | W::RepointImportIdentities { .. } => Class3Effect::SurvivesOverlay,
+        | W::RepointImportIdentities { .. }
+        // Retired (personal-cfo-5ymg8.6): a replay of one writes a `change_journal_entries` row, which
+        // is class 3 now and keyed by the command; the overlay carries the live copy of it.
+        | W::SnoozeInboxItem { .. }
+        | W::DismissInboxItem { .. } => Class3Effect::SurvivesOverlay,
         W::CommitStaged { .. } | W::SkipStaged { .. } => Class3Effect::DeferredStaging,
         W::CreateAccount { .. }
         | W::UpdateAccount { .. }
@@ -99,8 +113,6 @@ pub(crate) const fn effect_of(cmd: &WriteCommand) -> Class3Effect {
         | W::CreateSourceBatch { .. }
         | W::AttachSourceRecord { .. }
         | W::UpdateBatchState { .. }
-        | W::SnoozeInboxItem { .. }
-        | W::DismissInboxItem { .. }
         | W::DismissRecurringSuggestion { .. }
         | W::CreateCategory { .. }
         | W::UpdateCategory { .. }
@@ -252,6 +264,20 @@ impl Scratch<'_> {
                         if is_tombstoned(&tx, id)? {
                             remove_local_connection_state(&tx, &pulled.meta, id)?;
                             report.connections_scrubbed += 1;
+                        }
+                    }
+                    Class3Effect::ConsumeAttachmentStaging => {
+                        let WriteCommand::CreateAttachment { attachment_id, .. } = &pulled.cmd
+                        else {
+                            continue;
+                        };
+                        // A Create that did not take effect on the scratch vault (a refusal the
+                        // rebase handles elsewhere) has nothing to settle.
+                        if crate::attachments::row_exists(&tx, *attachment_id)? {
+                            crate::apply::attachment_cmds::settle_after_overlay(
+                                &tx,
+                                *attachment_id,
+                            )?;
                         }
                     }
                     Class3Effect::None

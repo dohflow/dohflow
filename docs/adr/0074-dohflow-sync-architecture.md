@@ -418,7 +418,8 @@ device-local bookkeeping, and `SkipStaged` is a plain worker method. The transac
 section (`personal-cfo-0g528.3`) takes the same payload field for connector rows. A *committed*
 `dedupe_decisions` row is written by the command and names no staged id; a *flagged* one still names the
 staging row, so it stays a device-local write until `personal-cfo-5ymg8.6` makes the decision a command
-(ADR 0073 Addendum L).
+(ADR 0073 Addendum L). *(Settled by Addendum K below: the flagged decision became two class-3 columns on the
+staged row in Addendum J, and `5ymg8.6` decided the skip is no command.)*
 
 Class 1 covers user-facing canonical intent; class 1b covers artifact bytes;
 class 2 is rebuilt; class 3 includes connector credentials, refresh
@@ -1660,3 +1661,100 @@ addendum fixes how the mark is carried. It changes no decision above. Nothing he
 - `personal-cfo-g3m.23` (the `check_envelope` conformance vectors)
 - `personal-cfo-g3m.24` and `personal-cfo-915.19` (Addendum D and the owner decision behind it)
 - `personal-cfo-32fmp.3` (Addendum G: the system-account map is class 1, seeds at creation only)
+
+## Addendum K — Two table-class corrections and the dedupe decision (2026-12-05, `personal-cfo-5ymg8.6`, slice A)
+
+Engineering corrections of the same kind as Addendum F, ruled by planning inside this ADR and ADR 0073: no
+product behavior and no user-visible outcome changes.
+
+**`manual_entry_links` is class 2.** It was class 4 ("routed to class 1 by Decision 5"). Its one writer,
+`manual_entry::rebuild_links`, deletes every row and re-derives the links from the active manual entries
+(class-1 assumption events) and the ledger inside the recurring-instance rebuild, with the rule that a posting
+already linked to a recurring instance is never claimed by an entry reading `recurring_event_instances`
+(class 2) and the rebuild day. No command, worker method or UI path writes a link from user input (the
+"LinkManualEntry" of the write-site manifest never existed), so there is no user decision to make class 1, and
+the rows depend on the day, so two devices on different days hold different rows. It leaves the Sync and
+genesis inventory and the write set. Of the two options AC3 offered, this is (ii), with an empty set of
+class-1 decisions. The same two rules as for `recurring_event_instances` follow: a user decision about a link
+must never be stored here (the next rebuild deletes it; it would get its own class-1 table and commands), and
+no command's apply reads this table.
+
+**`change_journal_entries` is class 3.** It was class 1 ("canonical user intent"). Its only entries are the
+snooze and dismiss of a Money Inbox item, and the only stored inbox item is the imported one built from a
+flagged staging row, whose id is that staged row's. Every other inbox kind is computed on read, so a snooze of
+one matches nothing. No other device has the staging row, and no class-1 or class-1b logical reference exists
+for a flagged row (no transaction, no import identity yet), so a replicated snooze names nothing a replica
+holds. The soft actions are device-local worker methods and the two commands are retired (ADR 0073 Addendum
+O). Of the two options AC4 offered, this is (b).
+
+**The dedupe decision needs no command.** `committed` and `merged` decisions are written by
+`CommitImportedTransaction`'s apply; a `flagged` decision is two class-3 columns on the staged row
+(Addendum J item 6); a skip is the staged row's status and stays device-local (ADR 0073 Addendum L). The
+earlier wording that `personal-cfo-5ymg8.6` "makes the skip a command" is withdrawn. A replicated skip (an
+`import_dispositions` row of kind `skipped`, keyed by identity and read by every device's planner) would
+suppress a row on every device and on re-upload; that is a product decision for the decisions route, not
+this bead, and is not taken here.
+
+The inventory rows (vault-format.md, spec-version 56) and the manifests follow. No schema change.
+
+
+## Addendum L — Attachments are class 1 (2026-12-05, `personal-cfo-5ymg8.6`, slice B)
+
+`attachments` and `attachment_links` move from class 4 to **class 1**, and three commands carry them:
+`CreateAttachment`, `LinkAttachment` and `UnlinkAttachment` (ADR 0073 Addendum P has their dispositions).
+`attachment_staging`, a new class-3 table (migration 80), holds the receiver-local half of an attachment on the
+device that imported it. This settles the open question Decision 5 left for the attachment pair.
+
+**What is replicated, and what is not.** The row's logical fields (id, name, media type, plaintext size, and
+`created_at`, which is the command's `issued_at`) and the links replicate through the log. The bytes are class
+1b and travel as an artifact the peer materializes. The storage id, the wrapped content key and the nonces are
+receiver-local: each device wraps the content key under its own DEK, so the payload never carries them and no
+device can read another's key material.
+
+**Where apply finds the staged fields.** An attachment this device imported is staged in `attachment_staging`
+(keyed by the attachment id) before its Create is dispatched; an attachment a peer sent is staged in
+`sync_artifacts` by the materializer. Apply reads the first and falls back to the second. A size or media type
+that disagrees with the payload is a deterministic `PayloadInvalid` (the staged fields mirror the class-1b
+artifact the log binds, so every replica disagrees the same way). No staging and no row is
+`DbError::ArtifactMissing`: an infrastructure-side failure that is retried and never queued or named by a
+void. The import path never reaches it, because it stages before it dispatches.
+
+**What apply does with the staging afterwards.** On a vault with a `sync_base` row, **or** one whose
+`sync_genesis` row is `Persisted`, `Installed` or `Published` (the window in which a Create is a command of the
+genesis gap), it keeps the staging as an `attachment_staging` row marked `create_applied = 1`: a rebase rolls
+back to the base image and replays the Create, arming replays the gap on a scratch copy of the genesis, a push
+seals the artifact from the staging after the document may have been removed, and a pulled re-apply over a
+lagging base must find the fields again. The gap replay's scratch vault carries the live staging before its
+first command applies, and arming keeps the rows. Capturing a new base clears the rows whose Create the base
+includes, and restores them if the capture fails; the first base advance after arming is the first that does. A
+genesis that ends in `VaultKnown` or `GenesisResumeLost` deletes every `create_applied = 1` row in the
+transition's own transaction, since nothing then replays or seals the Create. On a vault with neither a base row
+nor such a genesis nothing can replay the command, so apply deletes the staging in the same transaction and the
+`attachments` row is the only long-lived copy of the key. A key rotation re-wraps and re-addresses the staging,
+and the blob sweep counts it as a name, so a retained row never loses its blob.
+
+**The invariant.** Retained staging lives exactly as long as some path can still replay or push its Create.
+Retention starts when the `sync_genesis` row exists (`Persisted`), not when the export's high-water mark is
+recorded, because the export read and the mark write are separate and a Create between them would otherwise be
+missed. Any transition that ends every such path clears the staging in its own transaction: the terminal genesis
+states today, and any future "cancel enable", "turn Sync off" or genesis reset.
+
+**Rebase.** The staging is carried into the rebase scratch vault before the pulled envelopes apply, marked as
+inherited so the overlay does not collide with the live row. A pulled Create that applies on the scratch
+vault settles its staging again after the overlay (the pulled-effect registry's `ConsumeAttachmentStaging`).
+When the blob under the staged name is already held by a row of the base image, the materializer reuses that
+row as the holder and stages its key material, so a rollback to the base stays readable.
+
+**Rotation stays a vault-level exception.** A key rotation rewrites the receiver-local columns of every
+attachment row and staging row. It is not a command, because it changes nothing a write set, a payload or a
+snapshot carries; each device re-wraps under its own DEK, and a rotation is refused while Sync is being enabled
+(`RekeyRefusedGenesisInFlight`).
+
+**Known leftover.** An import that creates an attachment and then fails to link it leaves an unlinked
+attachment row, as the earlier non-atomic import did. It holds one blob and no link, and the next import of the
+same bytes reuses it.
+
+**Engine-version rule.** Three new commands move the engine to `dohflow-engine-8` (vault-format C.13). No
+earlier command changes.
+
+The inventory rows (vault-format.md, spec-version 57) and the manifests follow; the schema is version 80.

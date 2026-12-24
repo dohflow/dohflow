@@ -2064,82 +2064,6 @@ impl KernelCommand for UnconfirmObligation {
 pub const INBOX_DISMISS_REASONS: [&str; 4] =
     ["not_relevant", "already_handled", "incorrect", "other"];
 
-/// Snooze a Money Inbox item until `until` (ADR 0014 §7, personal-cfo-ci71) — a
-/// soft action recorded in `change_journal_entries` and re-applied on rebuild.
-#[derive(Debug, Clone, Copy)]
-pub struct SnoozeInboxItem {
-    item_id: Uuid,
-    until: NaiveDate,
-}
-
-impl SnoozeInboxItem {
-    /// Build a `SnoozeInboxItem` hiding `item_id` until `until`.
-    #[must_use]
-    pub const fn new(item_id: Uuid, until: NaiveDate) -> Self {
-        Self { item_id, until }
-    }
-}
-
-impl sealed::Sealed for SnoozeInboxItem {}
-
-impl KernelCommand for SnoozeInboxItem {
-    fn kind(&self) -> &'static str {
-        "snooze_inbox_item"
-    }
-
-    fn validate(&self) -> Result<(), KernelError> {
-        Ok(())
-    }
-
-    fn lower(self) -> WriteCommand {
-        WriteCommand::SnoozeInboxItem {
-            item_id: self.item_id,
-            until: self.until,
-        }
-    }
-}
-
-/// Dismiss a Money Inbox item with a typed `reason` (ADR 0014 §7,
-/// personal-cfo-ci71). The item stays hidden across rebuilds.
-#[derive(Debug, Clone)]
-pub struct DismissInboxItem {
-    item_id: Uuid,
-    reason: String,
-}
-
-impl DismissInboxItem {
-    /// Build a `DismissInboxItem`. `reason` must be one of [`INBOX_DISMISS_REASONS`].
-    #[must_use]
-    pub fn new(item_id: Uuid, reason: String) -> Self {
-        Self { item_id, reason }
-    }
-}
-
-impl sealed::Sealed for DismissInboxItem {}
-
-impl KernelCommand for DismissInboxItem {
-    fn kind(&self) -> &'static str {
-        "dismiss_inbox_item"
-    }
-
-    fn validate(&self) -> Result<(), KernelError> {
-        if !INBOX_DISMISS_REASONS.contains(&self.reason.as_str()) {
-            return Err(KernelError::Validation(format!(
-                "invalid dismiss reason: {}",
-                self.reason
-            )));
-        }
-        Ok(())
-    }
-
-    fn lower(self) -> WriteCommand {
-        WriteCommand::DismissInboxItem {
-            item_id: self.item_id,
-            reason: self.reason,
-        }
-    }
-}
-
 /// Dismiss a recurring-bill SUGGESTION (ADR 0046, personal-cfo-4d8.24.6): record a
 /// suppression keyed on `(merchant_key, currency)` at the dismissed `amount_minor` +
 /// `frequency`, so detection stops offering it until the pattern materially changes.
@@ -3042,6 +2966,12 @@ impl From<DbError> for KernelError {
                 KernelError::Persistence("operation requires an unlocked raw vault key".into())
             }
             DbError::AttachmentNotFound => KernelError::Validation("attachment not found".into()),
+            // The attachment's bytes are not on this device yet (a peer's file still arriving).
+            // Infrastructure-side: the sync pipeline retries it; a person's own attach never
+            // reaches it because the bytes are staged first. Generic text, no key or path.
+            DbError::ArtifactMissing => KernelError::Persistence(
+                "an attachment's file has not arrived on this device yet".into(),
+            ),
             DbError::RekeyRefusedGenesisInFlight => KernelError::Validation(
                 "a key rotation cannot start while Sync is being enabled".into(),
             ),
@@ -4293,11 +4223,15 @@ impl Kernel {
         mime_type: Option<&str>,
         original_filename: Option<&str>,
     ) -> Result<AttachmentMeta, KernelError> {
-        let id = self
-            .worker
-            .import_attachment(bytes, mime_type, original_filename)?;
-        self.worker
-            .link_attachment(id, "transaction", transaction_id.as_uuid())?;
+        // One user action: the Create and the Link share a correlation group, so a rebase replays
+        // or queues them together (ADR 0074 Addendum L).
+        let id = self.worker.attach_document(
+            bytes,
+            mime_type,
+            original_filename,
+            "transaction",
+            transaction_id.as_uuid(),
+        )?;
         self.worker
             .attachments_for("transaction", transaction_id.as_uuid())?
             .into_iter()
@@ -4721,6 +4655,37 @@ impl Kernel {
     pub fn skip_staged(&self, staged: StagedTransactionId) -> Result<(), KernelError> {
         self.worker.skip_staged(staged)?;
         self.worker.rebuild_money_inbox()?;
+        Ok(())
+    }
+
+    /// Snooze a Money Inbox item until `until` (ADR 0014 §7, personal-cfo-ci71): hide it from the
+    /// default list until then. A soft action about a staging-backed item, so it is device-local
+    /// (personal-cfo-5ymg8.6): no operation-log entry, nothing replicates.
+    ///
+    /// # Errors
+    /// A persistence error on a write failure.
+    pub fn snooze_inbox_item(
+        &self,
+        item_id: uuid::Uuid,
+        until: chrono::NaiveDate,
+    ) -> Result<(), KernelError> {
+        self.worker.snooze_inbox_item(item_id, until)?;
+        Ok(())
+    }
+
+    /// Dismiss a Money Inbox item with a typed `reason` (ADR 0014 §7, personal-cfo-ci71). Device-local
+    /// like [`Self::snooze_inbox_item`]; the item stays hidden across rebuilds.
+    ///
+    /// # Errors
+    /// [`KernelError::Validation`] when `reason` is not one of [`INBOX_DISMISS_REASONS`]; a
+    /// persistence error otherwise.
+    pub fn dismiss_inbox_item(&self, item_id: uuid::Uuid, reason: &str) -> Result<(), KernelError> {
+        if !INBOX_DISMISS_REASONS.contains(&reason) {
+            return Err(KernelError::Validation(format!(
+                "invalid dismiss reason: {reason}"
+            )));
+        }
+        self.worker.dismiss_inbox_item(item_id, reason)?;
         Ok(())
     }
 

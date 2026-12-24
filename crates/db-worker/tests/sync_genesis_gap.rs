@@ -23,6 +23,7 @@ use db_worker::sync_genesis_gap::{
 use db_worker::{DbWorker, WriteCommand};
 use platform_mock::{MockSecretStore, MockWitness};
 use snapshot_service::{Credential, FakeSnapshotService};
+use sync_core::artifact_transport::ArtifactTransport;
 use sync_core::membership::verify_chain;
 use sync_core::status::{EngineVersion, SyncStatus};
 use vault_crypto::sync_custody::SyncKeyCustody;
@@ -1098,4 +1099,190 @@ fn a_rekey_on_the_origin_after_the_snapshot_changes_nothing_a_replica_depends_on
     );
     assert_eq!(*replica.worker.vault_id().unwrap().as_bytes(), vault_id);
     assert_eq!(created_at(&replica.worker), created_before);
+}
+
+// ---- an attachment in the gap --------------------------------------------------------------------
+
+const PDF: &[u8] = b"%PDF-1.4\nan attachment taken in the genesis gap\n%%EOF\n";
+
+/// A founding device whose genesis carries a transaction, and then an attachment taken in the gap
+/// (`personal-cfo-5ymg8.6`): an unarmed vault with a published genesis, so the Create applies there.
+/// `unlinked` removes the document again before arming (the last link, so the row is shredded and only
+/// the retained staging still names the blob).
+fn device_with_an_attachment_in_the_gap(unlinked: bool) -> (Device, core_ledger::AttachmentId) {
+    let device = Device::new();
+    device
+        .worker
+        .dispatch(meta(), create_account_cmd())
+        .unwrap();
+    let transaction = common::plant_transaction(&device.worker);
+    assert_eq!(device.enable(), EnableOutcome::Enabled);
+    let id = device
+        .worker
+        .attach_document(
+            PDF,
+            Some("application/pdf"),
+            None,
+            "transaction",
+            transaction,
+        )
+        .unwrap();
+    if unlinked {
+        device
+            .worker
+            .unlink_attachment(id, "transaction", transaction)
+            .unwrap();
+        assert_eq!(device.count("attachments"), 0, "the row is shredded");
+    }
+    assert!(matches!(
+        device.enable(),
+        EnableOutcome::EnabledWithLocalChanges { .. }
+    ));
+    (device, id)
+}
+
+fn staging_rows(device: &Device) -> i64 {
+    device.count("attachment_staging WHERE create_applied = 1")
+}
+
+fn blob_files(device: &Device) -> usize {
+    std::fs::read_dir(device.dir.path().join("blobs")).map_or(0, Iterator::count)
+}
+
+/// The regression of the genesis-gap finding: a Create taken between the genesis and arming used to
+/// stop the vault from arming for good (`ArtifactMissing`, retried forever, because the unarmed apply
+/// had already deleted the staging the replay needs). It arms, the Create is in the outbox, and a
+/// second replica that is born from the genesis, receives the artifact and applies the origin's outbox
+/// reaches the origin's attachment.
+#[test]
+fn an_attachment_taken_in_the_gap_arms_and_a_second_replica_reaches_it() {
+    let (device, id) = device_with_an_attachment_in_the_gap(false);
+    assert_eq!(staging_rows(&device), 1, "kept: the gap replay reads it");
+
+    device.reconcile().expect("a gap with an attachment arms");
+    assert_eq!(
+        staging_rows(&device),
+        1,
+        "arming keeps it: the producer seals from it"
+    );
+    let outbox = device.worker.read_local_commands().unwrap();
+    assert_eq!(outbox.len(), 2, "the Create and the Link");
+
+    // The artifact the origin produces is what a second replica receives.
+    let (verified, engine) = fetched_genesis(&device);
+    let produced_and_opened = device.with_proof(|proof| {
+        let produced = device
+            .worker
+            .produce_attachment_artifact(
+                &device.artifacts,
+                proof.epoch_key,
+                id.as_uuid().as_bytes(),
+            )
+            .unwrap();
+        let container = device
+            .artifacts
+            .get(&device.vault_id(), 1, &produced.id)
+            .unwrap();
+        let opened = vault_crypto::sync_artifact::open_artifact(
+            proof.epoch_key,
+            &produced.id,
+            &container,
+            sync_core::artifact::MAX_ARTIFACT_CONTAINER,
+        )
+        .unwrap();
+        (produced, opened)
+    });
+    let (produced, opened) = produced_and_opened;
+
+    let replica_dek = std::sync::Arc::new(vault_crypto::generate_dek().unwrap());
+    let replica = db_worker::sync_bootstrap::bootstrap_replica(
+        &device.dir.path().join("replica.vault"),
+        &replica_dek,
+        &db_worker::sync_bootstrap::ReplicaSource {
+            vault_id: device.vault_id(),
+            root: 0,
+            snapshot: &verified,
+            engine_version: &engine,
+            own_engine_version: &EngineVersion::new(db_worker::ENGINE_VERSION).unwrap(),
+            held_voids: &[],
+            closure: None,
+        },
+    )
+    .unwrap();
+    replica
+        .worker
+        .materialize_attachment(1, &produced.ciphertext_sha256, &opened)
+        .unwrap();
+    for command in &outbox {
+        replica
+            .worker
+            .dispatch(command.meta.clone(), command.cmd.clone())
+            .unwrap();
+        let produced_hash: Vec<u8> = replica
+            .worker
+            .read_connection()
+            .unwrap()
+            .query_row(
+                "SELECT write_set_hash FROM operation_log WHERE command_id = ?1",
+                [command.meta.command_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            produced_hash.as_slice(),
+            command.write_set_hash.as_slice(),
+            "the replica reproduces the recorded hash"
+        );
+    }
+    assert_eq!(replica.worker.read_attachment_bytes(id).unwrap(), PDF);
+    assert_eq!(
+        class_one(&replica.worker.read_connection().unwrap()),
+        class_one(&device.worker.read_connection().unwrap()),
+        "the second replica reaches the origin's state, attachment included"
+    );
+}
+
+/// An attachment imported and unlinked to zero in the gap: the row is gone, the Create, the Link and
+/// the Unlink are all in the outbox, and the artifact is sealed from the retained staging after arming.
+/// The first advance of the base clears the staging, and the sweep removes the blob nothing names.
+#[test]
+fn an_attachment_removed_in_the_gap_is_sealed_from_the_retained_staging_until_the_base_advances() {
+    let (device, id) = device_with_an_attachment_in_the_gap(true);
+    assert_eq!(
+        blob_files(&device),
+        1,
+        "the retained staging names the blob"
+    );
+
+    device.reconcile().expect("the gap arms");
+    assert_eq!(device.count("attachments"), 0);
+    assert_eq!(staging_rows(&device), 1, "arming keeps the staging");
+    assert_eq!(
+        device.worker.read_local_commands().unwrap().len(),
+        3,
+        "the Create, the Link and the Unlink"
+    );
+
+    device.with_proof(|proof| {
+        device
+            .worker
+            .produce_attachment_artifact(
+                &device.artifacts,
+                proof.epoch_key,
+                id.as_uuid().as_bytes(),
+            )
+            .expect("sealed from the retained staging")
+    });
+
+    // The pushed commands were accepted: the first advance of the base includes the Creates.
+    device
+        .worker
+        .read_connection()
+        .unwrap()
+        .execute("DELETE FROM sync_outbox", [])
+        .unwrap();
+    device.worker.advance_base_image(3).unwrap();
+    assert_eq!(staging_rows(&device), 0, "the base now includes the Create");
+    device.worker.sweep_orphan_blobs().unwrap();
+    assert_eq!(blob_files(&device), 0, "nothing names the blob any more");
 }

@@ -677,7 +677,22 @@ fn snooze_and_dismiss_inbox_items_through_ipc() {
     .unwrap();
     assert!(flagged().is_none(), "a snoozed item is hidden");
 
-    // Dismiss → stays hidden even after a full read-model rebuild (the 3d3 property).
+    // A snooze is a snooze, not a dismiss: a later snooze to a past date has already expired, so
+    // the item is listed again (a dismiss would keep it hidden).
+    snooze_inbox_item_impl(
+        &state,
+        item_id.clone(),
+        "2000-01-01".to_owned(),
+        String::new(),
+    )
+    .unwrap();
+    assert!(
+        flagged().is_some(),
+        "an expired snooze lists the item again; only a dismiss keeps it hidden"
+    );
+
+    // Dismiss a listed, un-snoozed item → gone at once, with no explicit rebuild in between: the
+    // worker method rebuilds the inbox itself.
     dismiss_inbox_item_impl(
         &state,
         item_id.clone(),
@@ -685,6 +700,9 @@ fn snooze_and_dismiss_inbox_items_through_ipc() {
         String::new(),
     )
     .unwrap();
+    assert!(flagged().is_none(), "a dismissed item is hidden at once");
+
+    // ... and stays hidden after a full read-model rebuild (the 3d3 property).
     rebuild_read_models_impl(&state).unwrap();
     assert!(flagged().is_none(), "a dismissed item survives a rebuild");
 

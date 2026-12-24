@@ -16,18 +16,17 @@ use finance_kernel::{
     AttachSourceRecord, CategoryId, Clock, CommandEnvelope, CommandMeta, ConfirmObligationEarly,
     ConvertUnexplainedToTransaction, CreateAccount, CreateCategory, CreateIncomeSource,
     CreateRecurringBill, CreateRecurringTransfer, CreateSourceBatch, CreateTag, DeleteIncomeSource,
-    DeleteRecurringBill, DeleteRecurringTransfer, DismissInboxItem, DismissRecurringSuggestion,
-    Kernel, LinkBillToLoan, LoanOverlapDraft, MarkReviewed, Money, MoveCategory, NewScenario,
-    ParserHints, ParserInput, ParserLimits, RecategorizeTransaction, RecurringEventId,
-    RecurringTransferId, ReinstateAccount, ReinstateCategory, ReinstateIncomeSource,
-    ReinstateRecurringBill, ReinstateRecurringTransfer, RestoreAnswer, RestoreIncomeSource,
-    RestoreRecurringBill, RevertScenarioApply, ScenarioStatus, SetAccountLink, SetAccountNote,
-    SetAccountSubtype, SetBillAutopay, SetBillNotLoanPayment, SetCardStatementBalance,
-    SetDebtTerms, SetNote, SetSplits, SetTags, SnoozeInboxItem, SourceBatchId, SourceRecordId,
-    SpendFilters, StagedDecision, SystemClock, TagId, TransactionId, UnconfirmObligation,
-    UnlinkBillFromLoan, UpdateAccount, UpdateBatchState, UpdateCategory, UpdateIncomeSource,
-    UpdateRecurringBill, VaultController, VaultState, VoidTransaction, COMFORT_BAND_UPPER_KEY,
-    MINIMUM_CASH_FLOOR_KEY, REPORTING_CURRENCY_KEY,
+    DeleteRecurringBill, DeleteRecurringTransfer, DismissRecurringSuggestion, Kernel,
+    LinkBillToLoan, LoanOverlapDraft, MarkReviewed, Money, MoveCategory, NewScenario, ParserHints,
+    ParserInput, ParserLimits, RecategorizeTransaction, RecurringEventId, RecurringTransferId,
+    ReinstateAccount, ReinstateCategory, ReinstateIncomeSource, ReinstateRecurringBill,
+    ReinstateRecurringTransfer, RestoreAnswer, RestoreIncomeSource, RestoreRecurringBill,
+    RevertScenarioApply, ScenarioStatus, SetAccountLink, SetAccountNote, SetAccountSubtype,
+    SetBillAutopay, SetBillNotLoanPayment, SetCardStatementBalance, SetDebtTerms, SetNote,
+    SetSplits, SetTags, SourceBatchId, SourceRecordId, SpendFilters, StagedDecision, SystemClock,
+    TagId, TransactionId, UnconfirmObligation, UnlinkBillFromLoan, UpdateAccount, UpdateBatchState,
+    UpdateCategory, UpdateIncomeSource, UpdateRecurringBill, VaultController, VaultState,
+    VoidTransaction, COMFORT_BAND_UPPER_KEY, MINIMUM_CASH_FLOOR_KEY, REPORTING_CURRENCY_KEY,
 };
 use job_runtime::{CancellationToken, JobExecutor, JobRunReport};
 use uuid::Uuid;
@@ -4675,23 +4674,26 @@ pub fn settle_answered_restore_question(
 }
 
 /// Snooze a Money Inbox item until `until_date` (`YYYY-MM-DD`) — hide it from the
-/// default list until then (ADR 0014 §7, personal-cfo-ci71).
+/// default list until then (ADR 0014 §7, personal-cfo-ci71). Device-local, so it writes no
+/// operation-log entry: the result reports 0 and the idempotency key is not needed (a snooze
+/// is latest-wins).
 pub fn snooze_inbox_item_impl(
     state: &AppState,
     item_id: String,
     until_date: String,
     idempotency_key: String,
 ) -> Result<MutationResult, IpcError> {
+    let _ = idempotency_key;
     with_kernel(state, |kernel| {
         let id = Uuid::parse_str(item_id.trim())
             .map_err(|_| IpcError::Validation(format!("not a valid inbox item id: {item_id:?}")))?;
         let until = NaiveDate::parse_from_str(until_date.trim(), "%Y-%m-%d")
             .map_err(|_| IpcError::Validation(format!("not a valid date: {until_date:?}")))?;
-        let outcome = kernel.dispatch(CommandEnvelope::new(
-            user_meta(&idempotency_key),
-            SnoozeInboxItem::new(id, until),
-        ))?;
-        Ok(outcome.into())
+        kernel.snooze_inbox_item(id, until)?;
+        Ok(MutationResult {
+            op_seq: 0,
+            replayed: false,
+        })
     })
 }
 
@@ -4707,20 +4709,22 @@ pub fn snooze_inbox_item(
 }
 
 /// Dismiss a Money Inbox item with a typed `reason` (ADR 0014 §7, personal-cfo-ci71).
+/// Device-local like the snooze: the result reports 0 and the idempotency key is not needed.
 pub fn dismiss_inbox_item_impl(
     state: &AppState,
     item_id: String,
     reason: String,
     idempotency_key: String,
 ) -> Result<MutationResult, IpcError> {
+    let _ = idempotency_key;
     with_kernel(state, |kernel| {
         let id = Uuid::parse_str(item_id.trim())
             .map_err(|_| IpcError::Validation(format!("not a valid inbox item id: {item_id:?}")))?;
-        let outcome = kernel.dispatch(CommandEnvelope::new(
-            user_meta(&idempotency_key),
-            DismissInboxItem::new(id, reason),
-        ))?;
-        Ok(outcome.into())
+        kernel.dismiss_inbox_item(id, &reason)?;
+        Ok(MutationResult {
+            op_seq: 0,
+            replayed: false,
+        })
     })
 }
 

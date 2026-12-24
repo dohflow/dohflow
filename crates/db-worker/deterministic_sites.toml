@@ -26,6 +26,12 @@ bead = "personal-cfo-5ymg8.4"
 note = "Assumption events: the parameters are a JSON object, the caller-minted id is unused in the base, an event cannot supersede itself, a replacement keeps the scope of the event it supersedes, and the event being superseded or cleared exists and is still active in the base. The scenario an event is recorded into must be live, which apply/scenario_cmds.rs checks."
 
 [[site]]
+module = "apply/attachment_cmds.rs"
+statements = 5
+bead = "personal-cfo-5ymg8.6"
+note = "The attachment commands. CreateAttachment: an attachment with this id and other canonical fields (name, media type, size) is refused as PayloadInvalid (a redelivery with the same fields is a no-op, never keyed on the storage id), and the staged bytes' size or media type must be the payload's. The staged fields are class-3 attachment_staging or the materializer's sync_artifacts staging, and in both cases mirror the class-1b artifact the log binds, so the producer's payload and the bytes disagree the same way on every replica; a missing staging is DbError::ArtifactMissing, an infrastructure-side retry and never a verdict. LinkAttachment: the entity kind must be one the engine lists as attachable, and the attachment and the entity (a class-1 ledger_transactions row) must exist in the base. UnlinkAttachment raises nothing: an unknown link is a no-op."
+
+[[site]]
 module = "apply/balance_cmds.rs"
 statements = 4
 bead = "personal-cfo-5ymg8.3"

@@ -737,8 +737,8 @@ pub(crate) fn apply_skip_staged(
             return Err(staged_cannot_be_skipped());
         }
         // The skip is recorded on the staged row alone (class 3): a `skipped` decision names no
-        // transaction and would be a class-1 row no other device can use, until
-        // personal-cfo-5ymg8.6 makes the skip a command.
+        // transaction and would be a class-1 row no other device can use, and a skip never ships
+        // (ADR 0073 Addendum L; personal-cfo-5ymg8.6 decided it is no command).
         ingestion::mark_staged_skipped(tx, staged.id)?;
         // The skipped row is no longer flagged, so the next rebuild drops it.
         money_inbox::rebuild_in(tx, &crate::apply::issued_at_text(meta))?;

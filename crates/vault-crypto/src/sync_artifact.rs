@@ -35,6 +35,7 @@ use aes_gcm::{Aes256Gcm, Key};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use sync_core::artifact::{
     artifact_aad, encode_container, parse_container, ArtifactError, ArtifactId, ArtifactReceipt,
     TransportPlaintext, MAX_ARTIFACT_CONTAINER,
@@ -246,6 +247,28 @@ pub fn seal_artifact(
     })
 }
 
+/// SHA-256 of the complete transport plaintext, exactly the digest [`seal_artifact`] returns for it,
+/// computed **without sealing anything**. This is how a device judges a local copy against the digest
+/// it recorded for an address (C.9): it never seals a plaintext under a key to test it, because the
+/// fixed-plaintext rule (zero nonce, one key per address) permits one plaintext per address.
+///
+/// # Errors
+/// [`ArtifactError`] if the plaintext cannot be encoded.
+pub fn transport_plaintext_digest(
+    plaintext: &TransportPlaintext<'_>,
+) -> Result<[u8; 32], ArtifactError> {
+    let encoded = Zeroizing::new(plaintext.encode()?);
+    Ok(Sha256::digest(encoded.as_slice()).into())
+}
+
+/// Whether `plaintext` is the one whose digest is `expected`, compared in constant time. An
+/// unencodable plaintext is not.
+#[must_use]
+pub fn plaintext_has_digest(plaintext: &TransportPlaintext<'_>, expected: &[u8; 32]) -> bool {
+    transport_plaintext_digest(plaintext)
+        .is_ok_and(|digest| bool::from(digest.as_slice().ct_eq(expected.as_slice())))
+}
+
 /// Why an artifact was not opened. Each is deterministic from the bytes, the key and the address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
@@ -281,6 +304,13 @@ impl core::fmt::Debug for OpenedArtifact {
 }
 
 impl OpenedArtifact {
+    /// SHA-256 of the complete transport plaintext that was opened (what [`seal_artifact`] returns
+    /// for the same plaintext): the digest a receiver records at materialization (C.9).
+    #[must_use]
+    pub fn plaintext_digest(&self) -> [u8; 32] {
+        Sha256::digest(self.bytes.as_slice()).into()
+    }
+
     /// The verified transport plaintext, borrowed from the protected buffer.
     ///
     /// # Panics

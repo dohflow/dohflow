@@ -116,21 +116,8 @@ pub const REBASE_ARTIFACT_PREFIXES: &[&str] = &["rebase"];
 /// This is the one place that answers the question; a new swap or rebase file is added here.
 #[must_use]
 pub fn swap_or_rebase_in_progress(vault_path: &Path) -> bool {
-    if let (Some(name), Some(dir)) = (
-        vault_path.file_name().and_then(|n| n.to_str()),
-        vault_path.parent().or(Some(Path::new("."))),
-    ) {
-        let rotation = std::fs::read_dir(dir).is_ok_and(|entries| {
-            entries.flatten().any(|entry| {
-                entry.file_name().to_str().is_some_and(|candidate| {
-                    candidate.starts_with(&format!("{name}.rekey"))
-                        || candidate.starts_with(&format!("{name}.envelope.rekey"))
-                })
-            })
-        });
-        if rotation {
-            return true;
-        }
+    if rotation_in_flight(vault_path) {
+        return true;
     }
     if pre_rebase_path(vault_path).exists() || base_image_temp_path(vault_path).exists() {
         return true;
@@ -141,6 +128,27 @@ pub fn swap_or_rebase_in_progress(vault_path: &Path) -> bool {
                 REBASE_ARTIFACT_PREFIXES
                     .iter()
                     .any(|prefix| candidate.starts_with(prefix))
+            })
+        })
+    })
+}
+
+/// Whether a key rotation has left or is writing a file beside the vault at `vault_path`
+/// (`vault.db.rekey*`, `vault.db.envelope.rekey*`, ADR 0083 §2). A cutover export refuses while
+/// this is true, so a scratch vault is never built under the key being retired.
+#[must_use]
+pub(crate) fn rotation_in_flight(vault_path: &Path) -> bool {
+    let (Some(name), Some(dir)) = (
+        vault_path.file_name().and_then(|n| n.to_str()),
+        vault_path.parent().or(Some(Path::new("."))),
+    ) else {
+        return false;
+    };
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_name().to_str().is_some_and(|candidate| {
+                candidate.starts_with(&format!("{name}.rekey"))
+                    || candidate.starts_with(&format!("{name}.envelope.rekey"))
             })
         })
     })
@@ -326,7 +334,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn remove_image_files(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_image_files(path: &Path) -> io::Result<()> {
     remove_if_present(path)?;
     for suffix in SIDE_SUFFIXES {
         remove_if_present(&with_suffix(path, suffix))?;
@@ -404,7 +412,51 @@ impl DbWorker {
         self.capture_base_image(Capture::Advance, head_seq)
     }
 
+    /// A capture clears the retained attachment staging of every applied `CreateAttachment` in its
+    /// first critical section, before the copy is streamed, so the image does not carry the wrapped
+    /// key of an attachment removed since (`personal-cfo-5ymg8.6`, ADR 0074 Addendum L). If the
+    /// capture then fails the old base is still the rollback target and still needs those rows, so
+    /// they are put back; if it succeeds, a blob only they named is reclaimed.
     fn capture_base_image(&self, mode: Capture, seq: i64) -> Result<BaseCapture, BaseImageError> {
+        let mut cleared = Vec::new();
+        let result = self.capture_base_image_inner(mode, seq, &mut cleared);
+        if cleared.is_empty() {
+            return result;
+        }
+        let guard = self.lock();
+        match &result {
+            Err(_) => {
+                for (id, fields) in &cleared {
+                    // Best effort: a row that cannot be put back is reported by the next replay.
+                    let _ = crate::attachments::retain_applied_staging(&guard.conn, *id, fields);
+                }
+            }
+            Ok(_) => {
+                let dir = crate::attachments::blobs_dir(&self.path);
+                if let Ok(keep) = self.blob_keep() {
+                    for (_, fields) in &cleared {
+                        let _ = crate::attachments::remove_if_unnamed(
+                            &dir,
+                            &guard.conn,
+                            &keep,
+                            &fields.storage_id,
+                        );
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn capture_base_image_inner(
+        &self,
+        mode: Capture,
+        seq: i64,
+        cleared: &mut Vec<(
+            core_ledger::AttachmentId,
+            crate::sync_artifacts::StagedAttachment,
+        )>,
+    ) -> Result<BaseCapture, BaseImageError> {
         if seq < 0 {
             return Err(BaseImageError::NegativeSeq);
         }
@@ -473,6 +525,10 @@ impl DbWorker {
             }
             #[cfg(test)]
             observe::at("checked");
+
+            // Every applied Create is in the state about to be copied (the outbox is empty), so the
+            // staging kept for a replay of it goes before the copy: the image never carries it.
+            *cleared = crate::attachments::take_applied_staging(conn)?;
 
             // The checkpoint copies every committed frame into the main file only when no reader
             // holds an older snapshot; a busy result would leave frames behind, so the copy is
@@ -580,6 +636,12 @@ impl DbWorker {
         // included. The vault lease means no capture is running now, so whatever is here is a
         // leftover, whatever the state of the record.
         remove_image_files(&base_image_temp_path(&self.path))?;
+        // The same holds for a cutover export's scratch vault (personal-cfo-1cltt.6): a crash left
+        // a copy of the vault's data, nothing resumes from it, and while it exists it keeps the
+        // orphan-blob sweep standing down.
+        remove_image_files(&crate::sync_cutover_source::cutover_scratch_path(
+            &self.path,
+        ))?;
         let guard = self.lock();
         let conn = &guard.conn;
         match read_base_row(conn)? {
@@ -668,6 +730,19 @@ impl DbWorker {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             remove_image_files(&base_image_temp_path(&self.path))?;
+        }
+        // A cutover export's scratch vault is under the key being retired too, and the rotation
+        // would not re-encrypt it: it goes before anything is re-encrypted. The gate waits for an
+        // export in flight, and an export that starts after the rotation's first file refuses
+        // (`rotation_in_flight`), so none recreates it meanwhile.
+        {
+            let _one_export = self
+                .cutover_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            remove_image_files(&crate::sync_cutover_source::cutover_scratch_path(
+                &self.path,
+            ))?;
         }
         let recorded = {
             let guard = self.lock();

@@ -23,6 +23,11 @@ fn tag_for(key: &IdempotencyKey) -> IdempotencyKeyTag {
     IdempotencyKeyTag::from_derived(bytes)
 }
 
+/// The artifact receiver's test support (a fake artifact service and real attachment artifacts),
+/// shared with the integration tests.
+#[path = "../../tests/support/artifacts.rs"]
+mod artifacts;
+
 /// A sealed envelope as the server hands it back: the header and the decrypted plaintext.
 struct Sealed {
     header: ClearHeader,
@@ -484,6 +489,7 @@ mod plan_matrix {
             correlation_id: id(correlation),
             causation_id: causation.map(id),
             write_set_keys: rows.to_vec(),
+            touch_exempt: false,
         }
     }
 
@@ -662,6 +668,62 @@ mod plan_matrix {
                 cause: QueueCause::Closure { root: id(2) },
                 reason: QueueReason::Choose
             }
+        );
+    }
+
+    fn exempt(mut command: OutboxCommand) -> OutboxCommand {
+        command.touch_exempt = true;
+        command
+    }
+
+    #[test]
+    fn a_touched_command_outside_the_exception_still_queues_a_choice() {
+        // The regression: the strict predicate is unchanged for every command not exempted.
+        let rows = [key("accounts", 1)];
+        let outbox = [command(1, 1, None, &rows)];
+        assert_eq!(
+            dispositions(&outbox, &touched(&rows), &[]),
+            vec![CHOOSE_TOUCHED]
+        );
+    }
+
+    #[test]
+    fn an_exempt_command_is_replayed_whatever_the_server_wrote() {
+        let rows = [key("import_dispositions", 1)];
+        let outbox = [exempt(command(1, 1, None, &rows))];
+        assert_eq!(
+            dispositions(&outbox, &touched(&rows), &[]),
+            vec![Disposition::Replay]
+        );
+    }
+
+    #[test]
+    fn an_exempt_command_that_no_longer_validates_still_queues_an_edit() {
+        let rows = [key("import_dispositions", 1)];
+        let outbox = [exempt(command(1, 1, None, &rows))];
+        assert_eq!(
+            dispositions(&outbox, &touched(&rows), &[1]),
+            vec![EDIT_INVALID]
+        );
+    }
+
+    #[test]
+    fn the_closure_still_pulls_an_exempt_command_in_with_a_queued_group_member() {
+        let touched_row = [key("accounts", 1)];
+        let exempt_row = [key("import_dispositions", 1)];
+        let outbox = [
+            exempt(command(1, 7, None, &exempt_row)),
+            command(2, 7, None, &touched_row),
+        ];
+        assert_eq!(
+            dispositions(&outbox, &touched(&touched_row), &[]),
+            vec![
+                Disposition::Queue {
+                    cause: QueueCause::Closure { root: id(2) },
+                    reason: QueueReason::Choose
+                },
+                CHOOSE_TOUCHED,
+            ]
         );
     }
 
@@ -1198,6 +1260,344 @@ mod executor {
             scratch.worker().transaction_display_checksum().unwrap(),
             after_rebase
         );
+    }
+}
+
+// ---- the restore question across a real rebase (personal-cfo-mulij; ADR 0073 Addendum N) ----
+
+mod restore_question_rebase {
+    use super::*;
+    use crate::rebase::{Executed, LocalCommand};
+    use crate::tests::import_identity::FINGERPRINT as FILE_FINGERPRINT;
+    use crate::tests::restore_question::{
+        identity_target, is_voided, own_answer_lost, question, question_id, upload,
+        voided_and_raised, Upload,
+    };
+    use crate::{RestoreAuthorization, RestoreOutcome, RestoreQuestionState};
+
+    fn dismiss_cmd(live: &DbWorker) -> WriteCommand {
+        WriteCommand::DismissRestore {
+            question_id: question_id(live),
+            generation: 1,
+        }
+    }
+
+    fn confirm_cmd(live: &DbWorker) -> WriteCommand {
+        WriteCommand::ConfirmRestore {
+            question_id: question_id(live),
+            file_fingerprint: FILE_FINGERPRINT.to_owned(),
+            generation: 1,
+        }
+    }
+
+    /// Another device, at the base, issues `cmd`; the sealed envelope is what the server sequences.
+    fn sealed_by_another_device(
+        live: &DbWorker,
+        dir: &TempDir,
+        name: &str,
+        cmd: &WriteCommand,
+    ) -> Sealed {
+        let device = live
+            .rollback_to(5, &dir.path().join("rebase").join(name))
+            .unwrap();
+        seal(device.worker(), &meta(), cmd)
+    }
+
+    /// Pull `pulled` (sequenced from 6) onto the base and re-apply every unpushed command of `live`.
+    fn rebase<'a>(
+        live: &'a DbWorker,
+        dir: &TempDir,
+        pulled: &[&Sealed],
+    ) -> (Scratch<'a>, Executed, Vec<LocalCommand>) {
+        let local = live.read_local_commands().unwrap();
+        let mut scratch = live
+            .rollback_to(5, &dir.path().join("rebase").join("scratch.db"))
+            .unwrap();
+        let envelopes: Vec<_> = pulled
+            .iter()
+            .zip(6_u64..)
+            .map(|(sealed, seq)| sealed.pulled(seq))
+            .collect();
+        scratch.apply_pulled(&envelopes).unwrap();
+        let executed = scratch.rebase_local(&local).unwrap();
+        (scratch, executed, local)
+    }
+
+    fn queued(worker: &DbWorker) -> i64 {
+        worker
+            .lock()
+            .conn
+            .query_row("SELECT COUNT(*) FROM outbox_queue", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn rebased_from(worker: &DbWorker, command_id: Uuid) -> Option<Option<i64>> {
+        worker
+            .lock()
+            .conn
+            .query_row(
+                "SELECT rebased_from FROM operation_log WHERE command_id = ?1",
+                [command_id],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    fn transactions(worker: &DbWorker) -> i64 {
+        worker
+            .lock()
+            .conn
+            .query_row("SELECT COUNT(*) FROM ledger_transactions", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_local_confirm_that_loses_to_a_pulled_dismiss_is_replayed_as_a_logged_no_op_and_nothing_queues(
+    ) {
+        let (dir, live) = voided_and_raised();
+        let confirm = confirm_cmd(&live);
+        let local = executor::issue(&live, meta(), confirm.clone());
+        assert!(
+            local.command.touch_exempt,
+            "the executor derives the exemption from the decoded payload"
+        );
+        let dismissal = sealed_by_another_device(&live, &dir, "device-b.db", &dismiss_cmd(&live));
+
+        let (scratch, executed, _) = rebase(&live, &dir, &[&dismissal]);
+        let worker = scratch.worker();
+
+        assert_eq!(executed.replayed.len(), 1, "replayed, not queued");
+        assert_eq!(executed.plan.queued().count(), 0);
+        assert_eq!(queued(worker), 0, "outbox_queue is empty");
+        assert!(
+            matches!(rebased_from(worker, local.meta.command_id), Some(Some(_))),
+            "the loser is in the log, re-applied with rebased_from set"
+        );
+        // The pulled dismissal won: the rows stay voided.
+        assert_eq!(
+            question(worker).and_then(|q| q.2).as_deref(),
+            Some("dismissed")
+        );
+        assert!(is_voided(worker, identity_target(worker, 1)));
+        assert!(
+            own_answer_lost(worker),
+            "and it reads as this device's own loss"
+        );
+    }
+
+    /// A local claim and its two row commits, on top of a batch this device staged, lose to a pulled
+    /// dismissal. Returns the vault, the local commands and the upload.
+    fn local_claim_that_loses() -> (TempDir, DbWorker, Upload, Uuid, i64) {
+        let (dir, live) = voided_and_raised();
+        let account = crate::AccountId::from_uuid(
+            live.lock()
+                .conn
+                .query_row("SELECT id FROM accounts", [], |r| r.get::<_, Uuid>(0))
+                .unwrap(),
+        );
+        let up = upload(&live, account, &[(1, -700), (2, -900)]);
+        let before = transactions(&live);
+        let question = question_id(&live);
+        let claim = meta();
+        let claim_id = claim.command_id;
+        executor::issue(
+            &live,
+            claim.clone(),
+            WriteCommand::ClaimImportAnyway {
+                question_id: question,
+                generation: 1,
+                source_record_id: up.rows[0].record,
+            },
+        );
+        for ordinal in [1, 2] {
+            let mut row_meta = meta();
+            row_meta.correlation_id = claim.correlation_id;
+            row_meta.causation_id = Some(claim.command_id);
+            let local = executor::issue(
+                &live,
+                row_meta,
+                up.commit(
+                    &live,
+                    ordinal,
+                    true,
+                    Some(RestoreAuthorization {
+                        question_id: question,
+                        generation: 1,
+                    }),
+                ),
+            );
+            assert!(local.command.touch_exempt, "an authorized row is exempt");
+        }
+        assert!(
+            transactions(&live) > before,
+            "the claim won here: its rows created transactions"
+        );
+        (dir, live, up, claim_id, before)
+    }
+
+    #[test]
+    fn a_local_claim_and_its_rows_that_lose_to_a_pulled_answer_are_logged_no_ops_and_create_nothing(
+    ) {
+        let (dir, live, _up, claim_id, transactions_at_base) = local_claim_that_loses();
+        let dismissal = sealed_by_another_device(&live, &dir, "device-b.db", &dismiss_cmd(&live));
+
+        let (scratch, executed, local) = rebase(&live, &dir, &[&dismissal]);
+        let worker = scratch.worker();
+
+        assert_eq!(executed.plan.queued().count(), 0, "nothing is queued");
+        assert_eq!(
+            executed.replayed.len(),
+            local.len(),
+            "the batch, its records, the claim and both rows are all re-applied"
+        );
+        assert_eq!(queued(worker), 0);
+        for command in &local {
+            assert!(
+                matches!(rebased_from(worker, command.meta.command_id), Some(Some(_))),
+                "{:?} is in the log with rebased_from",
+                command.cmd
+            );
+        }
+        assert_eq!(
+            transactions(worker),
+            transactions_at_base,
+            "no transaction was created"
+        );
+        assert!(is_voided(worker, identity_target(worker, 1)));
+        assert!(is_voided(worker, identity_target(worker, 2)));
+        assert_eq!(
+            question(worker).and_then(|q| q.2).as_deref(),
+            Some("dismissed")
+        );
+        assert!(own_answer_lost(worker));
+        let _ = claim_id;
+    }
+
+    #[test]
+    fn a_pulled_losing_answer_of_another_device_is_not_read_as_this_devices_own_loss() {
+        let (dir, live) = voided_and_raised();
+        let winner = sealed_by_another_device(&live, &dir, "device-b.db", &dismiss_cmd(&live));
+        // Device C pulled the dismissal before it answered, so its confirm is an applied no-op there
+        // (an empty write set), sequenced after the winner.
+        let loser = {
+            let mut device = live
+                .rollback_to(5, &dir.path().join("rebase").join("device-c.db"))
+                .unwrap();
+            device.apply_pulled(&[winner.pulled(6)]).unwrap();
+            seal(device.worker(), &meta(), &confirm_cmd(&live))
+        };
+
+        let (scratch, executed, _) = rebase(&live, &dir, &[&winner, &loser]);
+        let worker = scratch.worker();
+
+        assert!(executed.replayed.is_empty());
+        assert_eq!(
+            question(worker).and_then(|q| q.2).as_deref(),
+            Some("dismissed")
+        );
+        assert!(
+            !own_answer_lost(worker),
+            "the loser in the log was pulled: it has no outbox row and no rebased_from"
+        );
+        assert!(
+            worker.restore_questions().unwrap().is_empty(),
+            "answered, nothing held here, nothing of this device's lost: not listed"
+        );
+    }
+
+    #[test]
+    fn a_claim_that_won_here_and_lost_on_rebase_reads_as_own_lost_and_settle_skips_its_rows() {
+        let (dir, live, up, _claim_id, _) = local_claim_that_loses();
+        let dismissal = sealed_by_another_device(&live, &dir, "device-b.db", &dismiss_cmd(&live));
+        let (scratch, _executed, _) = rebase(&live, &dir, &[&dismissal]);
+        let worker = scratch.worker();
+
+        // The staging is device-local: the overlay carries it across the rebase, with the rows this
+        // device marked committed when the claim won here, against transactions the rebase never
+        // creates.
+        {
+            let conn = worker.read_connection().unwrap();
+            for row in &up.rows {
+                let staged = crate::ingestion::stage_transaction(
+                    &conn,
+                    &crate::ingestion::NewStagedTransaction {
+                        source_record_id: row.record.as_uuid(),
+                        proposed_account_id: Some(up.account.as_uuid()),
+                        posted_at: "2026-03-04",
+                        transaction_date: None,
+                        amount_minor: row.minor,
+                        currency: "USD",
+                        normalized_merchant: Some("merchant"),
+                        description: Some("COFFEE"),
+                        imported_category: None,
+                        txn_fingerprint: &format!("file|{}|{}", row.ordinal, Uuid::now_v7()),
+                        row_ordinal: i64::from(row.ordinal),
+                    },
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE staged_transactions
+                        SET commit_status = 'committed', committed_transaction_id = ?2
+                      WHERE id = ?1",
+                    rusqlite::params![staged, up.ledger_id(worker, row.ordinal)],
+                )
+                .unwrap();
+            }
+        }
+
+        let listed = worker.restore_questions().unwrap();
+        assert_eq!(listed.len(), 1, "listed: this device's own answer lost");
+        assert!(
+            matches!(
+                listed[0].state,
+                RestoreQuestionState::Answered {
+                    outcome: RestoreOutcome::Dismissed,
+                    own_answer_lost: true,
+                    ..
+                }
+            ),
+            "{:?}",
+            listed[0].state
+        );
+        // What `Kernel::settle_answered_restore_question` runs for an answered question.
+        assert_eq!(
+            worker.skip_dangling_staged_rows(FILE_FINGERPRINT).unwrap(),
+            2,
+            "the claimed rows this device thought it had committed are reset"
+        );
+        let skipped: i64 = worker
+            .lock()
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM staged_transactions WHERE commit_status = 'skipped'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(skipped, 2);
+    }
+
+    #[test]
+    fn the_exemption_is_read_from_the_decoded_payload_and_nothing_else_is_exempt() {
+        let (_dir, live) = voided_and_raised();
+        let account = crate::AccountId::from_uuid(
+            live.lock()
+                .conn
+                .query_row("SELECT id FROM accounts", [], |r| r.get::<_, Uuid>(0))
+                .unwrap(),
+        );
+        let rename = executor::issue(&live, meta(), rename(account, "Renamed"));
+        assert!(!rename.command.touch_exempt, "a scalar Set is not exempt");
+        let up = upload(&live, account, &[(1, -700)]);
+        let plain = executor::issue(&live, meta(), up.commit(&live, 1, true, None));
+        assert!(
+            !plain.command.touch_exempt,
+            "a row commit with no authorization keeps the strict predicate"
+        );
+        for cmd in [dismiss_cmd(&live), confirm_cmd(&live)] {
+            let local = executor::issue(&live, meta(), cmd);
+            assert!(local.command.touch_exempt);
+        }
     }
 }
 
@@ -2423,7 +2823,9 @@ mod accepted {
 mod overlay {
     use super::*;
     use crate::connectors::CONNECTOR_SECRET_REMOVED_EVENT;
-    use crate::rebase::{BlockCause, Executed, Preservation};
+    use crate::rebase::{
+        reconcile_and_replay, replay, AcceptedEvidence, BlockCause, Executed, Preservation,
+    };
     use crate::{BackupHistoryEntry, BackupHistoryKind};
     use rusqlite::params;
     use rusqlite::types::Value;
@@ -2564,7 +2966,22 @@ mod overlay {
     /// [`world`], with `before_base` run on the live vault just before the base image is taken, so
     /// a test can put device-local state in the base's copy.
     fn world_with(before_base: impl FnOnce(&DbWorker)) -> World {
-        let (dir, live) = worker();
+        world_in(worker(), before_base)
+    }
+
+    /// [`world_with`] over a vault opened with a raw key, the mode an attachment needs (its blobs
+    /// are encrypted under the DEK, which a passphrase-mode test worker does not hold).
+    fn raw_key_worker() -> (TempDir, DbWorker) {
+        let dir = TempDir::new().unwrap();
+        let live = DbWorker::open_with_raw_key(
+            dir.path().join("test.vault"),
+            vault_crypto::generate_dek().unwrap(),
+        )
+        .unwrap();
+        (dir, live)
+    }
+
+    fn world_in((dir, live): (TempDir, DbWorker), before_base: impl FnOnce(&DbWorker)) -> World {
         let account = AccountId::new();
         live.dispatch(meta(), liquid_account_cmd(account, Currency::Usd, 50_000))
             .unwrap();
@@ -4554,5 +4971,568 @@ mod overlay {
             scratch.into_swap(),
             Err(RebaseError::NotReadyToSwap)
         ));
+    }
+
+    /// A world whose base carries a recorded transaction; the id of that transaction.
+    fn world_with_a_transaction() -> (World, Uuid) {
+        let transaction = std::cell::Cell::new(None);
+        let w = world_in(raw_key_worker(), |live| {
+            let account = AccountId::new();
+            live.dispatch(meta(), liquid_account_cmd(account, Currency::Usd, 0))
+                .unwrap();
+            let id = TransactionId::new();
+            live.dispatch(
+                meta(),
+                WriteCommand::RecordTransaction {
+                    transaction_id: id,
+                    account_id: account,
+                    amount: Money::new(-500, Currency::Usd),
+                    occurred_at: chrono::DateTime::from_timestamp(1_760_000_000, 0).unwrap(),
+                },
+            )
+            .unwrap();
+            transaction.set(Some(id.as_uuid()));
+        });
+        let id = transaction.get().expect("planted");
+        (w, id)
+    }
+
+    /// A device with a pending local attach and a pulled envelope from another device: the live
+    /// vault (the attach made, two commands unpushed), the sealed remote rename, the capture the
+    /// plan is read from.
+    fn pending_attach_and_a_pulled_envelope(
+        w: &World,
+        transaction: Uuid,
+        bytes: &[u8],
+    ) -> (AttachmentId, Sealed, Preservation) {
+        let id = w
+            .live
+            .attach_document(bytes, None, None, "transaction", transaction)
+            .unwrap();
+        let device_b = other_device(&w.live, &w.dir);
+        let sealed = seal(
+            device_b.worker(),
+            &meta(),
+            &rename(w.account, "From device B"),
+        );
+        let image = w.live.capture_preservation().unwrap();
+        assert_eq!(image.local().len(), 2, "a Create and a Link are unpushed");
+        (id, sealed, image)
+    }
+
+    /// What a finished rebase of the pending attach holds, checked the same way on every driver.
+    fn assert_the_attach_was_rebased(w: &World, scratch: &Scratch<'_>) {
+        let s = scratch.worker();
+        assert_eq!(count(s, "SELECT COUNT(*) FROM attachments"), 1);
+        assert_eq!(count(s, "SELECT COUNT(*) FROM attachment_links"), 1);
+        assert_eq!(count(s, "SELECT ref_count FROM attachments"), 1);
+        assert_eq!(
+            count(
+                s,
+                "SELECT COUNT(*) FROM attachment_staging WHERE create_applied = 1"
+            ),
+            1,
+            "kept for the next replay, never doubled by the overlay"
+        );
+        // The row carries the live vault's key material (a scratch vault holds no blob files).
+        let storage = |worker: &DbWorker| -> String {
+            worker
+                .lock()
+                .conn
+                .query_row("SELECT storage_id FROM attachments", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(storage(s), storage(&w.live));
+    }
+
+    /// B2: an attachment attached on an armed device before a pull is replayed on the scratch vault,
+    /// which is the base image and holds no staging of its own: the carry puts the fields there
+    /// first, so the Create (and the Link it caused) apply, the staging is kept for the next replay,
+    /// and the live rows come back through the overlay. Without the carry the replay cannot run.
+    #[test]
+    fn a_rebase_replays_a_local_attach_from_the_carried_staging() {
+        let (w, transaction) = world_with_a_transaction();
+        let (id, sealed, image) =
+            pending_attach_and_a_pulled_envelope(&w, transaction, b"%PDF-1.4 rebased attachment");
+
+        // A scratch vault that is not a rollback of the live vault carries nothing: with no staged
+        // fields the replay stops.
+        let bare_path = w.dir.path().join("rebase").join("bare.db");
+        let mut bare = w
+            .live
+            .scratch_from_image(
+                &crate::base_image::base_image_path(&w.live.path),
+                5,
+                &bare_path,
+            )
+            .unwrap();
+        bare.apply_pulled(&[sealed.pulled(6)]).unwrap();
+        assert!(
+            bare.rebase_local(image.local()).is_err(),
+            "no staged fields: the replay stops"
+        );
+
+        let mut scratch = w.live.rollback_to(5, &w.scratch).unwrap();
+        assert_eq!(scratch.carry_attachment_staging().unwrap(), 1);
+        assert_eq!(
+            scratch.carry_attachment_staging().unwrap(),
+            0,
+            "once per scratch vault"
+        );
+        scratch.apply_pulled(&[sealed.pulled(6)]).unwrap();
+        let executed = scratch.rebase_local(image.local()).unwrap();
+        assert_eq!(
+            executed.replayed.len(),
+            2,
+            "the Create and the Link replayed"
+        );
+        scratch.overlay_class3(&image).unwrap();
+        scratch.apply_pulled_class3_effects().unwrap();
+        assert_the_attach_was_rebased(&w, &scratch);
+        assert_eq!(
+            w.live.read_attachment_bytes(id).unwrap(),
+            b"%PDF-1.4 rebased attachment"
+        );
+    }
+
+    /// F2: `replay`, the entry point a driver follows, carries the staging itself. The driver never
+    /// calls the scratch method, so a skipped step cannot reappear as `ArtifactMissing`.
+    #[test]
+    fn replay_carries_the_staging_of_a_pending_local_attach() {
+        let (w, transaction) = world_with_a_transaction();
+        let (_id, sealed, image) =
+            pending_attach_and_a_pulled_envelope(&w, transaction, b"%PDF-1.4 through replay");
+
+        let mut scratch = w.live.rollback_to(5, &w.scratch).unwrap();
+        let executed =
+            replay(&mut scratch, &[sealed.pulled(6)], image.local()).expect("the replay runs");
+        assert_eq!(
+            executed.replayed.len(),
+            2,
+            "the Create and the Link replayed"
+        );
+        scratch.overlay_class3(&image).unwrap();
+        scratch.apply_pulled_class3_effects().unwrap();
+        assert_the_attach_was_rebased(&w, &scratch);
+    }
+
+    /// F2: the same through `reconcile_and_replay`, the entry point of a device whose outbox holds
+    /// entries the service may already know.
+    #[test]
+    fn reconcile_and_replay_carries_the_staging_of_a_pending_local_attach() {
+        let (w, transaction) = world_with_a_transaction();
+        let (_id, sealed, image) =
+            pending_attach_and_a_pulled_envelope(&w, transaction, b"%PDF-1.4 through reconcile");
+        let container = sealed.container();
+
+        let mut scratch = w.live.rollback_to(5, &w.scratch).unwrap();
+        let pulled = [sealed.entry(&container, 6, None)];
+        let (_reconciliation, executed) = reconcile_and_replay(
+            &mut scratch,
+            &pulled,
+            image.local(),
+            &AcceptedEvidence::new(),
+        )
+        .expect("the replay runs");
+        assert_eq!(
+            executed.replayed.len(),
+            2,
+            "the Create and the Link replayed"
+        );
+        scratch.overlay_class3(&image).unwrap();
+        scratch.apply_pulled_class3_effects().unwrap();
+        assert_the_attach_was_rebased(&w, &scratch);
+    }
+
+    /// A Create pulled from a peer applies on the scratch vault from the artifact fields the live
+    /// vault staged after the base was taken (carried first, B2), and its staging is settled again
+    /// after the overlay put the live rows back: the applied fields are kept as an
+    /// `attachment_staging` row and the peer's staged columns of `sync_artifacts` are cleared, as a
+    /// live apply leaves them.
+    #[test]
+    fn a_pulled_create_applies_from_the_carried_artifact_staging_and_is_settled_after_the_overlay()
+    {
+        use artifacts::{key_of, opened, publish_attachment, FakeService};
+        const PDF: &[u8] = b"%PDF-1.4 from a peer";
+        const ATT: [u8; 16] = [0x77; 16];
+        let (w, _transaction) = world_with_a_transaction();
+        let (service, key) = (FakeService::default(), key_of(1, 0));
+        let published = publish_attachment(&service, &key, 0x51, ATT, PDF, "application/pdf");
+        let artifact = opened(&service, &key, &published);
+
+        // Device B has the artifact too and creates the attachment from it.
+        let device_b = other_device(&w.live, &w.dir);
+        device_b
+            .worker()
+            .materialize_attachment(1, &published.hash, &artifact)
+            .unwrap();
+        let sealed = seal(
+            device_b.worker(),
+            &meta(),
+            &WriteCommand::CreateAttachment {
+                attachment_id: AttachmentId::from_uuid(Uuid::from_bytes(ATT)),
+                original_filename: None,
+                mime_type: Some("application/pdf".to_owned()),
+                size_bytes: PDF.len() as u64,
+            },
+        );
+        // The live vault received the artifact after its base was taken, and has not applied the
+        // Create: its staged fields are in `sync_artifacts` only.
+        w.live
+            .materialize_attachment(1, &published.hash, &artifact)
+            .unwrap();
+        let staged = "SELECT COUNT(*) FROM sync_artifacts WHERE staged_storage_id IS NOT NULL";
+        assert_eq!(count(&w.live, staged), 1);
+
+        let image = w.live.capture_preservation().unwrap();
+        let mut scratch = w.live.rollback_to(5, &w.scratch).unwrap();
+        assert_eq!(
+            count(scratch.worker(), staged),
+            0,
+            "the base has no such row"
+        );
+        scratch
+            .apply_pulled(&[sealed.pulled(6)])
+            .expect("the Create finds the carried fields");
+        assert_eq!(
+            count(scratch.worker(), "SELECT COUNT(*) FROM attachments"),
+            1
+        );
+        scratch.rebase_local(image.local()).unwrap();
+        scratch.overlay_class3(&image).unwrap();
+        scratch.apply_pulled_class3_effects().unwrap();
+
+        let s = scratch.worker();
+        assert_eq!(count(s, "SELECT COUNT(*) FROM attachments"), 1);
+        assert_eq!(
+            count(s, staged),
+            0,
+            "the peer's staged columns were cleared after the overlay put the live row back"
+        );
+        assert_eq!(
+            count(
+                s,
+                "SELECT COUNT(*) FROM attachment_staging WHERE create_applied = 1"
+            ),
+            1,
+            "the applied fields are kept for the next replay"
+        );
+    }
+}
+
+// ---- the state a key-changing epoch's snapshot is exported from (personal-cfo-1cltt.6, C2) ----
+
+mod cutover_source {
+    use super::*;
+    use crate::logical_export::{export_genesis_plaintext, ExportInput};
+    use crate::sync_cutover_source::{cutover_scratch_path, CutoverSourceError};
+
+    fn live_export(worker: &DbWorker) -> Vec<u8> {
+        export_genesis_plaintext(&worker.read_connection().unwrap(), &ExportInput::default())
+            .unwrap()
+    }
+
+    fn scratch_left(live: &DbWorker) -> bool {
+        let path = cutover_scratch_path(&live.path);
+        ["", "-wal", "-shm", "-journal"].iter().any(|suffix| {
+            let mut name = path.clone().into_os_string();
+            name.push(suffix);
+            std::path::Path::new(&name).exists()
+        })
+    }
+
+    #[test]
+    fn the_state_at_the_base_is_exported_from_a_scratch_that_is_gone_afterwards() {
+        let (_dir, live, _account, _scratch) = live_with_base();
+        let before = live_export(&live);
+        let base_digest = live.base_image_status().unwrap();
+        let live_bytes = live.snapshot_bytes().unwrap();
+
+        let exported = live
+            .export_at_head(5, &[], &ExportInput::default())
+            .unwrap();
+
+        assert_eq!((exported.head, exported.base_seq), (5, 5));
+        assert_eq!(exported.plaintext, before, "the state at the base");
+        assert!(!scratch_left(&live), "the scratch is deleted");
+        assert_eq!(live.base_image_status().unwrap(), base_digest);
+        assert_eq!(
+            live.snapshot_bytes().unwrap(),
+            live_bytes,
+            "the live vault is byte-identical"
+        );
+    }
+
+    #[test]
+    fn a_pending_local_command_is_never_in_the_snapshot() {
+        let (_dir, live, _account, _scratch) = live_with_base();
+        let at_base = live_export(&live);
+        // A local command taken after the base: applied on the live vault, and queued in the
+        // outbox because no envelope has sequenced it.
+        live.dispatch(
+            meta(),
+            liquid_account_cmd(AccountId::new(), Currency::Usd, 7_000),
+        )
+        .unwrap();
+        let queued: i64 = live
+            .lock()
+            .conn
+            .query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(queued, 1, "the command is pending in the outbox");
+        assert_ne!(
+            live_export(&live),
+            at_base,
+            "the live vault holds its effect"
+        );
+
+        let exported = live
+            .export_at_head(5, &[], &ExportInput::default())
+            .unwrap();
+
+        assert_eq!(
+            exported.plaintext, at_base,
+            "the snapshot equals the log at the head, without the pending command"
+        );
+        assert!(!scratch_left(&live));
+    }
+
+    #[test]
+    fn the_pulled_tail_is_applied_and_the_pending_command_is_still_absent() {
+        let (dir, live, account, _scratch) = live_with_base();
+        let device_b = other_device(&live, &dir);
+        let first = seal(
+            device_b.worker(),
+            &meta(),
+            &rename(account, "From device B"),
+        );
+        let second = seal(
+            device_b.worker(),
+            &meta(),
+            &liquid_account_cmd(AccountId::new(), Currency::Usd, 1_000),
+        );
+        let expected = live_export(device_b.worker());
+        live.dispatch(
+            meta(),
+            liquid_account_cmd(AccountId::new(), Currency::Usd, 7_000),
+        )
+        .unwrap();
+
+        let exported = live
+            .export_at_head(
+                7,
+                &[first.pulled(6), second.pulled(7)],
+                &ExportInput::default(),
+            )
+            .unwrap();
+
+        assert_eq!(exported.head, 7);
+        assert_eq!(
+            exported.plaintext, expected,
+            "the base plus the log through the head, and nothing else"
+        );
+        assert!(!scratch_left(&live));
+    }
+
+    #[test]
+    fn without_a_valid_base_nothing_is_exported_and_the_live_vault_is_not_the_fallback() {
+        let (_dir, live) = worker();
+        let error = live
+            .export_at_head(0, &[], &ExportInput::default())
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CutoverSourceError::NoValidBase(BaseImageStatus::SyncOff)
+            ),
+            "{error:?}"
+        );
+        assert!(!scratch_left(&live));
+
+        // A base that no longer matches its recorded digest reads as no base at all.
+        let (_dir, live, _account, _scratch) = live_with_base();
+        let image = crate::base_image::base_image_path(&live.path);
+        std::fs::write(&image, b"not the base image").unwrap();
+        live.reconcile_base_image().unwrap();
+        let error = live
+            .export_at_head(5, &[], &ExportInput::default())
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CutoverSourceError::NoValidBase(BaseImageStatus::NoBase)
+            ),
+            "{error:?}"
+        );
+        assert!(!scratch_left(&live));
+    }
+
+    #[test]
+    fn a_tail_that_is_not_exactly_the_envelopes_after_the_base_is_refused() {
+        let (dir, live, account, _scratch) = live_with_base();
+        let device_b = other_device(&live, &dir);
+        let first = seal(device_b.worker(), &meta(), &rename(account, "B"));
+        let second = seal(
+            device_b.worker(),
+            &meta(),
+            &liquid_account_cmd(AccountId::new(), Currency::Usd, 1_000),
+        );
+        let input = ExportInput::default();
+        // A hole at the front, a hole at the end, and a head behind the base.
+        for (head, tail) in [
+            (7, vec![second.pulled(7)]),
+            (7, vec![first.pulled(6)]),
+            (7, vec![second.pulled(7), first.pulled(6)]),
+        ] {
+            let error = live.export_at_head(head, &tail, &input).unwrap_err();
+            assert!(
+                matches!(error, CutoverSourceError::TailNotContiguous { .. }),
+                "{error:?}"
+            );
+        }
+        let error = live.export_at_head(4, &[], &input).unwrap_err();
+        assert!(
+            matches!(error, CutoverSourceError::HeadBehindBase { .. }),
+            "{error:?}"
+        );
+        assert!(!scratch_left(&live));
+    }
+
+    #[test]
+    fn a_fork_in_the_tail_is_surfaced_and_the_scratch_is_still_deleted() {
+        let (dir, live, account, _scratch) = live_with_base();
+        let device_b = other_device(&live, &dir);
+        let mut tampered = seal(device_b.worker(), &meta(), &rename(account, "B"));
+        tampered.plaintext.write_set_hash[0] ^= 0xff;
+        let before = live.snapshot_bytes().unwrap();
+        let error = live
+            .export_at_head(6, &[tampered.pulled(6)], &ExportInput::default())
+            .unwrap_err();
+        assert!(
+            matches!(error, CutoverSourceError::Rebase(RebaseError::Fork(_))),
+            "{error:?}"
+        );
+        assert!(!scratch_left(&live), "no copy of the vault is left behind");
+        assert_eq!(live.snapshot_bytes().unwrap(), before);
+    }
+
+    #[test]
+    fn a_scratch_left_by_a_crashed_attempt_is_replaced() {
+        let (_dir, live, _account, _scratch) = live_with_base();
+        let path = cutover_scratch_path(&live.path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"left by a crash").unwrap();
+        let exported = live
+            .export_at_head(5, &[], &ExportInput::default())
+            .unwrap();
+        assert_eq!(exported.head, 5);
+        assert!(!scratch_left(&live));
+    }
+
+    /// The crash leftover is removed when the worker opens, with its side files, and the orphan
+    /// sweep that stood down while it existed runs again.
+    #[test]
+    fn a_scratch_left_by_a_crash_is_removed_when_the_worker_opens_and_the_sweep_runs() {
+        let (_dir, live, _account, _scratch) = live_with_base();
+        let path = live.path.clone();
+        let scratch = cutover_scratch_path(&path);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut name = scratch.clone().into_os_string();
+            name.push(suffix);
+            std::fs::write(name, b"left by a crash").unwrap();
+        }
+        let blobs = crate::attachments::blobs_dir(&path);
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::write(blobs.join("orphan.bin"), b"named by nothing").unwrap();
+        assert!(crate::base_image::swap_or_rebase_in_progress(&path));
+        assert_eq!(
+            live.sweep_orphan_blobs().unwrap(),
+            0,
+            "the sweep stands down while the scratch exists"
+        );
+        drop(live);
+
+        let reopened = DbWorker::open(&path, KEY).unwrap();
+
+        assert!(
+            !scratch_left(&reopened),
+            "the scratch and its side files are gone"
+        );
+        assert!(!crate::base_image::swap_or_rebase_in_progress(&path));
+        assert_eq!(reopened.sweep_orphan_blobs().unwrap(), 1, "the sweep runs");
+        assert!(
+            matches!(
+                reopened.base_image_status().unwrap(),
+                BaseImageStatus::Ready { base_seq: 5 }
+            ),
+            "nothing resumes from the scratch and the base is untouched"
+        );
+    }
+
+    /// A rotation removes a present scratch before it re-encrypts the Sync images, so no copy of
+    /// the vault survives under the retired key.
+    #[test]
+    fn a_rotation_removes_a_present_scratch_before_it_rekeys_the_images() {
+        let dir = TempDir::new().unwrap();
+        let live = DbWorker::open_with_raw_key(
+            dir.path().join("vault.db"),
+            vault_crypto::generate_dek().unwrap(),
+        )
+        .unwrap();
+        live.dispatch(
+            meta(),
+            liquid_account_cmd(AccountId::new(), Currency::Usd, 50_000),
+        )
+        .unwrap();
+        live.initialize_base_image(5).unwrap();
+        let scratch = cutover_scratch_path(&live.path);
+        std::fs::write(&scratch, b"a copy of the vault under the old key").unwrap();
+        let new_dek = vault_crypto::generate_dek().unwrap();
+        let new_db = dir.path().join("vault.db.rekey-new");
+        live.prepare_rekeyed_copy(&new_dek, &new_db).unwrap();
+
+        let images = live.prepare_rekeyed_images(&new_dek, &new_db).unwrap();
+
+        assert!(!scratch_left(&live), "the scratch is removed first");
+        assert_eq!(images.len(), 1, "only the base image is re-encrypted");
+    }
+
+    /// An export that starts once a rotation has begun is refused: a scratch built then would sit
+    /// under the key the rotation retires.
+    #[test]
+    fn an_export_is_refused_while_a_rotation_is_in_flight() {
+        let dir = TempDir::new().unwrap();
+        let live = DbWorker::open_with_raw_key(
+            dir.path().join("vault.db"),
+            vault_crypto::generate_dek().unwrap(),
+        )
+        .unwrap();
+        live.initialize_base_image(5).unwrap();
+        let new_db = dir.path().join("vault.db.rekey-new");
+        live.prepare_rekeyed_copy(&vault_crypto::generate_dek().unwrap(), &new_db)
+            .unwrap();
+
+        let error = live
+            .export_at_head(5, &[], &ExportInput::default())
+            .unwrap_err();
+
+        assert!(
+            matches!(error, CutoverSourceError::RotationInFlight),
+            "{error:?}"
+        );
+        assert!(!scratch_left(&live));
+    }
+
+    #[test]
+    fn the_scratch_carries_the_reserved_name_so_a_sweep_stands_down_while_it_exists() {
+        let (_dir, live, _account, _scratch) = live_with_base();
+        let name = cutover_scratch_path(&live.path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(crate::base_image::REBASE_ARTIFACT_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix)));
     }
 }

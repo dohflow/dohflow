@@ -66,9 +66,10 @@ pnpm test
 pnpm run build
 ```
 
-**One build at a time** — this is an 8 GB machine, and other role sessions may
-be open. Never claim a gate passed unless it ran and passed. Name any gate you
-could not run, and why.
+**One heavy build at a time across all DohFlow work**: record the admission
+before you start one (`WORKFLOW_ROLES.md`, "Usage and hardware constraints");
+other role sessions may be open. Never claim a gate passed unless it ran and
+passed. Name any gate you could not run, and why.
 
 ## Escalation
 
@@ -105,3 +106,6 @@ Then **stop.** Do not keep editing while an escalation is open.
    permission to merge. Your worktree denies `\bd close`, `gh pr merge` and
    `gh api` for exactly this reason — do not route around them.
 6. Notify the review session with the PR number and candidate SHA.
+7. Do the worktree closeout check (`WORKFLOW_ROLES.md`, "Rules per role",
+   "Everyone, at closeout") and put its result in your handoff. It adds no
+   cleanup permission.

@@ -1975,7 +1975,7 @@ fn pulled_confirm(worker: &DbWorker, base: i64, generation: u32) {
 }
 
 /// Whether this device's own answer to the file's question lost, as the file layer derives it.
-fn own_answer_lost(worker: &DbWorker) -> bool {
+pub(super) fn own_answer_lost(worker: &DbWorker) -> bool {
     let conn = worker.read_connection().unwrap();
     let ids = crate::file_import::derived_ids(&conn).unwrap();
     let row = crate::apply::restore_question::question_row(&conn, &ids, &fingerprint())
@@ -1986,7 +1986,7 @@ fn own_answer_lost(worker: &DbWorker) -> bool {
 
 /// A vault with a voided file and a pending question, **with Sync on** (a base image at server seq 5),
 /// so a command issued here writes a `sync_outbox` row.
-fn voided_and_raised() -> (tempfile::TempDir, DbWorker) {
+pub(super) fn voided_and_raised() -> (tempfile::TempDir, DbWorker) {
     let (dir, worker) = worker();
     let account = account(&worker, "Checking");
     let up = imported(&worker, account, &[(1, -700), (2, -900)]);
