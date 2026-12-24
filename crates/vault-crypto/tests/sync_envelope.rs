@@ -3,12 +3,17 @@
 //! membership window, tamper resistance, and a guard that the receiver path is the only
 //! production `EnvelopeOpener`.
 
+mod common;
+
+use common::register::MemoryRegisterStore;
 use ed25519_dalek::{Signer, SigningKey};
+use platform_mock::MockWitness;
+use platform_traits::CounterContext;
 use sha2::{Digest, Sha256};
 use sync_core::envelope::{EnvelopePlaintext, IdempotencyKey, ImmutableMeta};
 use sync_core::header::{
     encode_container, parse_container, ClearHeader, Fingerprint, IdempotencyKeyTag,
-    ManifestCommitment, NonceDomain, ObjectKind, OBJECT_ENVELOPE,
+    ManifestCommitment, NonceDomain, ObjectKind, OBJECT_ENVELOPE, OBJECT_SNAPSHOT,
 };
 use sync_core::membership::{
     device_fingerprint, verify_chain, Action, EpochBody, MembershipBody, Reason, Recipient,
@@ -16,9 +21,10 @@ use sync_core::membership::{
 };
 use sync_core::producer::{verify_before_upload, ProducerError};
 use vault_crypto::sync::{idempotency_key_tag, idempotency_tag_key, TagSecret};
+use vault_crypto::sync_counter::CounterRegister;
 use vault_crypto::sync_envelope::{
-    aead_key, seal_envelope, EpochKey, KeyError, ObjectType, ReceiverOpener, SealError,
-    SealerIdentity,
+    aead_key, seal_envelope, seal_for_upload, EpochKey, KeyError, ObjectType, ReceiverOpener,
+    SealError, SealForUploadError, SealerIdentity,
 };
 use vault_crypto::sync_keys::tag_key_commitment;
 use vault_crypto::SecretBytes;
@@ -382,6 +388,85 @@ fn the_counter_is_the_callers_and_a_reused_counter_gives_the_same_nonce() {
             .unwrap()
             .ciphertext
     );
+}
+
+// ---- seal for upload ----------------------------------------------------------------------
+
+fn context_of(dev: &Dev) -> CounterContext {
+    CounterContext {
+        vault_id: VAULT,
+        key_epoch: 1,
+        fingerprint: *dev.fingerprint().as_bytes(),
+        object_type: OBJECT_ENVELOPE,
+    }
+}
+
+#[test]
+fn a_reservation_for_another_context_seals_nothing() {
+    let (a, b) = (Dev::new(0xa1), Dev::new(0xb1));
+    let state = chain(&a, &b);
+    let key = epoch_key(VAULT, 1, K1);
+    let (header, plaintext) = parts(&a, 1, 1, 0);
+    let bytes = plaintext.encode().unwrap();
+    let (store, witness) = (MemoryRegisterStore::new(), MockWitness::new());
+    let register = CounterRegister::new(&store, &witness);
+
+    let good = context_of(&a);
+    let others = [
+        CounterContext {
+            vault_id: [9; 16],
+            ..good
+        },
+        CounterContext {
+            key_epoch: 2,
+            ..good
+        },
+        context_of(&b),
+        CounterContext {
+            object_type: OBJECT_SNAPSHOT,
+            ..good
+        },
+    ];
+    for context in others {
+        let result = seal_for_upload(
+            &key,
+            &state,
+            &a.identity(),
+            &header,
+            register.reserve(&context).unwrap(),
+            &bytes,
+            // Only the check of a sealed container asks for the tag.
+            |_: &IdempotencyKey| -> IdempotencyKeyTag { panic!("something was sealed") },
+        );
+        assert!(matches!(
+            result,
+            Err(SealForUploadError::ReservationMismatch)
+        ));
+    }
+}
+
+#[test]
+fn the_sealed_header_carries_the_reserved_counter_not_the_callers() {
+    let (a, b) = (Dev::new(0xa1), Dev::new(0xb1));
+    let state = chain(&a, &b);
+    let key = epoch_key(VAULT, 1, K1);
+    let (header, plaintext) = parts(&a, 1, 1, 99);
+    let (store, witness) = (MemoryRegisterStore::new(), MockWitness::new());
+    let register = CounterRegister::new(&store, &witness);
+    drop(register.reserve(&context_of(&a)).unwrap());
+
+    let approved = seal_for_upload(
+        &key,
+        &state,
+        &a.identity(),
+        &header,
+        register.reserve(&context_of(&a)).unwrap(),
+        &plaintext.encode().unwrap(),
+        tag_for,
+    )
+    .expect("coherent and sealed");
+    let sealed = parse_container(approved.bytes()).unwrap();
+    assert_eq!(sealed.header.invocation_counter, 1);
 }
 
 // ---- the receiver path --------------------------------------------------------------------

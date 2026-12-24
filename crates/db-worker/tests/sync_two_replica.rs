@@ -21,10 +21,11 @@
 //! * K1's "no service call" and K2's "nothing applied", which need a caller to observe;
 //! * installing the rebuilt vault as the live one. A reopened scratch file is not an install.
 //!
-//! The last three tests are different: they call the client interface `db_worker::sync_push`, which
-//! is not implemented and answers `Unavailable`, so they are **expected to fail** until a push
-//! exists. They state the lost-acknowledgement retry with an honest pull, with the accepted
-//! position missing from it, and with another envelope there.
+//! The tests from `outbox_row` down are different: they call the client push,
+//! `db_worker::sync_push`, against the same in-memory log. Three state the lost-acknowledgement
+//! retry with an honest pull, with the accepted position missing from it, and with another envelope
+//! there; the rest state what a push refuses or keeps, and a confirmation below the base. The "not
+//! covered" list above is about T1 to T6.
 
 #![allow(dead_code)]
 
@@ -58,13 +59,15 @@ use db_worker::sync_push::{
 use db_worker::{ActorType, DbWorker, Outcome, WriteCommand};
 use log_service::{LogService, Refused};
 use platform_mock::{MockSecretStore, MockWitness};
+use platform_traits::{CounterContext, RollbackWitness};
 use rusqlite::OptionalExtension;
 use snapshot_service::{Credential, FakeSnapshotService};
 use sync_core::envelope::{
     check_envelope, BoundManifest, EnvelopePlaintext, IdempotencyKey, ImmutableMeta, ReceiverError,
 };
 use sync_core::header::{
-    parse_container, ClearHeader, IdempotencyKeyTag, NonceDomain, ObjectKind, OBJECT_ENVELOPE,
+    encode_container, parse_container, ClearHeader, IdempotencyKeyTag, NonceDomain, ObjectKind,
+    OBJECT_ENVELOPE,
 };
 use sync_core::membership::{
     verify_chain, Action, ChainError, EpochAtPosition, MembershipBody, Reason, SignedRecord,
@@ -74,6 +77,7 @@ use sync_core::producer::{verify_before_upload, EnvelopeOpener, UploadApproved};
 use sync_core::status::{EngineVersion, SyncStatus};
 use uuid::Uuid;
 use vault_crypto::sync::{idempotency_key_tag, idempotency_tag_key, TagSecret};
+use vault_crypto::sync_counter::{LostReason, NonceError};
 use vault_crypto::sync_custody::SyncKeyCustody;
 use vault_crypto::sync_envelope::{
     classify_envelope, seal_envelope, EpochKey, InvalidReason, OpenFailure, ReceiverOpener,
@@ -1462,6 +1466,12 @@ fn lose_the_answer_then_retry(after_retry: AfterRetry) {
     assert_eq!(log.head_seq(), 1, "one append");
     assert_eq!(next_counters(&worker, &b.keys), [1]);
     assert_eq!(outbox_row(&worker, command_id), left);
+    // The base moves to the accepted head only with the confirmation.
+    let base_seq = if left.is_none() { 1 } else { 0 };
+    assert_eq!(
+        base_row(&worker).map(|(seq, _, state)| (seq, state)),
+        Some((base_seq, "Ready".to_owned()))
+    );
 
     drop(worker);
     let worker = DbWorker::open_with_raw_key(&path, copy_dek(&dek)).unwrap();
@@ -1482,4 +1492,274 @@ fn a_bound_command_missing_from_the_pulled_log_is_kept_as_a_lost_write() {
 #[test]
 fn a_different_envelope_at_the_bound_position_is_a_fork_and_keeps_the_command() {
     lose_the_answer_then_retry(AfterRetry::Replaced);
+}
+
+/// A log that counts its calls and answers every push with `seq`.
+struct Answers {
+    seq: u64,
+    pushes: usize,
+    pulls: usize,
+}
+
+impl ClientLog for Answers {
+    fn push(&mut self, _: u64, _: &UploadApproved) -> Result<Accepted, LogError> {
+        self.pushes += 1;
+        Ok(Accepted {
+            seq: self.seq,
+            result_ref: None,
+        })
+    }
+
+    fn pull(&mut self, _: u64) -> Result<Vec<PulledEntry>, LogError> {
+        self.pulls += 1;
+        Ok(Vec::new())
+    }
+}
+
+/// What one push answered, the outbox it left and the register's next counters.
+type PushedOnce = (
+    Result<Vec<Confirmed>, PushError>,
+    Vec<(Uuid, String)>,
+    Vec<i64>,
+);
+
+/// B with `renames` unpushed renames, pushed once against `log`.
+fn push_b_once(renames: &[&str], witnessed: Option<u64>, log: &mut Answers) -> PushedOnce {
+    let founder = Founder::armed();
+    let enrolled = enroll(&founder);
+    let (_dir, worker) = second_replica(&founder, &enrolled);
+    for name in renames {
+        rename(&worker, founder.account, name);
+    }
+    let b = sealer(
+        founder.vault_id(),
+        SECOND_DEVICE_ID,
+        &enrolled.enrollment.secrets,
+        &enrolled.chain_b,
+    );
+    let device = PushDevice {
+        device_id: b.device_id,
+        keys: &b.keys,
+        epoch_key: &b.key,
+        tag_secret: &b.secret,
+        chain: b.chain,
+    };
+    let witness = MockWitness::new();
+    if let Some(next) = witnessed {
+        witness
+            .advance_counter(
+                &CounterContext {
+                    vault_id: founder.vault_id(),
+                    key_epoch: 1,
+                    fingerprint: *b.keys.public().fingerprint.as_bytes(),
+                    object_type: OBJECT_ENVELOPE,
+                },
+                next,
+            )
+            .unwrap();
+    }
+    let result = push_pending(&worker, log, &device, &witness);
+    (result, outbox(&worker), next_counters(&worker, &b.keys))
+}
+
+#[test]
+fn a_second_unsealed_command_is_refused_before_anything_is_reserved_or_sent() {
+    let mut log = Answers {
+        seq: 1,
+        pushes: 0,
+        pulls: 0,
+    };
+    let (result, rows, counters) = push_b_once(&["B", "C"], None, &mut log);
+    assert_eq!(result, Err(PushError::Unsupported));
+    assert_eq!((log.pushes, log.pulls), (0, 0));
+    assert!(rows.iter().all(|(_, state)| state == "Pending"), "{rows:?}");
+    assert_eq!(rows.len(), 2);
+    assert!(counters.is_empty());
+}
+
+/// The witness has seen a counter the register has no record of, as after a restore.
+#[test]
+fn a_register_behind_its_witness_seals_and_sends_nothing() {
+    let mut log = Answers {
+        seq: 1,
+        pushes: 0,
+        pulls: 0,
+    };
+    let (result, rows, counters) = push_b_once(&["B"], Some(3), &mut log);
+    assert_eq!(
+        result,
+        Err(PushError::Counter(NonceError::NonceStateLost(
+            LostReason::RegisterMissing
+        )))
+    );
+    assert_eq!((log.pushes, log.pulls), (0, 0));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, "Pending");
+    assert!(counters.is_empty());
+}
+
+/// The command was recorded (`Pending`) or sealed (`Approved`) by another version of the app.
+#[test]
+fn a_command_from_another_engine_or_schema_version_is_refused_before_reserve_or_send() {
+    let founder = Founder::armed();
+    let enrolled = enroll(&founder);
+    let (_dir, worker) = second_replica(&founder, &enrolled);
+    let command_id = rename(&worker, founder.account, "B");
+    let b = sealer(
+        founder.vault_id(),
+        SECOND_DEVICE_ID,
+        &enrolled.enrollment.secrets,
+        &enrolled.chain_b,
+    );
+    let device = PushDevice {
+        device_id: b.device_id,
+        keys: &b.keys,
+        epoch_key: &b.key,
+        tag_secret: &b.secret,
+        chain: b.chain,
+    };
+    let witness = MockWitness::new();
+    // Answers a position that does not follow the base, so a push that sends stays `Approved`.
+    let mut log = Answers {
+        seq: 5,
+        pushes: 0,
+        pulls: 0,
+    };
+    let record = |engine: &str, schema: i64| {
+        worker
+            .read_connection()
+            .unwrap()
+            .execute(
+                "UPDATE operation_log SET engine_version = ?2, vault_schema_version = ?3
+                  WHERE command_id = ?1",
+                rusqlite::params![command_id, engine, schema],
+            )
+            .unwrap();
+    };
+    worker
+        .read_connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER operation_log_no_update;")
+        .unwrap();
+    let engine_now = db_worker::ENGINE_VERSION;
+    let schema_now = worker.schema_version();
+
+    for (engine, schema) in [
+        ("dohflow-engine-0", schema_now),
+        (engine_now, schema_now - 1),
+    ] {
+        record(engine, schema);
+        assert_eq!(
+            push_pending(&worker, &mut log, &device, &witness),
+            Err(PushError::VersionMismatch)
+        );
+        assert_eq!(log.pushes, 0);
+        assert_eq!(outbox(&worker), [(command_id, "Pending".to_owned())]);
+        assert!(next_counters(&worker, &b.keys).is_empty());
+    }
+
+    // With the versions back the same command is sealed, sent and left `Approved`.
+    record(engine_now, schema_now);
+    assert!(matches!(
+        push_pending(&worker, &mut log, &device, &witness),
+        Err(PushError::Fork { .. })
+    ));
+    let saved = outbox_row(&worker, command_id)
+        .and_then(|(_, bytes, _)| bytes)
+        .unwrap();
+
+    let other_engine: fn(&mut ClearHeader) = |h| h.engine_version = "dohflow-engine-0".to_owned();
+    let other_schema: fn(&mut ClearHeader) = |h| h.schema_version -= 1;
+    for change in [other_engine, other_schema] {
+        let container = parse_container(&saved).unwrap();
+        let mut header = container.header.clone();
+        change(&mut header);
+        let other = encode_container(&header, container.ciphertext).unwrap();
+        worker
+            .read_connection()
+            .unwrap()
+            .execute(
+                "UPDATE sync_outbox SET sealed_container = ?2 WHERE command_id = ?1",
+                rusqlite::params![command_id, other],
+            )
+            .unwrap();
+        assert_eq!(
+            push_pending(&worker, &mut log, &device, &witness),
+            Err(PushError::VersionMismatch)
+        );
+        assert_eq!((log.pushes, log.pulls), (1, 0), "only the control was sent");
+        assert_eq!(outbox(&worker), [(command_id, "Approved".to_owned())]);
+        assert_eq!(next_counters(&worker, &b.keys), [1]);
+    }
+}
+
+/// A rebase can leave a `Bound` entry below the base. It is confirmed without moving the base.
+#[test]
+fn a_bound_command_below_the_base_is_confirmed_and_the_base_stays() {
+    let founder = Founder::armed();
+    let enrolled = enroll(&founder);
+    let (_dir, worker) = second_replica(&founder, &enrolled);
+    let command_id = rename(&worker, founder.account, "B");
+    let mut log = LogService::new(founder.vault_id(), enrolled.chain_a.clone());
+    let b = sealer(
+        founder.vault_id(),
+        SECOND_DEVICE_ID,
+        &enrolled.enrollment.secrets,
+        &enrolled.chain_b,
+    );
+    let device = PushDevice {
+        device_id: b.device_id,
+        keys: &b.keys,
+        epoch_key: &b.key,
+        tag_secret: &b.secret,
+        chain: b.chain,
+    };
+    let witness = MockWitness::new();
+    let mut wire = Wire {
+        log: &mut log,
+        worker: &worker,
+        keys: &b.keys,
+        command_id,
+        lose_answer: false,
+        tail: Tail::Omitted,
+        sent: Vec::new(),
+        answered: false,
+        row_at_pull: None,
+    };
+    assert_eq!(
+        push_pending(&worker, &mut wire, &device, &witness),
+        Err(PushError::LostWrite { command_id, seq: 1 })
+    );
+
+    worker
+        .read_connection()
+        .unwrap()
+        .execute("UPDATE sync_base SET base_seq = 2 WHERE singleton = 1", [])
+        .unwrap();
+    wire.tail = Tail::Honest;
+    assert_eq!(
+        push_pending(&worker, &mut wire, &device, &witness),
+        Ok(vec![Confirmed { command_id, seq: 1 }])
+    );
+    assert_eq!(wire.sent.len(), 1, "a Bound entry is not sent again");
+    assert_eq!(outbox_row(&worker, command_id), None);
+    assert_eq!(base_row(&worker).map(|(seq, _, _)| seq), Some(2));
+}
+
+#[test]
+fn a_position_that_does_not_follow_the_base_is_a_fork_and_is_not_bound() {
+    let mut log = Answers {
+        seq: 5,
+        pushes: 0,
+        pulls: 0,
+    };
+    let (result, rows, counters) = push_b_once(&["B"], None, &mut log);
+    assert!(
+        matches!(result, Err(PushError::Fork { seq: 5, .. })),
+        "{result:?}"
+    );
+    assert_eq!((log.pushes, log.pulls), (1, 0));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, "Approved");
+    assert_eq!(counters, [1]);
 }
