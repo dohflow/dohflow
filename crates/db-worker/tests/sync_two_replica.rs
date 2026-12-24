@@ -2,46 +2,78 @@
 //! same-key grant through the existing record acceptance, built from the founder's genesis, then
 //! the same account renamed on both while neither has pushed or pulled.
 //!
-//! This file holds only what runs against existing code. No push, pull or queue resolution is
-//! exercised: there is no client for them yet. The founder's `add` and grant records are signed
-//! here with the public signing and sealing functions and handed to each device in memory.
+//! The founder's `add` and grant records are signed here with the public signing and sealing
+//! functions and handed to each device in memory.
+//!
+//! There is no Sync client engine yet. T1 to T6 join the existing public pieces themselves (seal,
+//! producer check, receiver checks, rollback, reconcile and replay) against the in-memory log in
+//! `support/log_service.rs`. They show that the pieces join, **not** that a client does it.
+//! Not covered, because the production code does not exist:
+//!
+//! * push: reserving the invocation counter, and persisting an outbox entry as `Approved` or
+//!   `Bound` (every entry here stays `Pending`, and each key seals once under counter 0). So also
+//!   not covered: a push whose acknowledgement is lost, then a reopen and a retry of the identical
+//!   bytes with no new reservation, one append and a durable `Bound`;
+//! * pull: a client cursor, and fetching or positioning records;
+//! * Keep queued: `queued_groups`, `keep_queued`, its refusal of a group that is not one
+//!   `queue_choose` command (K4), a derived "resolved" state, and doing nothing when the same
+//!   group is chosen again (T5 composes the choice by hand, once);
+//! * K1's "no service call" and K2's "nothing applied", which need a caller to observe;
+//! * installing the rebuilt vault as the live one. A reopened scratch file is not an install.
 
 #![allow(dead_code)]
 
 #[path = "support/artifacts.rs"]
 mod artifacts;
 mod common;
+#[path = "support/log_service.rs"]
+mod log_service;
 #[path = "../../vault-crypto/tests/common/snapshot_service.rs"]
 mod snapshot_service;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::{meta, sample_account};
 use core_ledger::AccountId;
+use db_worker::base_image::{base_image_path, BaseImageStatus};
+use db_worker::payload::{decode_payload, PAYLOAD_SCHEMA_VERSION};
+use db_worker::rebase::{
+    reconcile_and_replay, AcceptedEvidence, Executed, LocalCommand, OutboxEntryState,
+    PulledEnvelope, PulledLogEntry, QueueCause, QueueReason, RebaseError, Scratch,
+};
 use db_worker::sync_bootstrap::{bootstrap_replica, ReplicaSource};
 use db_worker::sync_enable::{enable_sync, EnableOutcome, EnablingDevice};
 use db_worker::sync_genesis;
 use db_worker::sync_genesis_gap::{fetch_genesis, reconcile_genesis_gap_with, Armed, GenesisProof};
-use db_worker::{DbWorker, Outcome, WriteCommand};
+use db_worker::{ActorType, DbWorker, Outcome, WriteCommand};
+use log_service::{LogService, Refused};
 use platform_mock::{MockSecretStore, MockWitness};
 use snapshot_service::{Credential, FakeSnapshotService};
-use sync_core::envelope::{BoundManifest, EnvelopePlaintext, IdempotencyKey, ImmutableMeta};
-use sync_core::header::{ClearHeader, IdempotencyKeyTag, NonceDomain, ObjectKind, OBJECT_ENVELOPE};
+use sync_core::envelope::{
+    check_envelope, BoundManifest, EnvelopePlaintext, IdempotencyKey, ImmutableMeta, ReceiverError,
+};
+use sync_core::header::{
+    parse_container, ClearHeader, IdempotencyKeyTag, NonceDomain, ObjectKind, OBJECT_ENVELOPE,
+};
 use sync_core::membership::{
     verify_chain, Action, ChainError, EpochAtPosition, MembershipBody, Reason, SignedRecord,
     VerifiedState, KEM_ID, MAX_EPOCH_BODY, SUITE_ID,
 };
+use sync_core::producer::{verify_before_upload, EnvelopeOpener, UploadApproved};
 use sync_core::status::{EngineVersion, SyncStatus};
 use uuid::Uuid;
 use vault_crypto::sync::{idempotency_key_tag, idempotency_tag_key, TagSecret};
 use vault_crypto::sync_custody::SyncKeyCustody;
 use vault_crypto::sync_envelope::{
-    classify_envelope, seal_envelope, EpochKey, InvalidReason, OpenFailure, SealerIdentity, Verdict,
+    classify_envelope, seal_envelope, EpochKey, InvalidReason, OpenFailure, ReceiverOpener,
+    SealerIdentity, Verdict,
 };
 use vault_crypto::sync_keys::DeviceKeys;
 use vault_crypto::sync_records::{
     accept_records, seal_epoch_record, sign_membership, AcceptError, RecipientKeys, SealSpec,
 };
+use vault_crypto::{derive_kek, generate_salt, unwrap_dek, wrap_dek, Dek, Profile};
 
 const FOUNDER: EnablingDevice = EnablingDevice {
     device_id: [0xa1; 16],
@@ -284,6 +316,19 @@ impl Enrolled {
 /// The second device's vault, built from the founder's published genesis with the key the grant
 /// gave it.
 fn second_replica(founder: &Founder, enrolled: &Enrolled) -> (tempfile::TempDir, DbWorker) {
+    second_replica_keyed(
+        founder,
+        enrolled,
+        &Arc::new(vault_crypto::generate_dek().unwrap()),
+    )
+}
+
+/// [`second_replica`] under a data key the caller keeps, so that it can reopen a file.
+fn second_replica_keyed(
+    founder: &Founder,
+    enrolled: &Enrolled,
+    dek: &Arc<Dek>,
+) -> (tempfile::TempDir, DbWorker) {
     let dir = tempfile::tempdir().unwrap();
     let genesis = founder.genesis();
     let key = enrolled.key_b(founder);
@@ -305,7 +350,7 @@ fn second_replica(founder: &Founder, enrolled: &Enrolled) -> (tempfile::TempDir,
     .unwrap();
     let replica = bootstrap_replica(
         &dir.path().join("b.vault"),
-        &Arc::new(vault_crypto::generate_dek().unwrap()),
+        dek,
         &ReplicaSource {
             vault_id: founder.vault_id(),
             root: 0,
@@ -541,7 +586,7 @@ fn a_vault_that_never_enabled_sync_records_nothing_to_send() {
     for table in ["sync_outbox", "sync_base", "outbox_queue"] {
         assert_eq!(count(&worker, table), 0, "{table}");
     }
-    assert!(!db_worker::base_image::base_image_path(worker.db_path()).exists());
+    assert!(!base_image_path(worker.db_path()).exists());
 }
 
 /// K2, receiver half: one flipped ciphertext byte does not open. That nothing is applied needs the
@@ -591,4 +636,591 @@ fn an_envelope_sealed_by_a_device_outside_the_chain_does_not_open() {
         founder_verdict(&founder, &enrolled, &container),
         Verdict::Invalid(InvalidReason::Open(OpenFailure::DeviceOutsideEpoch))
     );
+}
+
+/// One device's sealing identity and the key material it verified for itself.
+struct Sealer<'a> {
+    vault_id: [u8; 16],
+    device_id: [u8; 16],
+    keys: DeviceKeys,
+    key: EpochKey,
+    secret: TagSecret,
+    chain: &'a VerifiedState,
+}
+
+fn sealer<'a>(
+    vault_id: [u8; 16],
+    device_id: [u8; 16],
+    secrets: &MockSecretStore,
+    chain: &'a VerifiedState,
+) -> Sealer<'a> {
+    let custody = SyncKeyCustody::new(secrets, vault_id);
+    Sealer {
+        vault_id,
+        device_id,
+        keys: custody.load_device_keys().unwrap(),
+        key: custody.load_epoch_key(chain, 1).unwrap(),
+        secret: custody.load_tag_secret(chain).unwrap(),
+        chain,
+    }
+}
+
+/// A pulled envelope this device opened and checked.
+struct Opened {
+    seq: u64,
+    bytes: Vec<u8>,
+    header: ClearHeader,
+    plaintext: EnvelopePlaintext,
+}
+
+impl Sealer<'_> {
+    fn tag(&self, key: &IdempotencyKey) -> IdempotencyKeyTag {
+        tag_of(&self.secret, &self.vault_id, key)
+    }
+
+    /// Seal `local` as recorded and pass it through the producer's own receiver check. The
+    /// envelope names the Sync device id, which the header must restate.
+    fn approve(&self, worker: &DbWorker, local: &LocalCommand, base_seq: u64) -> UploadApproved {
+        let meta = &local.meta;
+        let meta = ImmutableMeta {
+            command_id: *meta.command_id.as_bytes(),
+            correlation_id: *meta.correlation_id.as_bytes(),
+            causation_id: meta.causation_id.map(|id| *id.as_bytes()),
+            actor_type: match meta.actor_type {
+                ActorType::User => 1,
+                other => panic!("these commands are a person's, got {other:?}"),
+            },
+            actor_id: meta.actor_id.clone(),
+            idempotency_key: IdempotencyKey::parse(&meta.idempotency_key).unwrap(),
+            issued_at: meta.issued_at.as_unix_micros(),
+            device_id: self.device_id,
+        };
+        let fingerprint = self.keys.public().fingerprint;
+        let header = ClearHeader {
+            vault_id: self.vault_id,
+            key_epoch: 1,
+            object: ObjectKind::Envelope {
+                idempotency_key_tag: self.tag(&meta.idempotency_key),
+                immutable_metadata_commitment: meta.commitment().unwrap(),
+                artifact_manifest_commitment: None,
+                artifact_binding_commitment: None,
+            },
+            object_id: meta.command_id,
+            device_id: self.device_id,
+            device_key_fingerprint: fingerprint,
+            nonce_domain: NonceDomain::derive(&self.vault_id, 1, &fingerprint, OBJECT_ENVELOPE),
+            invocation_counter: 0,
+            base_seq,
+            payload_schema_version: local.payload_version,
+            engine_version: db_worker::ENGINE_VERSION.to_owned(),
+            schema_version: u32::try_from(worker.schema_version()).unwrap(),
+        };
+        let plaintext = EnvelopePlaintext {
+            meta,
+            write_set_hash: local.write_set_hash,
+            delta_manifest: BoundManifest::empty(),
+            payload: local.payload.clone(),
+        };
+        let container = seal_envelope(
+            &self.key,
+            &SealerIdentity {
+                vault_id: self.vault_id,
+                device_id: self.device_id,
+                fingerprint,
+            },
+            &header,
+            &plaintext.encode().unwrap(),
+        )
+        .unwrap();
+        verify_before_upload(
+            &container,
+            &ReceiverOpener::for_producer(&self.key, self.chain),
+            |key| self.tag(key),
+        )
+        .unwrap()
+    }
+
+    /// The receiver path at the position right after the grant.
+    fn open(&self, (seq, bytes): (u64, Vec<u8>)) -> Opened {
+        let position =
+            EpochAtPosition::after_epoch_record(self.chain, &self.chain.epoch_head_id().unwrap())
+                .unwrap();
+        assert_eq!(
+            classify_envelope(
+                &bytes,
+                db_worker::ENGINE_VERSION,
+                std::slice::from_ref(&self.key),
+                self.chain,
+                Some(&position),
+                |key| self.tag(key),
+            ),
+            Verdict::Valid
+        );
+        let container = parse_container(&bytes).unwrap();
+        let opened = ReceiverOpener::at_position(&self.key, self.chain, &position)
+            .open(&container)
+            .unwrap();
+        let header = container.header.clone();
+        let plaintext = EnvelopePlaintext::decode(&opened).unwrap();
+        Opened {
+            seq,
+            bytes,
+            header,
+            plaintext,
+        }
+    }
+
+    fn checked<'o>(&self, opened: &'o Opened) -> PulledEnvelope<'o> {
+        PulledEnvelope {
+            seq: opened.seq,
+            checked: check_envelope(&opened.header, &opened.plaintext, |key| self.tag(key))
+                .unwrap(),
+        }
+    }
+}
+
+/// The one unpushed command of a vault.
+fn only_local(worker: &DbWorker) -> LocalCommand {
+    let mut local = worker.read_local_commands().unwrap();
+    assert_eq!(local.len(), 1);
+    local.remove(0)
+}
+
+fn copy_dek(dek: &Dek) -> Dek {
+    let kek = derive_kek(
+        b"synthetic",
+        &generate_salt().unwrap(),
+        &Profile::LegacyCompatibility.params(),
+    )
+    .unwrap();
+    unwrap_dek(&kek, &wrap_dek(&kek, dek).unwrap()).unwrap()
+}
+
+/// Both vaults after their offline renames, and an empty log.
+struct Conflict {
+    founder: Founder,
+    enrolled: Enrolled,
+    b_dir: tempfile::TempDir,
+    b: DbWorker,
+    b_dek: Arc<Dek>,
+    log: LogService,
+    from_a: Uuid,
+    from_b: Uuid,
+}
+
+impl Conflict {
+    fn new() -> Self {
+        let founder = Founder::armed();
+        let enrolled = enroll(&founder);
+        let b_dek = Arc::new(vault_crypto::generate_dek().unwrap());
+        let (b_dir, b) = second_replica_keyed(&founder, &enrolled, &b_dek);
+        let from_a = rename(&founder.worker, founder.account, "A");
+        let from_b = rename(&b, founder.account, "B");
+        let log = LogService::new(founder.vault_id(), enrolled.chain_a.clone());
+        Self {
+            founder,
+            enrolled,
+            b_dir,
+            b,
+            b_dek,
+            log,
+            from_a,
+            from_b,
+        }
+    }
+
+    fn sealer_a(&self) -> Sealer<'_> {
+        sealer(
+            self.founder.vault_id(),
+            FOUNDER.device_id,
+            &self.founder.secrets,
+            &self.enrolled.chain_a,
+        )
+    }
+
+    fn sealer_b(&self) -> Sealer<'_> {
+        sealer(
+            self.founder.vault_id(),
+            SECOND_DEVICE_ID,
+            &self.enrolled.enrollment.secrets,
+            &self.enrolled.chain_b,
+        )
+    }
+
+    /// Seal A's rename and push it onto the empty log.
+    fn push_a(&mut self) -> (UploadApproved, u64) {
+        let approved =
+            self.sealer_a()
+                .approve(&self.founder.worker, &only_local(&self.founder.worker), 0);
+        let seq = self.log.push(0, &approved).unwrap();
+        (approved, seq)
+    }
+
+    /// B tries its rename at the position it still holds, after A's was sequenced. Nothing
+    /// records the attempt on B: the entry stays `Pending`.
+    fn push_b_stale(&mut self) -> UploadApproved {
+        let stale = self.sealer_b().approve(&self.b, &only_local(&self.b), 0);
+        assert_eq!(
+            self.log.push(0, &stale),
+            Err(Refused::HeadMismatch { head_seq: 1 })
+        );
+        stale
+    }
+
+    fn pulled(&self) -> Opened {
+        let mut page = self.log.pull(0);
+        assert_eq!(page.len(), 1);
+        self.sealer_b().open(page.remove(0))
+    }
+
+    /// B rebuilt from its base with `opened` applied and its own rename reconciled.
+    fn rebase_b(&self, opened: &Opened) -> (Scratch<'_>, Executed) {
+        let local = self.b.read_local_commands().unwrap();
+        let mut scratch = self
+            .b
+            .rollback_to(0, &self.b_dir.path().join("b.scratch"))
+            .unwrap();
+        let (reconciled, executed) = reconcile_and_replay(
+            &mut scratch,
+            &[PulledLogEntry {
+                envelope: self.sealer_b().checked(opened),
+                container: &opened.bytes,
+                result_ref: None,
+            }],
+            &local,
+            &AcceptedEvidence::new(),
+        )
+        .unwrap();
+        assert!(reconciled.settled.is_empty() && reconciled.unknown.is_empty());
+        (scratch, executed)
+    }
+}
+
+/// `None` only for a file that does not exist; any other read failure stops the test.
+fn read_if_present(path: &Path) -> Option<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("cannot read a vault file: {error}"),
+    }
+}
+
+/// The vault file, its write-ahead log and its base image, as bytes on disk.
+fn vault_files(worker: &DbWorker) -> [Option<Vec<u8>>; 3] {
+    let mut wal = worker.db_path().as_os_str().to_owned();
+    wal.push("-wal");
+    let files = [
+        read_if_present(worker.db_path()),
+        read_if_present(&PathBuf::from(wal)),
+        read_if_present(&base_image_path(worker.db_path())),
+    ];
+    assert!(files[0].is_some() && files[2].is_some());
+    files
+}
+
+/// The `sync_base` row: position, image digest and state. `None` when there is none.
+fn base_row(worker: &DbWorker) -> Option<(i64, Option<Vec<u8>>, String)> {
+    let conn = worker.read_connection().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT base_seq, base_digest, state FROM sync_base WHERE singleton = 1")
+        .unwrap();
+    let mut rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap();
+    rows.next().map(Result::unwrap)
+}
+
+/// Every column of the queue that records what was queued and why.
+fn queue_rows(worker: &DbWorker) -> Vec<(Uuid, String, Vec<u8>, Vec<u8>)> {
+    let conn = worker.read_connection().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT command_id, reason, envelope, audit_evidence
+               FROM outbox_queue ORDER BY command_id",
+        )
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// The commands the operation log records as caused by `cause`.
+fn successors(worker: &DbWorker, cause: Uuid) -> Vec<Uuid> {
+    let conn = worker.read_connection().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT command_id FROM operation_log WHERE causation_id = ?1")
+        .unwrap();
+    stmt.query_map([cause], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// One column of the operation-log row of `command_id`.
+fn logged<T: rusqlite::types::FromSql>(worker: &DbWorker, command_id: Uuid, column: &str) -> T {
+    worker
+        .read_connection()
+        .unwrap()
+        .query_row(
+            &format!("SELECT {column} FROM operation_log WHERE command_id = ?1"),
+            [command_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// The queued commands: id, reason and the decoded command.
+fn queued(worker: &DbWorker) -> Vec<(Uuid, String, WriteCommand)> {
+    let conn = worker.read_connection().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT command_id, reason, envelope FROM outbox_queue ORDER BY command_id")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Vec<u8>>(2)?)))
+        .unwrap()
+        .map(|row| {
+            let (id, reason, envelope) = row.unwrap();
+            let plaintext = EnvelopePlaintext::decode(&envelope).unwrap();
+            let command = decode_payload(PAYLOAD_SCHEMA_VERSION, &plaintext.payload).unwrap();
+            (id, reason, command)
+        })
+        .collect()
+}
+
+/// The `causation_id` of each operation-log row of `command_id`.
+fn causes(worker: &DbWorker, command_id: Uuid) -> Vec<Option<Uuid>> {
+    let conn = worker.read_connection().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT causation_id FROM operation_log WHERE command_id = ?1")
+        .unwrap();
+    stmt.query_map([command_id], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn assert_renames(command: &WriteCommand, account: AccountId, expected: &str) {
+    match command {
+        WriteCommand::UpdateAccount { id, name } => {
+            assert_eq!((*id, name.as_str()), (account, expected));
+        }
+        other => panic!("expected the rename, got {other:?}"),
+    }
+}
+
+/// T1. The retained bytes are the ones the log holds. Nothing records the entry as bound.
+#[test]
+fn t1_the_founders_sealed_rename_passes_the_producer_check_and_is_sequenced_first() {
+    let mut conflict = Conflict::new();
+    let (approved, seq) = conflict.push_a();
+    assert_eq!(seq, 1);
+    assert_eq!(conflict.log.pull(0), [(1, approved.bytes().to_vec())]);
+    assert_eq!(
+        only_local(&conflict.founder.worker).entry,
+        OutboxEntryState::Pending
+    );
+}
+
+/// T2. The head comparison is the test log's; the envelope and the identity checks are not.
+#[test]
+fn t2_the_second_devices_stale_push_is_a_head_mismatch_and_sequences_nothing() {
+    let mut conflict = Conflict::new();
+    conflict.push_a();
+    let live = vault_files(&conflict.b);
+    conflict.push_b_stale();
+    assert!(vault_files(&conflict.b) == live, "the live vault changed");
+    assert_eq!(conflict.log.head_seq(), 1);
+    assert_eq!(
+        outbox(&conflict.b),
+        [(conflict.from_b, "Pending".to_owned())]
+    );
+}
+
+/// T3. `apply_pulled` refuses an envelope whose write set it does not reproduce.
+#[test]
+fn t3_the_pulled_rename_opens_at_its_position_and_reproduces_its_write_set() {
+    let mut conflict = Conflict::new();
+    conflict.push_a();
+    let opened = conflict.pulled();
+    assert_eq!(
+        opened.plaintext.meta.command_id,
+        *conflict.from_a.as_bytes()
+    );
+
+    let mut scratch = conflict
+        .b
+        .rollback_to(0, &conflict.b_dir.path().join("b.scratch"))
+        .unwrap();
+    scratch
+        .apply_pulled(&[conflict.sealer_b().checked(&opened)])
+        .unwrap();
+    assert_eq!(scratch.head_seq(), 1);
+    assert_eq!(
+        account_name(scratch.worker(), conflict.founder.account),
+        "A"
+    );
+}
+
+/// T4. The queued bytes name the vault's node id, not the enrolled Sync device id, so they are
+/// not an upload: under the header of B's own upload the receiver check refuses them.
+#[test]
+fn t4_the_other_rename_queues_queue_choose_with_both_values_readable() {
+    let mut conflict = Conflict::new();
+    conflict.push_a();
+    let live = vault_files(&conflict.b);
+    let row = base_row(&conflict.b);
+    let stale = conflict.push_b_stale();
+    let opened = conflict.pulled();
+
+    let (scratch, executed) = conflict.rebase_b(&opened);
+
+    assert!(executed.replayed.is_empty());
+    let planned: Vec<_> = executed
+        .plan
+        .queued()
+        .map(|(command, cause, reason)| (command.command_id, cause, reason))
+        .collect();
+    assert_eq!(
+        planned,
+        [(conflict.from_b, QueueCause::Touched, QueueReason::Choose)]
+    );
+    let rebuilt = scratch.worker();
+    let account = conflict.founder.account;
+    assert_eq!(account_name(rebuilt, account), "A");
+    let held = queued(rebuilt);
+    assert_eq!(held.len(), 1);
+    assert_eq!(
+        (held[0].0, held[0].1.as_str()),
+        (conflict.from_b, "queue_choose")
+    );
+    assert_renames(&held[0].2, account, "B");
+    assert_eq!(causes(rebuilt, conflict.from_a).len(), 1);
+    assert!(causes(rebuilt, conflict.from_b).is_empty());
+    assert!(outbox(rebuilt).is_empty());
+
+    let node: Uuid = logged(&conflict.b, conflict.from_b, "node_id");
+    let kept = EnvelopePlaintext::decode(&queue_rows(rebuilt)[0].2).unwrap();
+    assert_eq!(kept.meta.device_id, *node.as_bytes());
+    assert_ne!(kept.meta.device_id, SECOND_DEVICE_ID);
+    let uploaded = parse_container(stale.bytes()).unwrap().header;
+    assert_eq!(uploaded.device_id, SECOND_DEVICE_ID);
+    let by_b = conflict.sealer_b();
+    assert!(matches!(
+        check_envelope(&uploaded, &kept, |key| by_b.tag(key)),
+        Err(ReceiverError::DeviceMismatch)
+    ));
+
+    drop(scratch);
+    assert!(vault_files(&conflict.b) == live, "the live vault changed");
+    assert_eq!(base_row(&conflict.b), row);
+}
+
+/// T5. The rebuilt vault is finished by the production steps (preservation, class-3 overlay and
+/// effects, `into_swap`) and the two files it hands over are **copied** into a directory of their
+/// own. That is not the swap, and reopening the copy is not a restart of an installed vault. The
+/// choice is composed here from the queued row (ADR 0073 1.2) and dispatched once: there is no
+/// `keep_queued`, and nothing here shows that a client would not choose twice.
+#[test]
+fn t5_a_queued_rename_dispatched_again_is_still_there_once_after_a_reopen() {
+    let mut conflict = Conflict::new();
+    conflict.push_a();
+    let live = vault_files(&conflict.b);
+    let row = base_row(&conflict.b);
+    let position = row.as_ref().map(|row| row.0);
+    assert_eq!(position, Some(0));
+    conflict.push_b_stale();
+    let opened = conflict.pulled();
+    let account = conflict.founder.account;
+
+    let image = conflict.b.capture_preservation().unwrap();
+    let (mut scratch, _) = conflict.rebase_b(&opened);
+    // The base image was copied before B recorded its position, so a rebuilt vault records none
+    // until the overlay carries the live row; `into_swap` then moves it to the new head.
+    assert_eq!(base_row(scratch.worker()), None);
+    scratch.overlay_class3(&image).unwrap();
+    assert_eq!(base_row(scratch.worker()), row);
+    scratch.apply_pulled_class3_effects().unwrap();
+    let inputs = scratch.into_swap().unwrap();
+    assert_eq!((inputs.old_base_seq, inputs.head_seq), (0, 1));
+
+    let pair = tempfile::tempdir().unwrap();
+    let path = pair.path().join("b.vault");
+    let base = base_image_path(&path);
+    std::fs::create_dir_all(base.parent().unwrap()).unwrap();
+    std::fs::copy(&inputs.scratch_path, &path).unwrap();
+    std::fs::copy(&inputs.new_base_path, &base).unwrap();
+    let open = || {
+        let worker = DbWorker::open_with_raw_key(&path, copy_dek(&conflict.b_dek)).unwrap();
+        assert_eq!(
+            worker.base_image_status().unwrap(),
+            BaseImageStatus::Ready { base_seq: 1 }
+        );
+        worker
+    };
+
+    let finished = open();
+    assert_eq!(account_name(&finished, account), "A");
+    assert!(outbox(&finished).is_empty());
+    let audit = queue_rows(&finished);
+    let held = queued(&finished);
+    assert_eq!(held.len(), 1);
+    let (queued_id, _, command) = held.into_iter().next().unwrap();
+    assert_eq!(queued_id, conflict.from_b);
+    assert!(successors(&finished, queued_id).is_empty());
+
+    let mut choice = meta();
+    choice.causation_id = Some(queued_id);
+    let keep_id = choice.command_id;
+    let outcome = finished.dispatch(choice, command).unwrap();
+    assert!(matches!(outcome, Outcome::Applied { .. }));
+    drop(finished);
+
+    let reopened = open();
+    assert_eq!(account_name(&reopened, account), "B");
+    assert_eq!(successors(&reopened, queued_id), [keep_id]);
+    assert_eq!(outbox(&reopened), [(keep_id, "Pending".to_owned())]);
+    let applied_on: Option<i64> = logged(&reopened, keep_id, "applied_base_seq");
+    assert_eq!(applied_on, Some(1));
+    // The queued row and its evidence stay: nothing marks the group resolved.
+    assert_eq!(queue_rows(&reopened), audit);
+    assert_eq!(causes(&reopened, conflict.from_a).len(), 1);
+    assert!(causes(&reopened, conflict.from_b).is_empty());
+    drop(reopened);
+
+    assert!(vault_files(&conflict.b) == live, "the live vault changed");
+    assert_eq!(base_row(&conflict.b), row);
+}
+
+/// T6. The replay decision is `decide_push`, and the retry reuses the approval still held in
+/// memory: nothing here survives a lost acknowledgement or a reopen. The second pull is refused by
+/// the rebase, since no client cursor exists that would not ask for it.
+#[test]
+fn t6_an_exact_retry_keeps_its_seq_and_the_same_entry_is_not_applied_twice() {
+    let mut conflict = Conflict::new();
+    let (approved, seq) = conflict.push_a();
+    assert_eq!(conflict.log.push(0, &approved), Ok(seq));
+    assert_eq!(conflict.log.head_seq(), 1);
+
+    let live = vault_files(&conflict.b);
+    let opened = conflict.pulled();
+    let mut scratch = conflict
+        .b
+        .rollback_to(0, &conflict.b_dir.path().join("b.scratch"))
+        .unwrap();
+    let entry = conflict.sealer_b().checked(&opened);
+    scratch.apply_pulled(&[entry]).unwrap();
+    let refused = scratch.apply_pulled(&[entry]).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            RebaseError::OutOfOrder {
+                expected: 2,
+                got: 1
+            }
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(causes(scratch.worker(), conflict.from_a).len(), 1);
+    drop(scratch);
+    assert!(vault_files(&conflict.b) == live, "the live vault changed");
 }
