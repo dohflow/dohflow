@@ -439,7 +439,7 @@ impl<T, F: FnOnce(&str) -> Option<T>> Visitor<'_> for Text<F> {
     }
 }
 
-fn form<'de, D: Deserializer<'de>, T>(
+pub(crate) fn form<'de, D: Deserializer<'de>, T>(
     deserializer: D,
     parse: impl FnOnce(&str) -> Option<T>,
 ) -> Result<T, D::Error> {
@@ -455,7 +455,7 @@ fn optional_form<'de, D: Deserializer<'de>, T>(
         .transpose()
 }
 
-fn decimal<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+pub(crate) fn decimal<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     form(d, parse_decimal)
 }
 
@@ -463,7 +463,7 @@ fn optional_decimal<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::E
     optional_form(d, parse_decimal)
 }
 
-fn digest<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
+pub(crate) fn digest<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
     form(d, parse_digest)
 }
 
@@ -493,7 +493,7 @@ fn digests<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<[u8; 32]>, D::Error> {
     d.deserialize_seq(DigestList)
 }
 
-fn id<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 16], D::Error> {
+pub(crate) fn id<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 16], D::Error> {
     form(d, parse_id)
 }
 
@@ -523,6 +523,6 @@ fn result_ref<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Err
 }
 
 /// True when the member is there at all, even as `null`.
-fn present<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+pub(crate) fn present<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     IgnoredAny::deserialize(d).map(|_| true)
 }

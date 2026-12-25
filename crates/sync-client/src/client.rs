@@ -36,7 +36,7 @@ pub struct OutboundEnvelope<'a> {
 
 /// The Sync service's requests over a [`Transport`].
 pub struct SyncClient<T: Transport> {
-    transport: T,
+    pub(crate) transport: T,
 }
 
 impl<T: Transport> SyncClient<T> {
@@ -362,7 +362,7 @@ fn push_cap(status: u16) -> u64 {
     }
 }
 
-fn vault_path(vault_id: &[u8; 16], leaf: &str) -> String {
+pub(crate) fn vault_path(vault_id: &[u8; 16], leaf: &str) -> String {
     format!("/vaults/{}/{leaf}", encode_id(vault_id))
 }
 

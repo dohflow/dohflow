@@ -17,12 +17,20 @@
 mod body;
 mod client;
 mod error;
+mod object_transport;
+mod setup;
 mod transport;
 mod wire;
 
 pub use client::{OutboundEnvelope, SyncClient, MAX_ENVELOPE_CONTAINER_BYTES, MAX_MANIFEST_IDS};
 pub use error::{
     ClientError, ErrorCode, InvalidRequest, MissingArtifacts, RejectedEnvelope, ServiceError,
+};
+pub use object_transport::{ObjectMethod, ObjectRequest, ObjectResponse, ObjectTransport};
+pub use setup::{
+    AccountCredential, ArtifactStatus, Caller, Chain, ChainEpoch, ChainMembership,
+    ClaimedCredential, InstalledEpoch, LatestSnapshot, PublishedSnapshot, PutArtifact,
+    StagedClosure, StagedSnapshot, STATUS_RESPONSE_BYTES,
 };
 pub use transport::{
     Credential, Method, Request, Response, Transport, TransportError, DEFAULT_RESPONSE_BYTES,

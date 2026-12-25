@@ -131,6 +131,26 @@ pub enum InvalidRequest {
     ManifestMismatch,
     #[error("two envelopes share a command id or an idempotency key tag")]
     DuplicateIdentity,
+    #[error("invalid signed record")]
+    Record,
+    #[error("this epoch reason is not supported")]
+    ReasonOutOfSlice,
+    #[error("the records and snapshot do not fit this install")]
+    InstallShape,
+    #[error("this operation does not accept this credential kind")]
+    CredentialKind,
+    #[error("the container is not the requested snapshot")]
+    Snapshot,
+    #[error("the snapshot exceeds the protocol maximum")]
+    SnapshotTooLarge,
+    #[error("the snapshot requires upload in parts")]
+    NeedsUploadInParts,
+    #[error("invalid snapshot closure")]
+    Closure,
+    #[error("the key epoch must be positive")]
+    KeyEpoch,
+    #[error("too many artifact ids")]
+    TooManyIds,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -161,6 +181,17 @@ pub enum ClientError {
     TailTruncated(SnapshotRef),
     #[error("the server refused the request: {}", .0.code.name())]
     Service(ServiceError),
+    #[error("the requested snapshot closure is missing artifacts")]
+    MissingArtifacts {
+        key_epoch: Option<u64>,
+        missing: Vec<[u8; 32]>,
+    },
+    #[error("the log head moved")]
+    StaleHead,
+    #[error("the replica is halted")]
+    ReplicaHalted { stopped_at: u64 },
+    #[error("the snapshot exceeds the server's single-request limit")]
+    SingleRequestLimit { max_bytes: u64 },
 }
 
 impl ClientError {
