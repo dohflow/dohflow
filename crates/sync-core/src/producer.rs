@@ -66,8 +66,9 @@ pub trait EnvelopeOpener {
 /// what was verified" holds by type; an exact-byte retry reuses the same value, which is persisted
 /// with the outbox entry.
 ///
-/// **Who commits what, in order** (C.4): (1) apply the command locally and commit the op-log row
-/// together with the counter advance, before encrypting; (2) seal; (3) [`verify_before_upload`];
+/// **Who commits what, in order** (C.4): (1) apply the command locally and commit the op-log row,
+/// before encrypting; (2) reserve the next counter of the sealing context and seal with it;
+/// (3) [`verify_before_upload`];
 /// (4) persist the `UploadApproved` with the outbox entry; (5) upload by that value only. A crash
 /// between (2) and (4) re-seals with a fresh counter and never reuses the old one; a failure at (3)
 /// leaves a change committed on this device only that cannot sync, so the stuck state must say

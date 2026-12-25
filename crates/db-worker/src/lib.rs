@@ -2372,9 +2372,9 @@ impl DbWorker {
     /// Run `f` in one transaction on the writer connection, under the writer lock, and commit it if
     /// `f` returns `Ok`. This is how the device-local Sync state (`sync_register`, `sync_genesis`)
     /// is read and written: under the same lock as every other write, so a backup restore rolls it
-    /// back with the vault, which is what the independent witness detects. A closure that needs the
-    /// transaction of a command (the register advance beside the operation-log row) takes it from
-    /// that command's own transaction instead.
+    /// back with the vault, which is what the independent witness detects. A register advance is
+    /// always a transaction of its own through here, never part of a command's transaction
+    /// (`vault-format.md` C.4 "The counter is reserved at the seal").
     ///
     /// `f` runs while the writer lock is held, so it must not call another method of this worker
     /// that takes the lock (`vault_id`, a dispatch): read what it needs first.
