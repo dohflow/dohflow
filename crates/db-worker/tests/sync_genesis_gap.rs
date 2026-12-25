@@ -1163,6 +1163,7 @@ fn a_rekey_on_the_origin_after_the_snapshot_changes_nothing_a_replica_depends_on
 /// with the replica (personal-cfo-bxsbz.7 ruling, finding 4). A rotation cannot move that row, so
 /// it drops the base. The arming's own fix replaces this test.
 #[test]
+#[ignore = "evidence tree: G1 has its own run, so this run reaches finance-kernel"]
 fn a_rotation_drops_a_base_the_gap_arming_placed_when_its_attachment_row_does_not_decrypt_the_live_blob(
 ) {
     let device = Device::new();
