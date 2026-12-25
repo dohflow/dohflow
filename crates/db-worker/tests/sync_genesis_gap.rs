@@ -23,7 +23,8 @@ use db_worker::sync_genesis_gap::{
 use db_worker::{DbWorker, WriteCommand};
 use platform_mock::{MockSecretStore, MockWitness};
 use snapshot_service::{Credential, FakeSnapshotService};
-use sync_core::artifact_transport::ArtifactTransport;
+use sync_core::artifact::{ArtifactId, ArtifactReceipt};
+use sync_core::artifact_transport::{ArtifactStatus, ArtifactTransport, TransportError};
 use sync_core::membership::verify_chain;
 use sync_core::status::{EngineVersion, SyncStatus};
 use vault_crypto::sync_custody::SyncKeyCustody;
@@ -32,6 +33,47 @@ const DEVICE: EnablingDevice = EnablingDevice {
     device_id: [0xa1; 16],
     issued_at: 1_700_000_000,
 };
+
+/// The two fakes are one service in production: every receipt the artifact fake gives is also told
+/// to the snapshot fake, which otherwise refuses a genesis that names the artifact.
+struct WithReceipts<'a>(&'a Device);
+
+impl ArtifactTransport for WithReceipts<'_> {
+    fn put(
+        &self,
+        vault_id: &[u8; 16],
+        key_epoch: u64,
+        artifact_id: &ArtifactId,
+        container: &[u8],
+    ) -> Result<ArtifactReceipt, TransportError> {
+        let receipt = self
+            .0
+            .artifacts
+            .put(vault_id, key_epoch, artifact_id, container)?;
+        self.0
+            .service
+            .receipt_with_hash(*artifact_id, receipt.ciphertext_sha256);
+        Ok(receipt)
+    }
+
+    fn get(
+        &self,
+        vault_id: &[u8; 16],
+        key_epoch: u64,
+        artifact_id: &ArtifactId,
+    ) -> Result<Vec<u8>, TransportError> {
+        self.0.artifacts.get(vault_id, key_epoch, artifact_id)
+    }
+
+    fn status(
+        &self,
+        vault_id: &[u8; 16],
+        key_epoch: u64,
+        ids: &[ArtifactId],
+    ) -> Result<Vec<ArtifactStatus>, TransportError> {
+        self.0.artifacts.status(vault_id, key_epoch, ids)
+    }
+}
 
 /// A founding device with a raw-keyed vault (the scratch vaults are keyed like the live one).
 struct Device {
@@ -74,6 +116,20 @@ impl Device {
             &self.witness,
             &self.service,
             &self.artifacts,
+            &SyncStatus::Healthy,
+            &DEVICE,
+        )
+        .unwrap()
+    }
+
+    /// [`Self::enable`] for a genesis that carries artifacts.
+    fn enable_with_receipts(&self) -> EnableOutcome {
+        enable_sync(
+            &self.worker,
+            &self.secrets,
+            &self.witness,
+            &self.service,
+            &WithReceipts(self),
             &SyncStatus::Healthy,
             &DEVICE,
         )
@@ -1099,6 +1155,73 @@ fn a_rekey_on_the_origin_after_the_snapshot_changes_nothing_a_replica_depends_on
     );
     assert_eq!(*replica.worker.vault_id().unwrap().as_bytes(), vault_id);
     assert_eq!(created_at(&replica.worker), created_before);
+}
+
+// ---- a rotation and the armed base (personal-cfo-bxsbz.7) ----------------------------------------
+
+/// G1: the arming places a base whose attachment row carries the content key of a blob that went
+/// with the replica (personal-cfo-bxsbz.7 ruling, finding 4). A rotation cannot move that row, so
+/// it drops the base. The arming's own fix replaces this test.
+#[test]
+fn a_rotation_drops_a_base_the_gap_arming_placed_when_its_attachment_row_does_not_decrypt_the_live_blob(
+) {
+    let device = Device::new();
+    device
+        .worker
+        .dispatch(meta(), create_account_cmd())
+        .unwrap();
+    let transaction = common::plant_transaction(&device.worker);
+    let id = device
+        .worker
+        .attach_document(
+            PDF,
+            Some("application/pdf"),
+            None,
+            "transaction",
+            transaction,
+        )
+        .unwrap();
+    assert_eq!(device.enable_with_receipts(), EnableOutcome::Enabled);
+    device
+        .reconcile()
+        .expect("a genesis holding an attachment arms");
+    // Control: the live vault reads the document.
+    assert_eq!(device.worker.read_attachment_bytes(id).unwrap(), PDF);
+    // Control: the armed base holds the row and cannot read it.
+    let base = db_worker::base_image::base_image_path(device.worker.db_path());
+    let inspected = device
+        .worker
+        .scratch_from_image(&base, 0, &device.dir.path().join("inspect.db"))
+        .unwrap();
+    let rows: i64 = inspected
+        .worker()
+        .read_connection()
+        .unwrap()
+        .query_row("SELECT count(*) FROM attachments", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert!(inspected.worker().read_attachment_bytes(id).is_err());
+    drop(inspected);
+
+    let new_dek = vault_crypto::generate_dek().unwrap();
+    let mut copy = device.worker.db_path().as_os_str().to_owned();
+    copy.push(".rekey-new");
+    let copy = PathBuf::from(copy);
+    let renames = device.worker.prepare_rekeyed_copy(&new_dek, &copy).unwrap();
+    assert_eq!(renames.len(), 1);
+    let images = device
+        .worker
+        .prepare_rekeyed_images(&new_dek, &copy)
+        .unwrap();
+
+    let entry = images.iter().find(|image| image.file == "base.db").unwrap();
+    assert!(entry.new_sha256.is_none());
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = base.clone().into_os_string();
+        name.push(".rekey-new");
+        name.push(suffix);
+        assert!(!PathBuf::from(name).exists(), "{suffix}");
+    }
 }
 
 // ---- an attachment in the gap --------------------------------------------------------------------
