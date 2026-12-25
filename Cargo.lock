@@ -543,6 +543,8 @@ dependencies = [
  "job-runtime",
  "observability",
  "pay-schedule",
+ "platform-mock",
+ "platform-traits",
  "semver",
  "serde",
  "serde_json",
