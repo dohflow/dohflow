@@ -4,6 +4,8 @@
 //! crash points, the cap, and the guard on the opener.
 
 mod common;
+#[path = "common/source_scan.rs"]
+mod source_scan;
 
 use common::register::MemoryRegisterStore;
 use common::{chain, epoch_key, other_epoch_key, Chain, VAULT};
@@ -1001,42 +1003,26 @@ fn another_epoch_is_another_context_and_never_reuses_the_saved_container() {
 /// hand-roll another opener: construction appears only in `vault-crypto` and in tests.
 #[test]
 fn the_snapshot_opener_is_constructed_only_in_vault_crypto_and_tests() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut stack = vec![root.join("crates"), root.join("apps")];
+    let tree = source_scan::walk(&source_scan::workspace_root());
+    let guarded = tree.guarded_files();
+    assert!(
+        guarded >= source_scan::MIN_GUARDED_FILES,
+        "only {guarded} guarded files"
+    );
+    assert!(
+        !source_scan::vault_crypto_opener_lines(&tree.files).is_empty(),
+        "the guard found no use at all"
+    );
     let mut offenders = Vec::new();
-    let mut seen = 0;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if path.is_dir() {
-                if name != "target" && name != "node_modules" && !name.starts_with('.') {
-                    stack.push(path);
-                }
-            } else if name.ends_with(".rs") {
-                let shown = path.to_string_lossy().replace('\\', "/");
-                let text = std::fs::read_to_string(&path).unwrap_or_default();
-                if text.contains("SnapshotOpener::new(") {
-                    seen += 1;
-                    if !(shown.contains("crates/vault-crypto/") || shown.contains("/tests/")) {
-                        offenders.push(shown.clone());
-                    }
-                }
-                // No one else implements an opener by hand under another name.
-                if text.contains("fn open(&self, container: &ParsedContainer")
-                    && text.contains("OBJECT_SNAPSHOT")
-                    && !shown.contains("crates/vault-crypto/")
-                    && !shown.contains("/tests/")
-                {
-                    offenders.push(shown);
-                }
-            }
+    for file in &tree.files {
+        if source_scan::constructs_snapshot_opener(&file.rel, &tree.test_roots, &file.text) {
+            offenders.push(file.shown());
+        }
+        // No one else implements an opener by hand under another name.
+        if source_scan::hand_rolls_snapshot_opener(&file.rel, &tree.test_roots, &file.text) {
+            offenders.push(file.shown());
         }
     }
-    assert!(seen >= 1, "the guard found no use at all");
     assert!(offenders.is_empty(), "{offenders:?}");
 }
 
