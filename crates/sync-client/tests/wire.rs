@@ -4,7 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::io::Read as _;
+use std::io::{self, Cursor, Read};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -64,7 +64,7 @@ impl Fake {
 }
 
 impl Transport for Fake {
-    fn send(&self, request: &Request<'_>) -> Result<Response, TransportError> {
+    fn send(&self, request: &Request<'_>) -> Result<Response<'_>, TransportError> {
         self.seen.borrow_mut().push(Seen {
             method: request.method,
             path: request.path.to_owned(),
@@ -81,7 +81,7 @@ impl Transport for Fake {
         answer.map(|(status, retry_after, body)| Response {
             status,
             retry_after,
-            body,
+            body: Box::new(Cursor::new(body)),
         })
     }
 }
@@ -1319,8 +1319,7 @@ fn a_body_over_the_cap_is_refused_and_is_not_a_lost_answer() {
     assert_eq!(push_two(&fake).unwrap_err(), ClientError::ResponseTooLarge);
 }
 
-/// A transport that pulls its body from a reader, no further than one byte past the request's cap
-/// for the status.
+/// Offers the entire response. Only the client decides where to stop reading.
 struct Streaming {
     status: u16,
     body: Vec<u8>,
@@ -1338,20 +1337,28 @@ impl Streaming {
 }
 
 impl Transport for Streaming {
-    fn send(&self, request: &Request<'_>) -> Result<Response, TransportError> {
-        let cap = (request.response_cap)(self.status);
-        let mut source = self.body.as_slice();
-        let mut body = Vec::new();
-        (&mut source).take(cap + 1).read_to_end(&mut body).unwrap();
-        self.consumed.set(self.body.len() - source.len());
-        if body.len() as u64 > cap {
-            return Err(TransportError::ResponseTooLarge);
-        }
+    fn send(&self, _: &Request<'_>) -> Result<Response<'_>, TransportError> {
         Ok(Response {
             status: self.status,
             retry_after: None,
-            body,
+            body: Box::new(CountingSlice {
+                source: &self.body,
+                consumed: &self.consumed,
+            }),
         })
+    }
+}
+
+struct CountingSlice<'a> {
+    source: &'a [u8],
+    consumed: &'a Cell<usize>,
+}
+
+impl Read for CountingSlice<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let size = self.source.read(out)?;
+        self.consumed.set(self.consumed.get() + size);
+        Ok(size)
     }
 }
 
@@ -1533,7 +1540,7 @@ fn nothing_printed_carries_the_credential_or_a_path() {
     let response = Response {
         status: 200,
         retry_after: None,
-        body: TOKEN.as_bytes().to_vec(),
+        body: Box::new(TOKEN.as_bytes()),
     };
     let echoing = failure("Forbidden", "{}").replace("human text", TOKEN);
     let fake = Fake::answering(403, &echoing);

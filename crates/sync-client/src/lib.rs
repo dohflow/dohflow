@@ -14,6 +14,7 @@
 //!   members are ignored, except `voids` and `void_claims`, which this slice cannot process.
 //! - The same call builds the same bytes, so a resend after a lost answer is byte for byte.
 
+mod body;
 mod client;
 mod error;
 mod transport;

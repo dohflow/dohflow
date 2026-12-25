@@ -7,6 +7,7 @@ use sync_core::envelope::ArtifactManifest;
 use sync_core::header::{ObjectKind, PROTOCOL_VERSION};
 use sync_core::service::parse_push;
 
+use crate::body::{read_bounded, PagePath};
 use crate::error::{
     ClientError, ErrorCode, InvalidRequest, MissingArtifacts, RejectedEnvelope, ServiceError,
 };
@@ -49,7 +50,7 @@ impl<T: Transport> SyncClient<T> {
     /// # Errors
     /// A [`ClientError`].
     pub fn get_info(&self) -> Result<Info, ClientError> {
-        let response = self.send(Method::Get, "/info", None, None, default_cap)?;
+        let response = self.send(Operation::Info, Method::Get, "/info", None, None)?;
         let info: Info = success(&response, Operation::Info)?;
         let limits = &info.limits;
         if !valid_set(&info.protocol_versions)
@@ -78,7 +79,13 @@ impl<T: Transport> SyncClient<T> {
         vault_id: &[u8; 16],
     ) -> Result<VaultStatus, ClientError> {
         let path = vault_path(vault_id, "status");
-        let response = self.send(Method::Get, &path, Some(credential), None, default_cap)?;
+        let response = self.send(
+            Operation::Status,
+            Method::Get,
+            &path,
+            Some(credential),
+            None,
+        )?;
         let status: VaultStatus = success(&response, Operation::Status)?;
         let snapshot = status.latest_snapshot;
         // Every key change publishes a snapshot. Grants need not, but keep the key.
@@ -106,7 +113,13 @@ impl<T: Transport> SyncClient<T> {
         let (commands, body) =
             push_body(vault_id, base_seq, envelopes).map_err(ClientError::InvalidRequest)?;
         let path = vault_path(vault_id, "envelopes");
-        let response = self.send(Method::Post, &path, Some(credential), Some(&body), push_cap)?;
+        let response = self.send(
+            Operation::Push,
+            Method::Post,
+            &path,
+            Some(credential),
+            Some(&body),
+        )?;
         if response.status != 200 {
             return Err(push_failure(&response, base_seq, &commands));
         }
@@ -176,7 +189,7 @@ impl<T: Transport> SyncClient<T> {
             "{}?after_seq={after_seq}",
             vault_path(vault_id, "envelopes")
         );
-        let response = self.send(Method::Get, &path, Some(credential), None, pull_cap)?;
+        let response = self.send(Operation::Pull, Method::Get, &path, Some(credential), None)?;
         if response.status != 200 {
             let error = service_error(&response, Operation::Pull)?;
             if error.code == ErrorCode::TailTruncated {
@@ -222,11 +235,11 @@ impl<T: Transport> SyncClient<T> {
         });
         let path = vault_path(vault_id, "acks");
         let response = self.send(
+            Operation::Ack,
             Method::Post,
             &path,
             Some(credential),
             Some(&body),
-            default_cap,
         )?;
         let wire: AckWire = success(&response, Operation::Ack)?;
         if wire.last_ack_seq < seq {
@@ -237,15 +250,20 @@ impl<T: Transport> SyncClient<T> {
 
     fn send(
         &self,
+        operation: Operation,
         method: Method,
         path: &str,
         credential: Option<&Credential>,
         body: Option<&[u8]>,
-        response_cap: fn(u16) -> u64,
-    ) -> Result<Response, ClientError> {
+    ) -> Result<Answer, ClientError> {
+        let response_cap = operation.response_cap();
         let version = PROTOCOL_VERSION.to_string();
         let headers = [("DohFlow-Protocol", version.as_str())];
-        let response = self
+        let Response {
+            status,
+            retry_after,
+            body: mut reader,
+        } = self
             .transport
             .send(&Request {
                 method,
@@ -259,10 +277,26 @@ impl<T: Transport> SyncClient<T> {
                 TransportError::NoAnswer => ClientError::LostAnswer,
                 TransportError::ResponseTooLarge => ClientError::ResponseTooLarge,
             })?;
-        // A transport that does not enforce the cap is not trusted to have.
-        within(&response, response_cap(response.status))?;
-        Ok(response)
+        let body = read_bounded(
+            &mut *reader,
+            response_cap(status),
+            operation.page_path(status),
+            status,
+            retry_after,
+        )?;
+        Ok(Answer {
+            status,
+            retry_after,
+            body,
+        })
     }
+}
+
+/// Only complete in-budget bytes reach the existing wire decoder.
+struct Answer {
+    status: u16,
+    retry_after: Option<u64>,
+    body: Vec<u8>,
 }
 
 // The accepted index binds a command to one position, and a position
@@ -464,35 +498,98 @@ fn continues(after: u64, head: u64, has_more: bool, entries: &[LogEntry]) -> boo
     }
 }
 
-fn bad(response: &Response) -> ClientError {
+fn bad(response: &Answer) -> ClientError {
     ClientError::BadResponse {
         status: response.status,
         retry_after: response.retry_after,
     }
 }
 
-fn within(response: &Response, cap: u64) -> Result<(), ClientError> {
+fn within(response: &Answer, cap: u64) -> Result<(), ClientError> {
     if response.body.len() as u64 > cap {
         return Err(ClientError::ResponseTooLarge);
     }
     Ok(())
 }
 
-fn parse<D: DeserializeOwned>(response: &Response) -> Result<D, ClientError> {
+#[cfg(test)]
+mod read_limit_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct Reply<'a> {
+        status: u16,
+        bytes: &'a [u8],
+    }
+
+    impl Transport for Reply<'_> {
+        fn send(&self, _request: &Request<'_>) -> Result<Response<'_>, TransportError> {
+            Ok(Response {
+                status: self.status,
+                retry_after: Some(17),
+                body: Box::new(Cursor::new(self.bytes)),
+            })
+        }
+    }
+
+    fn observe_pull(status: u16, bytes: &[u8]) -> (Result<PullPage, ClientError>, usize) {
+        PARSE_ATTEMPTS.set(0);
+        let result = SyncClient::new(Reply { status, bytes }).pull(
+            &Credential::new("synthetic".to_owned()),
+            &[0x11; 16],
+            41,
+        );
+        (result, PARSE_ATTEMPTS.replace(0))
+    }
+
+    #[test]
+    fn n1_neither_read_limit_enters_the_decoder() {
+        let good = br#"{"head_seq":"41","floor_seq":"0","has_more":false,"entries":[]}"#;
+        let (result, attempts) = observe_pull(200, good);
+        assert!(result.is_ok());
+        assert_eq!(attempts, 1);
+
+        // A valid JSON page except for the excess envelope symbol. Offer the suffix too.
+        let mut excess = br#"{"head_seq":"42","floor_seq":"0","has_more":false,"entries":[{"type":"envelope","seq":"42","envelope":""#.to_vec();
+        const L: usize = 22_720_218;
+        excess.resize(excess.len() + L + 1, b'A');
+        excess.extend_from_slice(br#"","artifact_manifest":[]}]}"#);
+        let (result, attempts) = observe_pull(200, &excess);
+        assert!(matches!(
+            result,
+            Err(ClientError::BadResponse {
+                status: 200,
+                retry_after: Some(17)
+            })
+        ));
+        assert_eq!(attempts, 0);
+
+        let (result, attempts) =
+            observe_pull(410, &vec![b' '; DEFAULT_RESPONSE_BYTES as usize + 1]);
+        assert!(matches!(result, Err(ClientError::ResponseTooLarge)));
+        assert_eq!(attempts, 0);
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static PARSE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn parse<D: DeserializeOwned>(response: &Answer) -> Result<D, ClientError> {
+    #[cfg(test)]
+    PARSE_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
     serde_json::from_slice::<crate::wire::Object<D>>(&response.body)
         .map(|record| record.0)
         .map_err(|_| bad(response))
 }
 
-fn details<D: DeserializeOwned>(response: &Response) -> Result<D, ClientError> {
+fn details<D: DeserializeOwned>(response: &Answer) -> Result<D, ClientError> {
     parse::<DetailsWire<D>>(response).map(|wire| wire.error.0.details.0)
 }
 
 /// The success body of an operation whose only success status is 200.
-fn success<D: DeserializeOwned>(
-    response: &Response,
-    operation: Operation,
-) -> Result<D, ClientError> {
+fn success<D: DeserializeOwned>(response: &Answer, operation: Operation) -> Result<D, ClientError> {
     if response.status == 200 {
         parse(response)
     } else {
@@ -510,6 +607,23 @@ enum Operation {
 }
 
 impl Operation {
+    fn response_cap(self) -> fn(u16) -> u64 {
+        match self {
+            Self::Push => push_cap,
+            Self::Pull => pull_cap,
+            _ => default_cap,
+        }
+    }
+
+    fn page_path(self, status: u16) -> Option<PagePath> {
+        match (self, status) {
+            (Self::Pull, 200) => Some(PagePath::Pull),
+            // A candidate may precede the code and every other discriminator.
+            (Self::Push, 409) => Some(PagePath::Push),
+            _ => None,
+        }
+    }
+
     fn allows(self, code: ErrorCode) -> bool {
         use ErrorCode as E;
         // §4 and §8.2: common errors apply only to authenticated routes.
@@ -546,7 +660,7 @@ impl Operation {
 
 /// The registered refusal in a non-200 answer. An unknown code, or a known one under another
 /// status, is a bad response.
-fn service_error(response: &Response, operation: Operation) -> Result<ServiceError, ClientError> {
+fn service_error(response: &Answer, operation: Operation) -> Result<ServiceError, ClientError> {
     let wire: CodeWire = parse(response)?;
     let code = ErrorCode::from_name(&wire.error.code)
         .filter(|code| code.status() == response.status && operation.allows(*code))
@@ -567,7 +681,7 @@ fn service_error(response: &Response, operation: Operation) -> Result<ServiceErr
     })
 }
 
-fn push_failure(response: &Response, base_seq: u64, commands: &[SentCommand<'_>]) -> ClientError {
+fn push_failure(response: &Answer, base_seq: u64, commands: &[SentCommand<'_>]) -> ClientError {
     match read_push_failure(response, base_seq, commands) {
         Ok(error) | Err(error) => error,
     }
@@ -575,7 +689,7 @@ fn push_failure(response: &Response, base_seq: u64, commands: &[SentCommand<'_>]
 
 /// `Ok` is a refusal read as the protocol gives it; `Err` is an answer that could not be.
 fn read_push_failure(
-    response: &Response,
+    response: &Answer,
     base_seq: u64,
     commands: &[SentCommand<'_>],
 ) -> Result<ClientError, ClientError> {
@@ -622,7 +736,7 @@ fn read_push_failure(
 }
 
 fn missing_artifacts(
-    response: &Response,
+    response: &Answer,
     sent: &SentCommand<'_>,
     missing: MissingWire,
 ) -> Result<MissingArtifacts, ClientError> {
@@ -643,7 +757,7 @@ fn missing_artifacts(
 }
 
 fn head_mismatch(
-    response: &Response,
+    response: &Answer,
     base_seq: u64,
     commands: &[SentCommand<'_>],
 ) -> Result<ClientError, ClientError> {

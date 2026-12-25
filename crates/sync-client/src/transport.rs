@@ -1,5 +1,7 @@
 //! The seam to the network. The host implements [`Transport`]; this crate never does.
 
+use std::io::Read;
+
 use zeroize::Zeroizing;
 
 /// The cap on every response body except those below.
@@ -46,8 +48,8 @@ pub struct Request<'a> {
     pub headers: &'a [(&'a str, &'a str)],
     /// A JSON body, sent as `application/json`.
     pub body: Option<&'a [u8]>,
-    /// The body cap for a response of the given status. The transport asks once it has the status,
-    /// stops reading a body past that many bytes and answers [`TransportError::ResponseTooLarge`].
+    /// The body cap for a response of the given status. The transport may reject a declared
+    /// whole length above this cap before any body reads. The client enforces the actual cap.
     pub response_cap: fn(u16) -> u64,
 }
 
@@ -60,20 +62,20 @@ impl std::fmt::Debug for Request<'_> {
     }
 }
 
-/// A completed exchange, whatever its status.
-pub struct Response {
+/// Response headers and the unread body, whatever the status.
+pub struct Response<'a> {
     pub status: u16,
     /// The `Retry-After` header in seconds, when present and numeric.
     pub retry_after: Option<u64>,
-    pub body: Vec<u8>,
+    /// The client owns reads. Dropping before EOF must abandon the body without draining it.
+    pub body: Box<dyn Read + 'a>,
 }
 
-impl std::fmt::Debug for Response {
+impl std::fmt::Debug for Response<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Response")
             .field("status", &self.status)
             .field("retry_after", &self.retry_after)
-            .field("body_len", &self.body.len())
             .finish()
     }
 }
@@ -90,16 +92,17 @@ pub enum TransportError {
 }
 
 pub trait Transport {
-    /// Send one request. A non-2xx status is a [`Response`], not an error. Redirects are not
-    /// followed.
+    /// Send one request and return without consuming the body. A non-2xx status is a
+    /// [`Response`], not an error. Redirects are not followed. The reader may borrow the
+    /// transport, but not the request.
     ///
     /// # Errors
     /// A [`TransportError`].
-    fn send(&self, request: &Request<'_>) -> Result<Response, TransportError>;
+    fn send(&self, request: &Request<'_>) -> Result<Response<'_>, TransportError>;
 }
 
 impl<T: Transport + ?Sized> Transport for &T {
-    fn send(&self, request: &Request<'_>) -> Result<Response, TransportError> {
+    fn send(&self, request: &Request<'_>) -> Result<Response<'_>, TransportError> {
         (**self).send(request)
     }
 }
