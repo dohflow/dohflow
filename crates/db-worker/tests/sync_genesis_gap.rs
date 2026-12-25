@@ -1224,6 +1224,399 @@ fn a_rotation_drops_a_base_the_gap_arming_placed_when_its_attachment_row_does_no
     }
 }
 
+// ---- the armed base reads the genesis's attachments (personal-cfo-d0utf) -------------------------
+
+const OTHER_PDF: &[u8] = b"%PDF-1.4\na second document, with other bytes\n%%EOF\n";
+
+/// The receiver-local columns of an `attachments` or `attachment_staging` row: `storage_id`,
+/// `wrapped_content_key`, `content_key_nonce`, `content_nonce`, `content_alg`.
+type ReceiverColumns = (String, Vec<u8>, Vec<u8>, Vec<u8>, String);
+
+fn receiver_columns(
+    worker: &DbWorker,
+    table: &str,
+    key: &str,
+    id: core_ledger::AttachmentId,
+) -> ReceiverColumns {
+    worker
+        .read_connection()
+        .unwrap()
+        .query_row(
+            &format!(
+                "SELECT storage_id, wrapped_content_key, content_key_nonce, content_nonce,
+                        content_alg
+                   FROM {table} WHERE {key} = ?1"
+            ),
+            [id.as_uuid()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap()
+}
+
+fn live_row(device: &Device, id: core_ledger::AttachmentId) -> ReceiverColumns {
+    receiver_columns(&device.worker, "attachments", "id", id)
+}
+
+fn attach(device: &Device, bytes: &[u8], transaction: uuid::Uuid) -> core_ledger::AttachmentId {
+    device
+        .worker
+        .attach_document(
+            bytes,
+            Some("application/pdf"),
+            None,
+            "transaction",
+            transaction,
+        )
+        .unwrap()
+}
+
+fn unlink(device: &Device, id: core_ledger::AttachmentId, transaction: uuid::Uuid) {
+    device
+        .worker
+        .unlink_attachment(id, "transaction", transaction)
+        .unwrap();
+}
+
+/// A founding device with one document attached before Sync was enabled, so its genesis holds it.
+/// Returns the document and the transaction it is linked to.
+fn device_with_a_document() -> (Device, core_ledger::AttachmentId, uuid::Uuid) {
+    let device = Device::new();
+    device
+        .worker
+        .dispatch(meta(), create_account_cmd())
+        .unwrap();
+    let transaction = common::plant_transaction(&device.worker);
+    let id = attach(&device, PDF, transaction);
+    assert_eq!(device.enable_with_receipts(), EnableOutcome::Enabled);
+    (device, id, transaction)
+}
+
+/// The enable step that finds commands taken after the export.
+fn enable_over_a_gap(device: &Device) {
+    assert!(matches!(
+        device.enable(),
+        EnableOutcome::EnabledWithLocalChanges { .. }
+    ));
+}
+
+/// [`device_with_a_document`], then a gap that holds an account and a second document.
+fn device_with_a_document_and_a_gap(
+) -> (Device, core_ledger::AttachmentId, core_ledger::AttachmentId) {
+    let (device, first, transaction) = device_with_a_document();
+    device
+        .worker
+        .dispatch(meta(), create_account_cmd())
+        .unwrap();
+    let second = attach(&device, OTHER_PDF, transaction);
+    enable_over_a_gap(&device);
+    (device, first, second)
+}
+
+/// The armed base opened as a scratch vault beside the live one, so its rows read the live `blobs/`.
+fn inspect_base(device: &Device) -> db_worker::rebase::Scratch<'_> {
+    let base = db_worker::base_image::base_image_path(device.worker.db_path());
+    device
+        .worker
+        .scratch_from_image(&base, 0, &device.dir.path().join("inspect.db"))
+        .unwrap()
+}
+
+fn blob_path(device: &Device, storage_id: &str) -> PathBuf {
+    device.dir.path().join("blobs").join(storage_id)
+}
+
+fn blob_names(device: &Device) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(device.dir.path().join("blobs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The base is `Ready` at `0` and the recorded digest is the digest of the file in place.
+fn assert_the_base_is_recorded_as_placed(device: &Device) {
+    use sha2::{Digest, Sha256};
+    let base = db_worker::base_image::base_image_path(device.worker.db_path());
+    let recorded: Vec<u8> = device
+        .worker
+        .read_connection()
+        .unwrap()
+        .query_row(
+            "SELECT base_digest FROM sync_base WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        recorded,
+        Sha256::digest(std::fs::read(&base).unwrap()).to_vec()
+    );
+    assert!(matches!(
+        device.worker.base_image_status().unwrap(),
+        db_worker::base_image::BaseImageStatus::Ready { base_seq: 0 }
+    ));
+}
+
+/// The two calls a key rotation makes over the vault and then its images. Returns the entry for
+/// `base.db`.
+fn rotate_the_base(device: &Device) -> db_worker::base_image::RekeyedImage {
+    let new_dek = vault_crypto::generate_dek().unwrap();
+    let mut copy = device.worker.db_path().as_os_str().to_owned();
+    copy.push(".rekey-new");
+    let copy = PathBuf::from(copy);
+    device.worker.prepare_rekeyed_copy(&new_dek, &copy).unwrap();
+    device
+        .worker
+        .prepare_rekeyed_images(&new_dek, &copy)
+        .unwrap()
+        .into_iter()
+        .find(|image| image.file == "base.db")
+        .unwrap()
+}
+
+fn assert_the_rotation_carried_the_base(device: &Device, storage_id: &str) {
+    let entry = rotate_the_base(device);
+    assert!(entry.new_sha256.is_some(), "the base is carried");
+    let mut rekeyed =
+        db_worker::base_image::base_image_path(device.worker.db_path()).into_os_string();
+    rekeyed.push(".rekey-new");
+    assert!(PathBuf::from(rekeyed).exists());
+    assert!(entry.renames.iter().any(|rename| rename.old == storage_id));
+}
+
+#[test]
+fn the_base_the_gap_arming_places_reads_an_attachment_the_genesis_holds() {
+    let (device, id, _) = device_with_a_document();
+    assert_eq!(device.worker.read_attachment_bytes(id).unwrap(), PDF);
+    let row = live_row(&device, id);
+    let file = std::fs::read(blob_path(&device, &row.0)).unwrap();
+
+    device.reconcile().unwrap();
+
+    assert_the_base_is_recorded_as_placed(&device);
+    let base = inspect_base(&device);
+    let staged: i64 = base
+        .worker()
+        .read_connection()
+        .unwrap()
+        .query_row(
+            "SELECT (SELECT count(*) FROM attachment_staging)
+                  + (SELECT count(*) FROM sync_artifacts WHERE staged_storage_id IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(staged, 0, "the genesis image holds no staging");
+    assert_eq!(base.worker().read_attachment_bytes(id).unwrap(), PDF);
+    assert_eq!(
+        receiver_columns(base.worker(), "attachments", "id", id),
+        row
+    );
+    assert_eq!(live_row(&device, id), row);
+    assert_eq!(std::fs::read(blob_path(&device, &row.0)).unwrap(), file);
+    assert_eq!(
+        class_one(&base.worker().read_connection().unwrap()),
+        class_one(&device.worker.read_connection().unwrap())
+    );
+}
+
+#[test]
+fn a_gap_beside_an_attachment_the_genesis_holds_arms_and_the_base_reads_it() {
+    let (device, first, second) = device_with_a_document_and_a_gap();
+
+    let armed = device.reconcile().unwrap();
+
+    assert_eq!(armed.commands, 3, "the account, the Create and the Link");
+    let logged: Vec<Vec<u8>> = {
+        let conn = device.worker.read_connection().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT command_id FROM operation_log
+                  WHERE op_seq > (SELECT export_high_water FROM sync_genesis) ORDER BY op_seq",
+            )
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let queued: Vec<Vec<u8>> = outbox_rows(&device).into_iter().map(|r| r.0).collect();
+    assert_eq!(queued, logged);
+    let base = inspect_base(&device);
+    assert_eq!(base.worker().read_attachment_bytes(first).unwrap(), PDF);
+    drop(base);
+    assert_eq!(device.worker.read_attachment_bytes(first).unwrap(), PDF);
+    assert_eq!(
+        device.worker.read_attachment_bytes(second).unwrap(),
+        OTHER_PDF
+    );
+}
+
+#[test]
+fn an_attachment_the_genesis_holds_and_the_gap_removed_is_read_from_the_armed_base_until_the_base_advances(
+) {
+    let (device, id, transaction) = device_with_a_document();
+    let storage_id = live_row(&device, id).0;
+    unlink(&device, id, transaction);
+    enable_over_a_gap(&device);
+    assert_eq!(device.count("attachments"), 0);
+    assert_eq!(device.count("attachment_staging"), 0);
+    assert_eq!(blob_files(&device), 0, "no file and no key on the device");
+
+    device.reconcile().unwrap();
+
+    assert_eq!(blob_names(&device), vec![storage_id]);
+    let base = inspect_base(&device);
+    assert_eq!(base.worker().read_attachment_bytes(id).unwrap(), PDF);
+    drop(base);
+    assert_eq!(device.count("attachments"), 0);
+    assert_eq!(device.worker.sweep_orphan_blobs().unwrap(), 0);
+
+    device
+        .worker
+        .read_connection()
+        .unwrap()
+        .execute("DELETE FROM sync_outbox", [])
+        .unwrap();
+    device.worker.advance_base_image(3).unwrap();
+    device.worker.sweep_orphan_blobs().unwrap();
+    assert_eq!(blob_files(&device), 0);
+}
+
+#[test]
+fn a_leftover_file_under_the_blob_name_and_an_unrecorded_base_do_not_stop_the_arming() {
+    let (device, id, transaction) = device_with_a_document();
+    let storage_id = live_row(&device, id).0;
+    unlink(&device, id, transaction);
+    enable_over_a_gap(&device);
+    std::fs::write(blob_path(&device, &storage_id), b"a leftover").unwrap();
+    let stray = db_worker::base_image::base_image_path(device.worker.db_path());
+    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+    std::fs::write(&stray, b"a base nobody recorded").unwrap();
+
+    device.reconcile().unwrap();
+
+    let base = inspect_base(&device);
+    assert_eq!(base.worker().read_attachment_bytes(id).unwrap(), PDF);
+}
+
+#[test]
+fn the_same_bytes_attached_again_in_the_gap_give_the_base_row_the_live_key() {
+    let (device, first, transaction) = device_with_a_document();
+    unlink(&device, first, transaction);
+    let second = attach(&device, PDF, transaction);
+    assert_ne!(first, second);
+    enable_over_a_gap(&device);
+    assert_eq!(device.count("attachments"), 1);
+    assert_eq!(staging_rows(&device), 1);
+    assert_eq!(blob_files(&device), 1);
+
+    device.reconcile().unwrap();
+
+    let base = inspect_base(&device);
+    assert_eq!(base.worker().read_attachment_bytes(first).unwrap(), PDF);
+    drop(base);
+    assert_eq!(device.worker.read_attachment_bytes(second).unwrap(), PDF);
+    assert_eq!(blob_files(&device), 1);
+}
+
+#[test]
+fn a_blob_only_retained_staging_names_gives_the_base_row_the_staging_key() {
+    let (device, first, transaction) = device_with_a_document();
+    unlink(&device, first, transaction);
+    let second = attach(&device, PDF, transaction);
+    unlink(&device, second, transaction);
+    enable_over_a_gap(&device);
+    assert_eq!(device.count("attachments"), 0);
+    assert_eq!(staging_rows(&device), 1);
+    assert_eq!(blob_files(&device), 1);
+    let staged = receiver_columns(
+        &device.worker,
+        "attachment_staging",
+        "attachment_id",
+        second,
+    );
+    let file = std::fs::read(blob_path(&device, &staged.0)).unwrap();
+
+    device.reconcile().unwrap();
+
+    let base = inspect_base(&device);
+    assert_eq!(
+        receiver_columns(base.worker(), "attachments", "id", first),
+        staged
+    );
+    assert_eq!(base.worker().read_attachment_bytes(first).unwrap(), PDF);
+    drop(base);
+    assert_eq!(std::fs::read(blob_path(&device, &staged.0)).unwrap(), file);
+    assert_eq!(
+        receiver_columns(
+            &device.worker,
+            "attachment_staging",
+            "attachment_id",
+            second
+        ),
+        staged
+    );
+}
+
+#[test]
+fn a_rotation_carries_a_base_the_gap_arming_placed() {
+    let (device, id, _) = device_with_a_document();
+    let storage_id = live_row(&device, id).0;
+    device.reconcile().unwrap();
+    assert_the_rotation_carried_the_base(&device, &storage_id);
+}
+
+#[test]
+fn a_rotation_carries_an_armed_base_whose_blob_only_the_base_names() {
+    let (device, id, transaction) = device_with_a_document();
+    let storage_id = live_row(&device, id).0;
+    unlink(&device, id, transaction);
+    enable_over_a_gap(&device);
+    assert_eq!(device.count("attachments"), 0);
+    assert_eq!(device.count("attachment_staging"), 0);
+    assert_eq!(blob_files(&device), 0);
+    device.reconcile().unwrap();
+    assert_the_rotation_carried_the_base(&device, &storage_id);
+}
+
+#[test]
+fn the_first_rebase_from_the_armed_base_reads_an_attachment_the_genesis_holds() {
+    let (device, first, second) = device_with_a_document_and_a_gap();
+    device.reconcile().unwrap();
+    let outbox = device.worker.read_local_commands().unwrap();
+    let files = blob_names(&device);
+
+    // Beside the vault, where a swap puts the rebuilt one, so it reads the live `blobs/`.
+    let mut scratch = device
+        .worker
+        .rollback_to(0, &device.dir.path().join("f2-rebuilt.db"))
+        .unwrap();
+    scratch.apply_pulled(&[]).unwrap();
+    let executed = scratch.rebase_local(&outbox).unwrap();
+
+    assert_eq!(executed.replayed.len(), outbox.len());
+    let queued: i64 = scratch
+        .worker()
+        .read_connection()
+        .unwrap()
+        .query_row("SELECT count(*) FROM outbox_queue", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(queued, 0);
+    assert_eq!(
+        scratch.worker().read_attachment_bytes(second).unwrap(),
+        OTHER_PDF
+    );
+    assert_eq!(scratch.worker().read_attachment_bytes(first).unwrap(), PDF);
+    assert_eq!(device.worker.read_attachment_bytes(first).unwrap(), PDF);
+    assert_eq!(
+        device.worker.read_attachment_bytes(second).unwrap(),
+        OTHER_PDF
+    );
+    assert_eq!(blob_names(&device), files);
+}
+
 // ---- an attachment in the gap --------------------------------------------------------------------
 
 const PDF: &[u8] = b"%PDF-1.4\nan attachment taken in the genesis gap\n%%EOF\n";
