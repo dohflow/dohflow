@@ -1114,6 +1114,20 @@ fn the_snapshot_opener_is_constructed_only_in_vault_crypto_and_tests() {
 }
 
 #[test]
+fn guarded_code_names_the_verified_open_once_in_the_pinned_genesis_fetch() {
+    let tree = source_scan::walk(&source_scan::workspace_root());
+    let guarded = tree.guarded_files();
+    assert!(
+        guarded >= source_scan::MIN_GUARDED_FILES,
+        "only {guarded} guarded files"
+    );
+    assert_eq!(
+        source_scan::verified_open_has_one_pinned_caller(&tree.files, &tree.test_roots),
+        Ok(())
+    );
+}
+
+#[test]
 fn nothing_secret_is_in_a_debug_or_an_error() {
     let rig = Rig::new("debug");
     let sealed = rig.seal(&fields(0x33, 41), sample()).unwrap();
