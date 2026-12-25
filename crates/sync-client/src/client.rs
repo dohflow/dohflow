@@ -513,65 +513,6 @@ fn within(response: &Answer, cap: u64) -> Result<(), ClientError> {
 }
 
 #[cfg(test)]
-mod read_limit_tests {
-    use super::*;
-    use std::io::Cursor;
-
-    struct Reply<'a> {
-        status: u16,
-        bytes: &'a [u8],
-    }
-
-    impl Transport for Reply<'_> {
-        fn send(&self, _request: &Request<'_>) -> Result<Response<'_>, TransportError> {
-            Ok(Response {
-                status: self.status,
-                retry_after: Some(17),
-                body: Box::new(Cursor::new(self.bytes)),
-            })
-        }
-    }
-
-    fn observe_pull(status: u16, bytes: &[u8]) -> (Result<PullPage, ClientError>, usize) {
-        PARSE_ATTEMPTS.set(0);
-        let result = SyncClient::new(Reply { status, bytes }).pull(
-            &Credential::new("synthetic".to_owned()),
-            &[0x11; 16],
-            41,
-        );
-        (result, PARSE_ATTEMPTS.replace(0))
-    }
-
-    #[test]
-    fn n1_neither_read_limit_enters_the_decoder() {
-        let good = br#"{"head_seq":"41","floor_seq":"0","has_more":false,"entries":[]}"#;
-        let (result, attempts) = observe_pull(200, good);
-        assert!(result.is_ok());
-        assert_eq!(attempts, 1);
-
-        // A valid JSON page except for the excess envelope symbol. Offer the suffix too.
-        let mut excess = br#"{"head_seq":"42","floor_seq":"0","has_more":false,"entries":[{"type":"envelope","seq":"42","envelope":""#.to_vec();
-        const L: usize = 22_720_218;
-        excess.resize(excess.len() + L + 1, b'A');
-        excess.extend_from_slice(br#"","artifact_manifest":[]}]}"#);
-        let (result, attempts) = observe_pull(200, &excess);
-        assert!(matches!(
-            result,
-            Err(ClientError::BadResponse {
-                status: 200,
-                retry_after: Some(17)
-            })
-        ));
-        assert_eq!(attempts, 0);
-
-        let (result, attempts) =
-            observe_pull(410, &vec![b' '; DEFAULT_RESPONSE_BYTES as usize + 1]);
-        assert!(matches!(result, Err(ClientError::ResponseTooLarge)));
-        assert_eq!(attempts, 0);
-    }
-}
-
-#[cfg(test)]
 std::thread_local! {
     static PARSE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -832,4 +773,63 @@ fn visible_acceptances(
             None => !positions.occupied.contains(seq),
         }
     })
+}
+
+#[cfg(test)]
+mod read_limit_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct Reply<'a> {
+        status: u16,
+        bytes: &'a [u8],
+    }
+
+    impl Transport for Reply<'_> {
+        fn send(&self, _request: &Request<'_>) -> Result<Response<'_>, TransportError> {
+            Ok(Response {
+                status: self.status,
+                retry_after: Some(17),
+                body: Box::new(Cursor::new(self.bytes)),
+            })
+        }
+    }
+
+    fn observe_pull(status: u16, bytes: &[u8]) -> (Result<PullPage, ClientError>, usize) {
+        PARSE_ATTEMPTS.set(0);
+        let result = SyncClient::new(Reply { status, bytes }).pull(
+            &Credential::new("synthetic".to_owned()),
+            &[0x11; 16],
+            41,
+        );
+        (result, PARSE_ATTEMPTS.replace(0))
+    }
+
+    #[test]
+    fn n1_neither_read_limit_enters_the_decoder() {
+        let good = br#"{"head_seq":"41","floor_seq":"0","has_more":false,"entries":[]}"#;
+        let (result, attempts) = observe_pull(200, good);
+        assert!(result.is_ok());
+        assert_eq!(attempts, 1);
+
+        // A valid JSON page except for the excess envelope symbol. Offer the suffix too.
+        let mut excess = br#"{"head_seq":"42","floor_seq":"0","has_more":false,"entries":[{"type":"envelope","seq":"42","envelope":""#.to_vec();
+        const L: usize = 22_720_218;
+        excess.resize(excess.len() + L + 1, b'A');
+        excess.extend_from_slice(br#"","artifact_manifest":[]}]}"#);
+        let (result, attempts) = observe_pull(200, &excess);
+        assert!(matches!(
+            result,
+            Err(ClientError::BadResponse {
+                status: 200,
+                retry_after: Some(17)
+            })
+        ));
+        assert_eq!(attempts, 0);
+
+        let (result, attempts) =
+            observe_pull(410, &vec![b' '; DEFAULT_RESPONSE_BYTES as usize + 1]);
+        assert!(matches!(result, Err(ClientError::ResponseTooLarge)));
+        assert_eq!(attempts, 0);
+    }
 }

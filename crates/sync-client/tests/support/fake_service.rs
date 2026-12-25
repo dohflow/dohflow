@@ -10,6 +10,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::io::Cursor;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -345,7 +346,7 @@ impl FakeService {
 }
 
 impl Transport for FakeService {
-    fn send(&self, request: &Request<'_>) -> Result<Response, TransportError> {
+    fn send(&self, request: &Request<'_>) -> Result<Response<'_>, TransportError> {
         self.seen.borrow_mut().push(Seen {
             method: request.method,
             path: request.path.to_owned(),
@@ -366,14 +367,14 @@ impl Transport for FakeService {
             }) => Ok(Response {
                 status,
                 retry_after,
-                body: body.into_bytes(),
+                body: Box::new(Cursor::new(body.into_bytes())),
             }),
             Some(Script::Pass) | None => {
                 let (status, body) = self.serve(request);
                 Ok(Response {
                     status,
                     retry_after: None,
-                    body: body.to_string().into_bytes(),
+                    body: Box::new(Cursor::new(body.to_string().into_bytes())),
                 })
             }
         }

@@ -4,6 +4,10 @@
 //! It adds the host and nothing else. The credential, headers, body and response cap pass through
 //! as given, and a transport failure becomes one of the wire client's two. It reads no vault, holds
 //! no vault id (one only passes through inside a path) and names no kernel type.
+//!
+//! SYNTHETIC ONLY. The platform client has already read the whole body, up to the request's cap,
+//! before this hands it on as a reader. The wire client therefore does not control what is drawn
+//! from the network, and nothing here is evidence for that. Do not wire this to a live service.
 
 // Nothing calls this yet: the Sync worker that takes it is a later slice.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -24,7 +28,10 @@ impl<T: platform::Transport> SyncTransport<T> {
 
 impl<T: platform::Transport> sync::Transport for SyncTransport<T> {
     /// A path that could name another host or leave `/sync` is not sent, and is `NoAnswer`.
-    fn send(&self, request: &sync::Request<'_>) -> Result<sync::Response, sync::TransportError> {
+    fn send(
+        &self,
+        request: &sync::Request<'_>,
+    ) -> Result<sync::Response<'_>, sync::TransportError> {
         if !stays_under_base(request.path) {
             return Err(sync::TransportError::NoAnswer);
         }
@@ -54,7 +61,7 @@ impl<T: platform::Transport> sync::Transport for SyncTransport<T> {
         Ok(sync::Response {
             status: response.status,
             retry_after: response.retry_after_secs,
-            body: response.body,
+            body: Box::new(std::io::Cursor::new(response.body)),
         })
     }
 }
@@ -81,6 +88,7 @@ fn stays_under_base(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::io::Read as _;
 
     use sync_client::Transport as _;
 
@@ -198,7 +206,8 @@ mod tests {
     #[test]
     fn the_request_and_the_response_pass_through_unchanged() {
         let capture = Capture::answering(429, Some(12), "later");
-        let response = SyncTransport::new(&capture)
+        let transport = SyncTransport::new(&capture);
+        let mut response = transport
             .send(&sync::Request {
                 method: sync::Method::Post,
                 path: "/vaults/v/acks",
@@ -210,7 +219,9 @@ mod tests {
             .expect("an HTTP error status is a response");
         assert_eq!(response.status, 429);
         assert_eq!(response.retry_after, Some(12));
-        assert_eq!(response.body, b"later");
+        let mut body = Vec::new();
+        response.body.read_to_end(&mut body).expect("read");
+        assert_eq!(body, b"later");
         let seen = capture.seen.borrow();
         assert_eq!(seen[0].method, platform::Method::Post);
         assert_eq!(seen[0].bearer.as_deref(), Some(CREDENTIAL));
