@@ -23,7 +23,8 @@ use db_worker::sync_genesis_gap::{
 use db_worker::{DbWorker, WriteCommand};
 use platform_mock::{MockSecretStore, MockWitness};
 use snapshot_service::{Credential, FakeSnapshotService};
-use sync_core::artifact_transport::ArtifactTransport;
+use sync_core::artifact::{ArtifactId, ArtifactReceipt};
+use sync_core::artifact_transport::{ArtifactStatus, ArtifactTransport, TransportError};
 use sync_core::membership::verify_chain;
 use sync_core::status::{EngineVersion, SyncStatus};
 use vault_crypto::sync_custody::SyncKeyCustody;
@@ -32,6 +33,47 @@ const DEVICE: EnablingDevice = EnablingDevice {
     device_id: [0xa1; 16],
     issued_at: 1_700_000_000,
 };
+
+/// The two fakes are one service in production: every receipt the artifact fake gives is also told
+/// to the snapshot fake, which otherwise refuses a genesis that names the artifact.
+struct WithReceipts<'a>(&'a Device);
+
+impl ArtifactTransport for WithReceipts<'_> {
+    fn put(
+        &self,
+        vault_id: &[u8; 16],
+        key_epoch: u64,
+        artifact_id: &ArtifactId,
+        container: &[u8],
+    ) -> Result<ArtifactReceipt, TransportError> {
+        let receipt = self
+            .0
+            .artifacts
+            .put(vault_id, key_epoch, artifact_id, container)?;
+        self.0
+            .service
+            .receipt_with_hash(*artifact_id, receipt.ciphertext_sha256);
+        Ok(receipt)
+    }
+
+    fn get(
+        &self,
+        vault_id: &[u8; 16],
+        key_epoch: u64,
+        artifact_id: &ArtifactId,
+    ) -> Result<Vec<u8>, TransportError> {
+        self.0.artifacts.get(vault_id, key_epoch, artifact_id)
+    }
+
+    fn status(
+        &self,
+        vault_id: &[u8; 16],
+        key_epoch: u64,
+        ids: &[ArtifactId],
+    ) -> Result<Vec<ArtifactStatus>, TransportError> {
+        self.0.artifacts.status(vault_id, key_epoch, ids)
+    }
+}
 
 /// A founding device with a raw-keyed vault (the scratch vaults are keyed like the live one).
 struct Device {
@@ -74,6 +116,20 @@ impl Device {
             &self.witness,
             &self.service,
             &self.artifacts,
+            &SyncStatus::Healthy,
+            &DEVICE,
+        )
+        .unwrap()
+    }
+
+    /// [`Self::enable`] for a genesis that carries artifacts.
+    fn enable_with_receipts(&self) -> EnableOutcome {
+        enable_sync(
+            &self.worker,
+            &self.secrets,
+            &self.witness,
+            &self.service,
+            &WithReceipts(self),
             &SyncStatus::Healthy,
             &DEVICE,
         )
@@ -1125,7 +1181,7 @@ fn a_rotation_drops_a_base_the_gap_arming_placed_when_its_attachment_row_does_no
             transaction,
         )
         .unwrap();
-    assert_eq!(device.enable(), EnableOutcome::Enabled);
+    assert_eq!(device.enable_with_receipts(), EnableOutcome::Enabled);
     device
         .reconcile()
         .expect("a genesis holding an attachment arms");
