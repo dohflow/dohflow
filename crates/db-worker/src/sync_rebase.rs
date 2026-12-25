@@ -6,8 +6,8 @@
 //! desktop caller. Installing them as the live vault (the journaled swap) is not built here, so the
 //! live outbox and base are as they were, and no rebased command can be pushed or settled yet.
 //!
-//! The new base image still holds the outbox rows this rebase settled. A later rebase here drops
-//! them after restoring it, so they do not come back; the engine alone does not.
+//! The rebuilt vault keeps the outbox rows this rebase settled until a push confirms them. The new
+//! base image holds no outbox row, so restoring it does not bring a confirmed one back.
 //!
 //! Not covered, each refused: a `Bound` entry ([`crate::sync_push::push_pending`] settles those),
 //! a command or envelope that references class-1b artifacts, a command of another engine or schema
@@ -212,7 +212,7 @@ fn open(device: &PushDevice<'_>, entry: PulledEntry) -> Result<Opened, PrepareEr
     let container = parse_container(&bytes).map_err(|_| PushError::Vault)?;
     let plaintext = ReceiverOpener::at_position(device.epoch_key, device.chain, &position)
         .open(&container)
-        .map_err(|_| PushError::Vault)?;
+        .ok_or(PushError::Vault)?;
     let plaintext = EnvelopePlaintext::decode(&plaintext).map_err(|_| PushError::Vault)?;
     if !plaintext.delta_manifest.entries().is_empty() {
         return Err(PushError::Unsupported.into());
