@@ -1130,9 +1130,18 @@ fn assert_voids_stop_every_cycle(at_seven: bool) {
     assert!(world.b.held() == before, "a stop changed the vault");
     assert_eq!(world.service.count(Method::Post, "acks"), acks);
 
+    // Closing can checkpoint the WAL and unlock can write the live DB. Only
+    // the Sync state and the separate base image must survive byte-for-byte.
+    assert_eq!(world.b.base_seq(), 4);
     world.b.reopen();
+    let reopened = world.b.held();
+    assert_eq!(reopened.next_to_apply, before.next_to_apply);
+    assert_eq!(reopened.outbox, before.outbox);
+    assert_eq!(world.b.base_seq(), 4);
+    assert!(reopened.files[2] == before.files[2], "base image changed");
+
     assert_eq!(world.b.cycle_over(log(), &|| true), Err(Stop::VoidInLog));
-    assert!(world.b.held() == before, "a stop changed the vault");
+    assert!(world.b.held() == reopened, "a stop changed the vault");
     let command_id = create_account(world.b.worker(), "Later");
     assert_eq!(world.b.cycle_over(log(), &|| true), Err(Stop::VoidInLog));
     assert_eq!(
