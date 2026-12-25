@@ -1101,6 +1101,73 @@ fn a_rekey_on_the_origin_after_the_snapshot_changes_nothing_a_replica_depends_on
     assert_eq!(created_at(&replica.worker), created_before);
 }
 
+// ---- a rotation and the armed base (personal-cfo-bxsbz.7) ----------------------------------------
+
+/// G1: the arming places a base whose attachment row carries the content key of a blob that went
+/// with the replica (personal-cfo-bxsbz.7 ruling, finding 4). A rotation cannot move that row, so
+/// it drops the base. The arming's own fix replaces this test.
+#[test]
+fn a_rotation_drops_a_base_the_gap_arming_placed_when_its_attachment_row_does_not_decrypt_the_live_blob(
+) {
+    let device = Device::new();
+    device
+        .worker
+        .dispatch(meta(), create_account_cmd())
+        .unwrap();
+    let transaction = common::plant_transaction(&device.worker);
+    let id = device
+        .worker
+        .attach_document(
+            PDF,
+            Some("application/pdf"),
+            None,
+            "transaction",
+            transaction,
+        )
+        .unwrap();
+    assert_eq!(device.enable(), EnableOutcome::Enabled);
+    device
+        .reconcile()
+        .expect("a genesis holding an attachment arms");
+    // Control: the live vault reads the document.
+    assert_eq!(device.worker.read_attachment_bytes(id).unwrap(), PDF);
+    // Control: the armed base holds the row and cannot read it.
+    let base = db_worker::base_image::base_image_path(device.worker.db_path());
+    let inspected = device
+        .worker
+        .scratch_from_image(&base, 0, &device.dir.path().join("inspect.db"))
+        .unwrap();
+    let rows: i64 = inspected
+        .worker()
+        .read_connection()
+        .unwrap()
+        .query_row("SELECT count(*) FROM attachments", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert!(inspected.worker().read_attachment_bytes(id).is_err());
+    drop(inspected);
+
+    let new_dek = vault_crypto::generate_dek().unwrap();
+    let mut copy = device.worker.db_path().as_os_str().to_owned();
+    copy.push(".rekey-new");
+    let copy = PathBuf::from(copy);
+    let renames = device.worker.prepare_rekeyed_copy(&new_dek, &copy).unwrap();
+    assert_eq!(renames.len(), 1);
+    let images = device
+        .worker
+        .prepare_rekeyed_images(&new_dek, &copy)
+        .unwrap();
+
+    let entry = images.iter().find(|image| image.file == "base.db").unwrap();
+    assert!(entry.new_sha256.is_none());
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = base.clone().into_os_string();
+        name.push(".rekey-new");
+        name.push(suffix);
+        assert!(!PathBuf::from(name).exists(), "{suffix}");
+    }
+}
+
 // ---- an attachment in the gap --------------------------------------------------------------------
 
 const PDF: &[u8] = b"%PDF-1.4\nan attachment taken in the genesis gap\n%%EOF\n";

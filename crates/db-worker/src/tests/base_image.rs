@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use super::*;
@@ -11,6 +11,8 @@ use crate::base_image::{
     base_image_path, base_image_temp_path, observe, pre_rebase_path, sha256_file, BaseImageError,
     BaseImageStatus, RekeyedImage, SyncBaseState, SECRET_BEARING_TABLES,
 };
+use crate::logical_export::ExportInput;
+use crate::sync_cutover_source::cutover_scratch_path;
 
 fn base_row(worker: &DbWorker) -> (i64, Option<Vec<u8>>, String) {
     worker
@@ -557,7 +559,8 @@ fn a_rekeyed_base_records_its_new_digest_in_the_rekeyed_vault() {
         images,
         vec![RekeyedImage {
             file: "base.db",
-            new_sha256: Some(digest)
+            new_sha256: Some(digest),
+            renames: Vec::new(),
         }]
     );
     assert_ne!(digest, capture.digest, "re-encrypted bytes");
@@ -627,11 +630,281 @@ fn an_unreadable_base_is_dropped_and_the_rekeyed_vault_says_no_base() {
         images,
         vec![RekeyedImage {
             file: "base.db",
-            new_sha256: None
+            new_sha256: None,
+            renames: Vec::new(),
         }]
     );
     assert_eq!(recorded_in(&new_db, &new_dek), (None, "NoBase".to_owned()));
     assert!(!path.with_extension("db.rekey-new").exists());
+}
+
+// ---- attachment rows inside the images (personal-cfo-bxsbz.7) -----------------------------------
+
+/// A transaction with a document of `bytes` attached to it.
+fn attach(worker: &DbWorker, bytes: &[u8]) -> (core_ledger::AttachmentId, Uuid) {
+    let account = sample_account();
+    let account_id = account.id();
+    worker
+        .dispatch(
+            meta(),
+            WriteCommand::CreateAccount {
+                account: Box::new(account),
+                opening_balance: None,
+            },
+        )
+        .unwrap();
+    let transaction_id = core_ledger::TransactionId::new();
+    worker
+        .dispatch(
+            meta(),
+            WriteCommand::RecordTransaction {
+                transaction_id,
+                account_id,
+                amount: Money::new(-1_000, Currency::Usd),
+                occurred_at: chrono::DateTime::from_timestamp(1_760_000_000, 0).unwrap(),
+            },
+        )
+        .unwrap();
+    let transaction = transaction_id.as_uuid();
+    let id = worker
+        .attach_document(bytes, None, None, "transaction", transaction)
+        .unwrap();
+    (id, transaction)
+}
+
+/// The rekeyed copy of the vault and the blob names it moved.
+fn rekeyed_vault_and_renames(
+    worker: &DbWorker,
+    new_dek: &Dek,
+    dir: &TempDir,
+) -> (PathBuf, Vec<crate::BlobRename>) {
+    let new_db = dir.path().join("vault.db.rekey-new");
+    let renames = worker.prepare_rekeyed_copy(new_dek, &new_db).unwrap();
+    (new_db, renames)
+}
+
+/// The vault or image at `path`, read-only under `dek`.
+fn keyed(path: &std::path::Path, dek: &Dek) -> Connection {
+    let conn = crate::open_vault_connection(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    crate::key_raw(&conn, dek).unwrap();
+    conn
+}
+
+/// The storage id and wrapped content key of the one row `sql` selects.
+fn key_row(conn: &Connection, sql: &str) -> (String, vault_crypto::WrappedContentKey) {
+    let (storage_id, ciphertext, nonce): (String, Vec<u8>, Vec<u8>) = conn
+        .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap();
+    (
+        storage_id,
+        vault_crypto::WrappedContentKey {
+            nonce: nonce.as_slice().try_into().unwrap(),
+            ciphertext,
+        },
+    )
+}
+
+const ROW_KEYS: &str = "SELECT storage_id, wrapped_content_key, content_key_nonce FROM attachments";
+const STAGING_KEYS: &str =
+    "SELECT storage_id, wrapped_content_key, content_key_nonce FROM attachment_staging";
+const STAGED_KEYS: &str = "SELECT staged_storage_id, staged_wrapped_content_key, \
+     staged_content_key_nonce FROM sync_artifacts WHERE staged_storage_id IS NOT NULL";
+
+#[test]
+fn a_rekeyed_base_returns_its_blob_renames_and_holds_its_rows_under_the_new_key() {
+    let (dir, worker, new_dek) = raw_worker();
+    attach(&worker, b"a document the base and the vault share");
+    worker.initialize_base_image(4).unwrap();
+    let (new_db, vault_renames) = rekeyed_vault_and_renames(&worker, &new_dek, &dir);
+
+    let images = worker.prepare_rekeyed_images(&new_dek, &new_db).unwrap();
+
+    let copy = base_image_path(&worker.path).with_extension("db.rekey-new");
+    let digest = sha256_file(&copy).unwrap();
+    assert_eq!(vault_renames.len(), 1);
+    assert_eq!(
+        images,
+        vec![RekeyedImage {
+            file: "base.db",
+            new_sha256: Some(digest),
+            renames: vault_renames.clone(),
+        }]
+    );
+    let (storage_id, wrapped) = key_row(&keyed(&copy, &new_dek), ROW_KEYS);
+    assert_eq!(storage_id, vault_renames[0].new);
+    vault_crypto::unwrap_content_key(&new_dek, &wrapped).unwrap();
+    assert!(vault_crypto::unwrap_content_key(worker.dek().unwrap(), &wrapped).is_err());
+    assert_eq!(
+        recorded_in(&new_db, &new_dek),
+        (Some(digest.to_vec()), "Ready".to_owned())
+    );
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RowFault {
+    WrappedKeyReplaced,
+    ContentNonceCut,
+    BlobDeleted,
+    BlobReplaced,
+}
+
+#[test]
+fn a_rekeyed_image_holding_a_row_that_cannot_be_moved_is_dropped_and_leaves_no_copy() {
+    for fault in [
+        RowFault::WrappedKeyReplaced,
+        RowFault::ContentNonceCut,
+        RowFault::BlobDeleted,
+        RowFault::BlobReplaced,
+    ] {
+        let (dir, worker, new_dek) = raw_worker();
+        let (id, transaction) = attach(&worker, b"a document with one broken row");
+        worker.initialize_base_image(4).unwrap();
+        let path = base_image_path(&worker.path);
+        match fault {
+            RowFault::WrappedKeyReplaced | RowFault::ContentNonceCut => {
+                let conn =
+                    crate::open_vault_connection(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+                crate::key_raw(&conn, worker.dek().unwrap()).unwrap();
+                let sql = if matches!(fault, RowFault::WrappedKeyReplaced) {
+                    "UPDATE attachments SET wrapped_content_key = zeroblob(48)"
+                } else {
+                    "UPDATE attachments SET content_nonce = zeroblob(5)"
+                };
+                assert_eq!(conn.execute(sql, []).unwrap(), 1, "{fault:?}");
+                drop(conn);
+                worker
+                    .lock()
+                    .conn
+                    .execute(
+                        "UPDATE sync_base SET base_digest = ?1",
+                        [sha256_file(&path).unwrap().as_slice()],
+                    )
+                    .unwrap();
+            }
+            RowFault::BlobDeleted | RowFault::BlobReplaced => {
+                // Only the base names the blob, so the copy of the vault does not meet it.
+                let (name, _) = key_row(&worker.lock().conn, ROW_KEYS);
+                worker
+                    .unlink_attachment(id, "transaction", transaction)
+                    .unwrap();
+                let blob = crate::attachments::blobs_dir(&worker.path).join(name);
+                assert!(blob.is_file(), "{fault:?}: the base keeps it");
+                if matches!(fault, RowFault::BlobDeleted) {
+                    std::fs::remove_file(&blob).unwrap();
+                } else {
+                    std::fs::write(&blob, b"other bytes under the same name").unwrap();
+                }
+            }
+        }
+        let new_db = rekeyed_vault(&worker, &new_dek, &dir);
+
+        let images = worker.prepare_rekeyed_images(&new_dek, &new_db).unwrap();
+
+        assert_eq!(
+            images,
+            vec![RekeyedImage {
+                file: "base.db",
+                new_sha256: None,
+                renames: Vec::new(),
+            }],
+            "{fault:?}"
+        );
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut name = path.clone().into_os_string();
+            name.push(".rekey-new");
+            name.push(suffix);
+            assert!(!PathBuf::from(name).exists(), "{fault:?}: {suffix}");
+        }
+        assert_eq!(
+            recorded_in(&new_db, &new_dek),
+            (None, "NoBase".to_owned()),
+            "{fault:?}"
+        );
+    }
+}
+
+#[test]
+fn a_rekeyed_base_moves_a_pending_staging_row_and_a_staged_mapping_to_the_new_key() {
+    let (dir, worker, new_dek) = raw_worker();
+    let mut staged = Vec::new();
+    for bytes in [&b"a pending import"[..], &b"a received artifact"[..]] {
+        let (id, transaction) = attach(&worker, bytes);
+        let fields = worker
+            .lock()
+            .conn
+            .query_row(
+                "SELECT storage_id, wrapped_content_key, content_key_nonce, content_nonce,
+                        content_alg, plaintext_size
+                   FROM attachments WHERE id = ?1",
+                [id.as_uuid()],
+                |r| {
+                    Ok(crate::sync_artifacts::StagedAttachment {
+                        storage_id: r.get(0)?,
+                        wrapped_content_key: r.get(1)?,
+                        content_key_nonce: r.get(2)?,
+                        content_nonce: r.get(3)?,
+                        content_alg: r.get(4)?,
+                        plaintext_size: u64::try_from(r.get::<_, i64>(5)?).unwrap(),
+                        mime_type: None,
+                    })
+                },
+            )
+            .unwrap();
+        staged.push((id, transaction, fields));
+    }
+    crate::attachments::insert_staging(
+        &worker.lock().conn,
+        core_ledger::AttachmentId::new(),
+        &staged[0].2,
+    )
+    .unwrap();
+    crate::sync_artifacts::record(
+        &worker.lock().conn,
+        &crate::sync_artifacts::Mapping {
+            key_epoch: 1,
+            artifact_id: [7; 32],
+            ciphertext_sha256: [8; 32],
+            kind: crate::sync_artifacts::ArtifactKind::Attachment,
+            logical_id: [9; 16],
+        },
+        &crate::sync_artifacts::Descriptor {
+            transport_plaintext_sha256: [6; 32],
+            logical_metadata: b"{}".to_vec(),
+        },
+        Some(&staged[1].2),
+    )
+    .unwrap();
+    // The rows go, so only the staging and the mapping name the two blobs.
+    for (id, transaction, _) in &staged {
+        worker
+            .unlink_attachment(*id, "transaction", *transaction)
+            .unwrap();
+    }
+    worker.initialize_base_image(4).unwrap();
+    let image = open_image(&worker, &base_image_path(&worker.path));
+    assert_eq!(count_in(&image, "attachment_staging"), 1, "control");
+    assert_eq!(
+        count_in(&image, "sync_artifacts WHERE staged_storage_id IS NOT NULL"),
+        1,
+        "control"
+    );
+    drop(image);
+    let new_db = rekeyed_vault(&worker, &new_dek, &dir);
+
+    let images = worker.prepare_rekeyed_images(&new_dek, &new_db).unwrap();
+
+    let copy = base_image_path(&worker.path).with_extension("db.rekey-new");
+    for (sql, fields) in [(STAGING_KEYS, &staged[0].2), (STAGED_KEYS, &staged[1].2)] {
+        let (in_base, wrapped) = key_row(&keyed(&copy, &new_dek), sql);
+        let (in_vault, _) = key_row(&keyed(&new_db, &new_dek), sql);
+        assert_eq!(in_base, in_vault);
+        vault_crypto::unwrap_content_key(&new_dek, &wrapped).unwrap();
+        assert!(vault_crypto::unwrap_content_key(worker.dek().unwrap(), &wrapped).is_err());
+        assert!(images[0]
+            .renames
+            .iter()
+            .any(|r| r.old == fields.storage_id && r.new == in_base));
+    }
 }
 
 #[test]
@@ -867,4 +1140,575 @@ fn vouching_for_the_existing_base_does_not_hold_the_writer() {
         matches!(error, BaseImageError::OutboxNotEmpty { pending: 1 }),
         "{error:?}"
     );
+}
+
+// ---- the rebase swap's rules for the base image (personal-cfo-bxsbz.7) ----
+
+use crate::base_image::{
+    rebase_journal_path, rebase_scratch_path, remove_rebase_artifacts, REBASE_SCRATCH_FILE,
+};
+
+fn set_state(worker: &DbWorker, state: &str) {
+    worker
+        .lock()
+        .conn
+        .execute("UPDATE sync_base SET state = ?1", [state])
+        .unwrap();
+}
+
+/// What an unfinished rebase leaves under `sync/`: the scratch vault, the new base image, a trial
+/// copy and the runner-lock sidecars, beside the files that are not the rebase's.
+fn plant_rebase_files(vault: &std::path::Path) -> Vec<PathBuf> {
+    let sync = crate::base_image::sync_dir(vault);
+    std::fs::create_dir_all(sync.join("snapshots")).unwrap();
+    std::fs::write(sync.join("snapshots").join("a.snapshot"), b"sealed").unwrap();
+    let files: Vec<PathBuf> = [
+        REBASE_SCRATCH_FILE,
+        "rebase-scratch.db.runner.lock",
+        "rebase-scratch.post-pull.db",
+        "rebase-scratch.trial-1.db",
+        "rebase-scratch.trial-1.db-wal",
+    ]
+    .iter()
+    .map(|name| sync.join(name))
+    .collect();
+    for file in &files {
+        std::fs::write(file, b"a copy of the vault").unwrap();
+    }
+    files
+}
+
+#[test]
+fn a_rebasing_record_with_no_journal_goes_back_to_ready_and_the_working_files_go() {
+    let (_dir, worker) = worker();
+    worker.initialize_base_image(7).unwrap();
+    let path = worker.path.clone();
+    let leftovers = plant_rebase_files(&path);
+    let pre_rebase = pre_rebase_path(&path);
+    std::fs::write(&pre_rebase, b"the previous vault").unwrap();
+    let base_before = sha256_file(&base_image_path(&path)).unwrap();
+    set_state(&worker, "Rebasing");
+    drop(worker);
+
+    let reopened = DbWorker::open(&path, KEY).unwrap();
+
+    assert_eq!(base_row(&reopened).2, "Ready");
+    assert_eq!(
+        reopened.base_image_status().unwrap(),
+        BaseImageStatus::Ready { base_seq: 7 }
+    );
+    for leftover in leftovers {
+        assert!(!leftover.exists(), "{}", leftover.display());
+    }
+    // Never the base, the kept previous vault or the saved snapshots.
+    assert_eq!(
+        sha256_file(&base_image_path(&path)).unwrap(),
+        base_before,
+        "base.db"
+    );
+    assert!(pre_rebase.exists());
+    assert!(crate::base_image::sync_dir(&path)
+        .join("snapshots")
+        .join("a.snapshot")
+        .exists());
+}
+
+#[test]
+fn a_rebasing_record_whose_base_no_longer_matches_becomes_no_base() {
+    let (_dir, worker) = worker();
+    worker.initialize_base_image(7).unwrap();
+    let path = worker.path.clone();
+    set_state(&worker, "Rebasing");
+    drop(worker);
+    std::fs::write(base_image_path(&path), b"not the base").unwrap();
+
+    let reopened = DbWorker::open(&path, KEY).unwrap();
+
+    assert_eq!(base_row(&reopened).2, "NoBase");
+    assert_eq!(base_row(&reopened).1, None);
+    assert_eq!(
+        reopened.base_image_status().unwrap(),
+        BaseImageStatus::NoBase
+    );
+}
+
+#[test]
+fn an_open_with_a_rebase_journal_present_touches_no_rebase_file_and_keeps_the_record() {
+    let (_dir, worker) = worker();
+    worker.initialize_base_image(7).unwrap();
+    let path = worker.path.clone();
+    let leftovers = plant_rebase_files(&path);
+    std::fs::write(rebase_journal_path(&path), b"{}").unwrap();
+    set_state(&worker, "Rebasing");
+    drop(worker);
+
+    let reopened = DbWorker::open(&path, KEY).unwrap();
+
+    // The kernel's recovery settles a journal before anything opens; a direct open that finds one
+    // still must not delete what the journal names or reset the intent it recorded.
+    assert_eq!(base_row(&reopened).2, "Rebasing");
+    for leftover in leftovers {
+        assert!(leftover.exists(), "{}", leftover.display());
+    }
+}
+
+#[test]
+fn only_a_rebases_own_files_are_removed_and_a_scratch_path_is_under_sync() {
+    let (_dir, worker) = worker();
+    worker.initialize_base_image(7).unwrap();
+    let path = worker.path.clone();
+    let leftovers = plant_rebase_files(&path);
+    std::fs::write(pre_rebase_path(&path), b"the previous vault").unwrap();
+
+    assert_eq!(remove_rebase_artifacts(&path).unwrap(), leftovers.len());
+
+    assert_eq!(
+        files_in_sync_dir(&worker),
+        vec![
+            "base.db".to_owned(),
+            "pre-rebase.db".to_owned(),
+            "snapshots".to_owned()
+        ]
+    );
+    assert_eq!(
+        rebase_scratch_path(&path),
+        crate::base_image::sync_dir(&path).join(REBASE_SCRATCH_FILE)
+    );
+}
+
+#[test]
+fn a_rotation_while_rebasing_re_records_the_re_encrypted_bases_digest() {
+    // A vault left `Rebasing` had a base it could vouch for; re-encrypting it must keep vouching
+    // (the same rule as `Ready`), so the recovery that follows never meets a digest the rotation
+    // made stale.
+    let (dir, worker, new_dek) = raw_worker();
+    worker.initialize_base_image(4).unwrap();
+    set_state(&worker, "Rebasing");
+    let new_db = rekeyed_vault(&worker, &new_dek, &dir);
+
+    let images = worker.prepare_rekeyed_images(&new_dek, &new_db).unwrap();
+
+    let digest = images[0].new_sha256.expect("the base was re-encrypted");
+    assert_eq!(
+        recorded_in(&new_db, &new_dek),
+        (Some(digest.to_vec()), "Rebasing".to_owned())
+    );
+}
+
+#[test]
+fn a_rotation_prepare_removes_the_working_files_of_a_rebase_that_was_never_swapped() {
+    let (dir, worker, new_dek) = raw_worker();
+    worker.initialize_base_image(4).unwrap();
+    let leftovers = plant_rebase_files(&worker.path);
+    let new_db = rekeyed_vault(&worker, &new_dek, &dir);
+
+    worker.prepare_rekeyed_images(&new_dek, &new_db).unwrap();
+
+    for leftover in leftovers {
+        assert!(!leftover.exists(), "{}", leftover.display());
+    }
+    assert!(base_image_path(&worker.path).exists());
+}
+
+#[test]
+fn the_status_check_and_the_copy_of_a_rollback_are_one_hold_of_the_base_gate() {
+    // 04b's #291 F3: the Sync loop cannot advance the base between a rollback's check and its
+    // copy. A capture started at the pause between the two must wait for the copy to finish, so
+    // the scratch vault is the base the check vouched for.
+    let (dir, worker) = worker();
+    let worker = Arc::new(worker);
+    worker.initialize_base_image(1).unwrap();
+    let advanced = Arc::new(AtomicBool::new(false));
+    let capture: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let (worker, advanced, capture, seen) = (
+            Arc::clone(&worker),
+            Arc::clone(&advanced),
+            Arc::clone(&capture),
+            Arc::clone(&seen),
+        );
+        observe::install(move |label| {
+            if label != "rollback-checked" && label != "rollback-copied" {
+                return;
+            }
+            let mut slot = capture.lock().unwrap();
+            if slot.is_none() {
+                let (worker, advanced) = (Arc::clone(&worker), Arc::clone(&advanced));
+                *slot = Some(std::thread::spawn(move || {
+                    worker.advance_base_image(2).unwrap();
+                    advanced.store(true, Ordering::SeqCst);
+                }));
+            }
+            // The capture must still be waiting for the gate here; a pause is the right tool for
+            // that direction (a capture wrongly let through finishes well inside it).
+            std::thread::sleep(Duration::from_millis(150));
+            seen.lock()
+                .unwrap()
+                .push((label.to_owned(), !advanced.load(Ordering::SeqCst)));
+        });
+    }
+
+    let scratch = worker
+        .rollback_to(1, &dir.path().join("rebase").join("scratch.db"))
+        .unwrap();
+    observe::clear();
+
+    assert_eq!(
+        seen.lock().unwrap().clone(),
+        vec![
+            ("rollback-checked".to_owned(), true),
+            ("rollback-copied".to_owned(), true)
+        ]
+    );
+    capture.lock().unwrap().take().unwrap().join().unwrap();
+    assert!(advanced.load(Ordering::SeqCst), "the capture then ran");
+    drop(scratch);
+    assert_eq!(base_row(&worker).0, 2, "and the base advanced afterwards");
+}
+
+// ---- a capture and a key rotation never overlap (personal-cfo-bxsbz.7, rule 1) ----
+
+fn base_seq_in(new_db: &std::path::Path, new_dek: &Dek) -> i64 {
+    let conn = crate::open_vault_connection(new_db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    crate::key_raw(&conn, new_dek).unwrap();
+    conn.query_row("SELECT base_seq FROM sync_base", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn rekey_copy_of(worker: &DbWorker) -> PathBuf {
+    crate::base_image::base_image_path(&worker.path).with_extension("db.rekey-new")
+}
+
+#[test]
+fn a_capture_that_starts_during_a_rotations_prepare_waits_and_the_copies_are_of_one_state() {
+    let (dir, worker, new_dek) = raw_worker();
+    let worker = Arc::new(worker);
+    worker.initialize_base_image(1).unwrap();
+    let new_db = dir.path().join("vault.db.rekey-new");
+
+    // The rotation takes the gate before it copies the vault.
+    let hold = worker.hold_base_gate();
+    let advanced = Arc::new(AtomicBool::new(false));
+    let capture = {
+        let (worker, advanced) = (Arc::clone(&worker), Arc::clone(&advanced));
+        std::thread::spawn(move || {
+            worker.advance_base_image(2).unwrap();
+            advanced.store(true, Ordering::SeqCst);
+        })
+    };
+    // A pause is the right tool for "still waiting": a capture wrongly let through finishes well
+    // inside it, and a slow machine can only make the pause too short to notice.
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        !advanced.load(Ordering::SeqCst),
+        "the capture ran in the copy"
+    );
+    worker.prepare_rekeyed_copy(&new_dek, &new_db).unwrap();
+    let images = worker
+        .prepare_rekeyed_images_held(&new_dek, &new_db, &hold)
+        .unwrap();
+    assert!(
+        !advanced.load(Ordering::SeqCst),
+        "the capture ran between the copies"
+    );
+    drop(hold);
+    capture.join().unwrap();
+
+    // The copy of the vault and the copy of the image are of one state: the base at seq 1, and the
+    // digest the rekeyed vault records is the one of the re-encrypted image on disk.
+    let digest = sha256_file(&rekey_copy_of(&worker)).unwrap();
+    assert_eq!(images[0].new_sha256, Some(digest));
+    assert_eq!(base_seq_in(&new_db, &new_dek), 1);
+    assert_eq!(
+        recorded_in(&new_db, &new_dek),
+        (Some(digest.to_vec()), "Ready".to_owned())
+    );
+    assert_eq!(base_row(&worker).0, 2, "and the capture ran afterwards");
+}
+
+#[test]
+fn a_rotation_that_starts_during_a_capture_waits_for_it_and_copies_the_advanced_base() {
+    let (dir, worker, new_dek) = raw_worker();
+    let worker = Arc::new(worker);
+    let new_dek = Arc::new(new_dek);
+    worker.initialize_base_image(1).unwrap();
+    let new_db = dir.path().join("vault.db.rekey-new");
+    let finished = Arc::new(AtomicBool::new(false));
+    let rotation: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let still_waiting: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let (worker, finished, rotation, still_waiting, new_db, key) = (
+            Arc::clone(&worker),
+            Arc::clone(&finished),
+            Arc::clone(&rotation),
+            Arc::clone(&still_waiting),
+            new_db.clone(),
+            Arc::clone(&new_dek),
+        );
+        observe::install(move |label| {
+            if label != "copied" {
+                return;
+            }
+            // The capture holds the gate here. A rotation that starts now must wait for it.
+            let mut slot = rotation.lock().unwrap();
+            if slot.is_none() {
+                let (worker, finished, new_db, key) = (
+                    Arc::clone(&worker),
+                    Arc::clone(&finished),
+                    new_db.clone(),
+                    Arc::clone(&key),
+                );
+                *slot = Some(std::thread::spawn(move || {
+                    let hold = worker.hold_base_gate();
+                    worker.prepare_rekeyed_copy(&key, &new_db).unwrap();
+                    worker
+                        .prepare_rekeyed_images_held(&key, &new_db, &hold)
+                        .unwrap();
+                    finished.store(true, Ordering::SeqCst);
+                }));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            still_waiting
+                .lock()
+                .unwrap()
+                .push(!finished.load(Ordering::SeqCst));
+        });
+    }
+
+    worker.advance_base_image(2).unwrap();
+    observe::clear();
+    rotation.lock().unwrap().take().unwrap().join().unwrap();
+
+    assert_eq!(still_waiting.lock().unwrap().clone(), vec![true]);
+    // The rotation copied the vault and the image after the capture: both are the base at seq 2,
+    // and the rekeyed vault vouches for the re-encrypted image that is on disk.
+    let digest = sha256_file(&rekey_copy_of(&worker)).unwrap();
+    assert_eq!(base_seq_in(&new_db, &new_dek), 2);
+    assert_eq!(
+        recorded_in(&new_db, &new_dek),
+        (Some(digest.to_vec()), "Ready".to_owned())
+    );
+}
+
+// ---- a cutover export beside a rotation and an abandoned rebase (personal-cfo-bxsbz.7) ----
+
+/// The bound on every wait below, so a deadlock is a failed test and not a hung run.
+const BOUNDED_WAIT: Duration = Duration::from_secs(60);
+
+type Exported = Result<u64, String>;
+
+fn export_on_a_thread(worker: &Arc<DbWorker>) -> mpsc::Receiver<Exported> {
+    let (exported_tx, exported_rx) = mpsc::channel();
+    let worker = Arc::clone(worker);
+    std::thread::spawn(move || {
+        let result = worker.export_at_head(5, &[], &ExportInput::default());
+        exported_tx
+            .send(result.map(|e| e.head).map_err(|e| format!("{e:?}")))
+            .unwrap();
+    });
+    exported_rx
+}
+
+/// An export stopped just after its rollback copied the base image to its scratch, so it is in
+/// flight until the returned sender is used.
+fn paused_export(worker: &Arc<DbWorker>) -> (mpsc::Sender<()>, mpsc::Receiver<Exported>) {
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let (exported_tx, exported_rx) = mpsc::channel();
+    let worker = Arc::clone(worker);
+    std::thread::spawn(move || {
+        observe::install(move |label| {
+            if label == "rollback-copied" {
+                paused_tx.send(()).unwrap();
+                resume_rx.recv_timeout(BOUNDED_WAIT).unwrap();
+            }
+        });
+        let result = worker.export_at_head(5, &[], &ExportInput::default());
+        observe::clear();
+        exported_tx
+            .send(result.map(|e| e.head).map_err(|e| format!("{e:?}")))
+            .unwrap();
+    });
+    paused_rx
+        .recv_timeout(BOUNDED_WAIT)
+        .expect("the export reaches its pause");
+    (resume_tx, exported_rx)
+}
+
+#[test]
+fn an_export_that_starts_inside_a_rotations_hold_does_not_deadlock_it() {
+    let (dir, worker, new_dek) = raw_worker();
+    let worker = Arc::new(worker);
+    worker.initialize_base_image(5).unwrap();
+    let new_db = dir.path().join("vault.db.rekey-new");
+
+    let (held_tx, held_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (rotated_tx, rotated_rx) = mpsc::channel();
+    {
+        let worker = Arc::clone(&worker);
+        std::thread::spawn(move || {
+            let hold = worker.hold_base_gate();
+            held_tx.send(()).unwrap();
+            go_rx.recv_timeout(BOUNDED_WAIT).unwrap();
+            worker.prepare_rekeyed_copy(&new_dek, &new_db).unwrap();
+            worker
+                .prepare_rekeyed_images_held(&new_dek, &new_db, &hold)
+                .unwrap();
+            drop(hold);
+            rotated_tx.send(()).unwrap();
+        });
+    }
+    held_rx.recv_timeout(BOUNDED_WAIT).unwrap();
+
+    // No rotation file exists yet, so only the gates can stop the export here. An export removes
+    // a stale scratch after its rotation check and before it asks for the base gate, so a planted
+    // one shows how far the export got.
+    let hold_excludes_exports = worker.cutover_gate.try_lock().is_err();
+    let scratch = cutover_scratch_path(&worker.path);
+    std::fs::write(&scratch, b"stale").unwrap();
+    let exported_rx = export_on_a_thread(&worker);
+    if !hold_excludes_exports {
+        // The export can get inside the hold: the rotation goes on only once it has, so a late
+        // thread cannot hide the two waiting on each other.
+        let deadline = std::time::Instant::now() + BOUNDED_WAIT;
+        while scratch.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the export never passed its rotation check"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    go_tx.send(()).unwrap();
+
+    rotated_rx
+        .recv_timeout(BOUNDED_WAIT)
+        .expect("the rotation finishes");
+    let exported = exported_rx
+        .recv_timeout(BOUNDED_WAIT)
+        .expect("the export returns");
+    assert_eq!(exported, Err("RotationInFlight".to_owned()));
+    assert!(!cutover_scratch_path(&worker.path).exists());
+}
+
+#[test]
+fn a_rotation_that_starts_during_an_export_waits_for_it() {
+    let (dir, worker, new_dek) = raw_worker();
+    let worker = Arc::new(worker);
+    worker.initialize_base_image(5).unwrap();
+    let new_db = dir.path().join("vault.db.rekey-new");
+    let (resume, exported_rx) = paused_export(&worker);
+
+    let (rotated_tx, rotated_rx) = mpsc::channel();
+    {
+        let worker = Arc::clone(&worker);
+        std::thread::spawn(move || {
+            let hold = worker.hold_base_gate();
+            worker.prepare_rekeyed_copy(&new_dek, &new_db).unwrap();
+            worker
+                .prepare_rekeyed_images_held(&new_dek, &new_db, &hold)
+                .unwrap();
+            drop(hold);
+            rotated_tx.send(()).unwrap();
+        });
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(rotated_rx.try_recv().is_err(), "the rotation did not wait");
+    resume.send(()).unwrap();
+
+    assert_eq!(exported_rx.recv_timeout(BOUNDED_WAIT).unwrap(), Ok(5));
+    rotated_rx
+        .recv_timeout(BOUNDED_WAIT)
+        .expect("the rotation finishes");
+    assert!(!cutover_scratch_path(&worker.path).exists());
+}
+
+/// The sweep `Kernel::abandon_rebase` runs on an open worker.
+fn abandon_as_the_kernel_does(worker: &DbWorker) -> std::io::Result<usize> {
+    worker.abandon_rebase_files()
+}
+
+#[derive(Debug, PartialEq)]
+enum Abandon {
+    Waiting,
+    Returned(Result<(), String>),
+}
+
+fn observed_abandon(worker: &Arc<DbWorker>) -> mpsc::Receiver<Abandon> {
+    let (abandoned_tx, abandoned_rx) = mpsc::channel();
+    {
+        let worker = Arc::clone(worker);
+        std::thread::spawn(move || {
+            let at_gate = abandoned_tx.clone();
+            observe::install(move |label| {
+                if label == "abandon-waiting" {
+                    at_gate.send(Abandon::Waiting).unwrap();
+                }
+            });
+            let result = abandon_as_the_kernel_does(&worker);
+            observe::clear();
+            abandoned_tx
+                .send(Abandon::Returned(
+                    result.map(|_| ()).map_err(|e| e.to_string()),
+                ))
+                .unwrap();
+        });
+    }
+    abandoned_rx
+}
+
+#[test]
+fn abandoning_a_rebase_recovers_a_poisoned_cutover_gate_without_waiting() {
+    let (_dir, worker) = worker();
+    let worker = Arc::new(worker);
+    let scratch = cutover_scratch_path(&worker.path);
+    std::fs::create_dir_all(crate::base_image::sync_dir(&worker.path)).unwrap();
+    std::fs::write(&scratch, b"abandoned export").unwrap();
+
+    let owner = Arc::clone(&worker);
+    let poisoned = std::thread::spawn(move || {
+        let _gate = owner.cutover_gate.try_lock().unwrap();
+        panic!("unwind while holding the cutover gate");
+    });
+    assert!(poisoned.join().is_err());
+    assert!(worker.cutover_gate.is_poisoned());
+
+    // No exporter remains. A Waiting event means abandon tried to lock its own guard again.
+    assert_eq!(
+        observed_abandon(&worker)
+            .recv_timeout(BOUNDED_WAIT)
+            .unwrap(),
+        Abandon::Returned(Ok(()))
+    );
+    assert!(!scratch.exists());
+}
+
+#[test]
+fn abandoning_a_rebase_waits_for_an_export_and_leaves_its_scratch_alone() {
+    let (_dir, worker) = worker();
+    let worker = Arc::new(worker);
+    worker.initialize_base_image(5).unwrap();
+    let (resume, exported_rx) = paused_export(&worker);
+    let scratch = cutover_scratch_path(&worker.path);
+    assert!(scratch.exists());
+
+    let abandoned_rx = observed_abandon(&worker);
+    // The first message says which happened: it found the gate held, or it ran to the end.
+    let first = abandoned_rx
+        .recv_timeout(BOUNDED_WAIT)
+        .expect("the abandon reaches the gate or returns");
+    assert_eq!(first, Abandon::Waiting, "the abandon did not wait");
+    assert!(scratch.exists(), "removed under the export");
+    resume.send(()).unwrap();
+
+    assert_eq!(exported_rx.recv_timeout(BOUNDED_WAIT).unwrap(), Ok(5));
+    assert_eq!(
+        abandoned_rx
+            .recv_timeout(BOUNDED_WAIT)
+            .expect("the abandon returns"),
+        Abandon::Returned(Ok(()))
+    );
+    assert!(!scratch.exists());
 }
