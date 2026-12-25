@@ -89,6 +89,9 @@ pub struct FakeSnapshotService {
     hook: Mutex<Option<Hook>>,
 }
 
+/// The membership records and the epoch records, in chain order.
+pub type ChainRecords = (Vec<Vec<u8>>, Vec<Vec<u8>>);
+
 impl FakeSnapshotService {
     pub fn new(credential: Credential) -> Self {
         Self {
@@ -175,6 +178,14 @@ impl FakeSnapshotService {
 
     pub fn is_pinned(&self, id: &ArtifactId) -> bool {
         self.state.lock().unwrap().pins.contains(id)
+    }
+
+    /// The membership and epoch records the service holds, in chain order: what `getChain` returns
+    /// (protocol 4.3), so a test can verify the chain a device would fetch after an install.
+    pub fn chain_records(&self) -> Option<ChainRecords> {
+        let state = self.state.lock().unwrap();
+        let vault = state.vault.as_ref()?;
+        Some((vault.memberships.clone(), vault.epochs.clone()))
     }
 
     pub fn head(&self) -> Option<u64> {
