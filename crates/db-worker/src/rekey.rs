@@ -160,7 +160,8 @@ impl DbWorker {
         detached?;
         drop(guard);
 
-        let renames = rewrap_attachments(dest, old_dek, new_dek, &blobs)?;
+        let renames = rewrap_attachments(dest, old_dek, new_dek, &blobs)
+            .map_err(RewrapError::into_db_error)?;
         assert_no_side_files(dest)?;
         Ok(renames)
     }
@@ -178,31 +179,101 @@ fn push_once(renames: &mut Vec<BlobRename>, rename: BlobRename) {
     }
 }
 
-/// Re-wrap and re-address every attachment row inside the copy at `dest`, in
-/// one transaction, and close the copy (ADR 0083 §3).
-fn rewrap_attachments(
+/// Why [`rewrap_attachments`] stopped. The class is set where the failing call is made, never
+/// read off the [`DbError`] afterwards.
+pub(crate) enum RewrapError {
+    /// A row cannot be moved to the new key: a stored nonce is malformed, its content key does not
+    /// unwrap, its blob is missing, or the blob does not decrypt under that key.
+    Row(DbError),
+    /// Any other failure.
+    Other(DbError),
+}
+
+impl RewrapError {
+    fn into_db_error(self) -> DbError {
+        match self {
+            Self::Row(error) | Self::Other(error) => error,
+        }
+    }
+}
+
+impl From<DbError> for RewrapError {
+    fn from(error: DbError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<rusqlite::Error> for RewrapError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Other(error.into())
+    }
+}
+
+fn row_fault(error: impl Into<DbError>) -> RewrapError {
+    RewrapError::Row(error.into())
+}
+
+/// Read a row's blob. Only a missing file is the row's fault; any other I/O failure is not.
+fn read_row_blob(
+    blobs: &Path,
+    storage_id: &str,
+    content_nonce: [u8; 12],
+) -> Result<vault_crypto::EncryptedBlob, RewrapError> {
+    attachments::read_blob(blobs, storage_id, content_nonce).map_err(|error| {
+        let missing =
+            matches!(&error, DbError::Io(io) if io.kind() == std::io::ErrorKind::NotFound);
+        if missing {
+            RewrapError::Row(error)
+        } else {
+            RewrapError::Other(error)
+        }
+    })
+}
+
+/// Whether the file has `table`. A Sync image can be older than the vault's schema.
+fn has_table(conn: &Connection, table: &str) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![table],
+        |r| r.get(0),
+    )?)
+}
+
+/// Re-wrap and re-address every attachment row, staged mapping and staging row inside the copy at
+/// `dest` (the vault's or a Sync image's), in one transaction, and close the copy (ADR 0083 §3).
+pub(crate) fn rewrap_attachments(
     dest: &Path,
     old_dek: &Dek,
     new_dek: &Dek,
     blobs: &Path,
-) -> Result<Vec<BlobRename>, DbError> {
+) -> Result<Vec<BlobRename>, RewrapError> {
     let mut conn = open_copy(dest, new_dek, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.pragma_update(None, "journal_mode", "DELETE")?;
     let tx = conn.transaction()?;
-    let rows: Vec<(Uuid, String)> = {
+    let rows: Vec<(Uuid, String)> = if has_table(&tx, "attachments")? {
         let mut stmt = tx.prepare("SELECT id, storage_id FROM attachments ORDER BY storage_id")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
     };
     let mut renames = Vec::with_capacity(rows.len());
     for (id, old_storage_id) in rows {
-        let fields = attachments::crypto_fields(&tx, core_ledger::AttachmentId::from_uuid(id))?
+        let fields = attachments::crypto_fields(&tx, core_ledger::AttachmentId::from_uuid(id))
+            .map_err(|error| match error {
+                // The one crypto-field fault: a stored nonce of the wrong length.
+                DbError::SelfTestFailed(_) => RewrapError::Row(error),
+                other => RewrapError::Other(other),
+            })?
             .ok_or(DbError::AttachmentNotFound)?;
-        let content_key = vault_crypto::unwrap_content_key(old_dek, &fields.wrapped)?;
-        let blob = attachments::read_blob(blobs, &old_storage_id, fields.content_nonce)?;
-        let plaintext = Zeroizing::new(vault_crypto::decrypt_blob(&content_key, &blob)?);
+        let content_key =
+            vault_crypto::unwrap_content_key(old_dek, &fields.wrapped).map_err(row_fault)?;
+        let blob = read_row_blob(blobs, &old_storage_id, fields.content_nonce)?;
+        let plaintext =
+            Zeroizing::new(vault_crypto::decrypt_blob(&content_key, &blob).map_err(row_fault)?);
         let new_storage_id = vault_crypto::storage_id(new_dek, &plaintext);
-        let rewrapped: WrappedContentKey = vault_crypto::wrap_content_key(new_dek, &content_key)?;
+        let rewrapped: WrappedContentKey =
+            vault_crypto::wrap_content_key(new_dek, &content_key).map_err(DbError::from)?;
         tx.execute(
             "UPDATE attachments
                 SET storage_id = ?1, wrapped_content_key = ?2, content_key_nonce = ?3
@@ -245,7 +316,10 @@ fn rewrap_attachment_staging(
     old_dek: &Dek,
     new_dek: &Dek,
     blobs: &Path,
-) -> Result<Vec<BlobRename>, DbError> {
+) -> Result<Vec<BlobRename>, RewrapError> {
+    if !has_table(tx, "attachment_staging")? {
+        return Ok(Vec::new());
+    }
     type Staged = (Vec<u8>, String, Vec<u8>, Vec<u8>, Vec<u8>);
     let rows: Vec<Staged> = {
         let mut stmt = tx.prepare(
@@ -261,18 +335,20 @@ fn rewrap_attachment_staging(
     let mut renames = Vec::with_capacity(rows.len());
     for (attachment_id, old_storage_id, wrapped, key_nonce, content_nonce) in rows {
         let wrapped = WrappedContentKey {
-            nonce: attachments::to_nonce(&key_nonce)?,
+            nonce: attachments::to_nonce(&key_nonce).map_err(row_fault)?,
             ciphertext: wrapped,
         };
-        let content_key = vault_crypto::unwrap_content_key(old_dek, &wrapped)?;
-        let blob = attachments::read_blob(
+        let content_key = vault_crypto::unwrap_content_key(old_dek, &wrapped).map_err(row_fault)?;
+        let blob = read_row_blob(
             blobs,
             &old_storage_id,
-            attachments::to_nonce(&content_nonce)?,
+            attachments::to_nonce(&content_nonce).map_err(row_fault)?,
         )?;
-        let plaintext = Zeroizing::new(vault_crypto::decrypt_blob(&content_key, &blob)?);
+        let plaintext =
+            Zeroizing::new(vault_crypto::decrypt_blob(&content_key, &blob).map_err(row_fault)?);
         let new_storage_id = vault_crypto::storage_id(new_dek, &plaintext);
-        let rewrapped: WrappedContentKey = vault_crypto::wrap_content_key(new_dek, &content_key)?;
+        let rewrapped: WrappedContentKey =
+            vault_crypto::wrap_content_key(new_dek, &content_key).map_err(DbError::from)?;
         tx.execute(
             "UPDATE attachment_staging
                 SET storage_id = ?1, wrapped_content_key = ?2, content_key_nonce = ?3
@@ -304,7 +380,10 @@ fn rewrap_staged_artifacts(
     old_dek: &Dek,
     new_dek: &Dek,
     blobs: &Path,
-) -> Result<Vec<BlobRename>, DbError> {
+) -> Result<Vec<BlobRename>, RewrapError> {
+    if !has_table(tx, "sync_artifacts")? {
+        return Ok(Vec::new());
+    }
     type Staged = (i64, Vec<u8>, String, Vec<u8>, Vec<u8>, Vec<u8>);
     let rows: Vec<Staged> = {
         let mut stmt = tx.prepare(
@@ -328,18 +407,20 @@ fn rewrap_staged_artifacts(
     let mut renames = Vec::with_capacity(rows.len());
     for (epoch, artifact_id, old_storage_id, wrapped, key_nonce, content_nonce) in rows {
         let wrapped = WrappedContentKey {
-            nonce: attachments::to_nonce(&key_nonce)?,
+            nonce: attachments::to_nonce(&key_nonce).map_err(row_fault)?,
             ciphertext: wrapped,
         };
-        let content_key = vault_crypto::unwrap_content_key(old_dek, &wrapped)?;
-        let blob = attachments::read_blob(
+        let content_key = vault_crypto::unwrap_content_key(old_dek, &wrapped).map_err(row_fault)?;
+        let blob = read_row_blob(
             blobs,
             &old_storage_id,
-            attachments::to_nonce(&content_nonce)?,
+            attachments::to_nonce(&content_nonce).map_err(row_fault)?,
         )?;
-        let plaintext = Zeroizing::new(vault_crypto::decrypt_blob(&content_key, &blob)?);
+        let plaintext =
+            Zeroizing::new(vault_crypto::decrypt_blob(&content_key, &blob).map_err(row_fault)?);
         let new_storage_id = vault_crypto::storage_id(new_dek, &plaintext);
-        let rewrapped: WrappedContentKey = vault_crypto::wrap_content_key(new_dek, &content_key)?;
+        let rewrapped: WrappedContentKey =
+            vault_crypto::wrap_content_key(new_dek, &content_key).map_err(DbError::from)?;
         tx.execute(
             "UPDATE sync_artifacts
                 SET staged_storage_id = ?1, staged_wrapped_content_key = ?2,
@@ -391,35 +472,54 @@ pub fn verify_rekeyed_copy(
             "rekeyed copy user_version {user_version} != {expected_user_version}"
         )));
     }
-    let rows: Vec<(Uuid, String)> = {
+    verify_rows(&conn, new_dek, Some(blobs))?;
+    drop(conn);
+    assert_no_side_files(copy)
+}
+
+/// Check that every row of the rekeyed Sync image at `copy` unwraps under `new_dek`. The new blob
+/// names are not linked yet, so presence is the caller's commit agreement to check.
+pub(crate) fn verify_image_rows(copy: &Path, new_dek: &Dek) -> Result<(), DbError> {
+    let conn = open_copy(copy, new_dek, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    verify_rows(&conn, new_dek, None)
+}
+
+/// Every attachment row, staged mapping and staging row unwraps under `new_dek` and, with `blobs`
+/// given, names a present file there.
+fn verify_rows(conn: &Connection, new_dek: &Dek, blobs: Option<&Path>) -> Result<(), DbError> {
+    let rows: Vec<(Uuid, String)> = if has_table(conn, "attachments")? {
         let mut stmt = conn.prepare("SELECT id, storage_id FROM attachments")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
     };
     // Every blob a row names, an attachment's or a staged artifact's, must be present.
     let blob_present = |storage_id: &str| -> Result<(), DbError> {
-        if blobs.join(storage_id).is_file() {
-            Ok(())
-        } else {
+        if blobs.is_some_and(|blobs| !blobs.join(storage_id).is_file()) {
             Err(DbError::InvalidCommand(
                 "rekeyed copy names a missing blob".to_owned(),
             ))
+        } else {
+            Ok(())
         }
     };
     for (id, storage_id) in rows {
-        let fields = attachments::crypto_fields(&conn, core_ledger::AttachmentId::from_uuid(id))?
+        let fields = attachments::crypto_fields(conn, core_ledger::AttachmentId::from_uuid(id))?
             .ok_or(DbError::AttachmentNotFound)?;
         vault_crypto::unwrap_content_key(new_dek, &fields.wrapped)?;
         blob_present(&storage_id)?;
     }
     // A received attachment's staged crypto fields are held to the same standard.
-    let staged: Vec<(String, Vec<u8>, Vec<u8>)> = {
+    let staged: Vec<(String, Vec<u8>, Vec<u8>)> = if has_table(conn, "sync_artifacts")? {
         let mut stmt = conn.prepare(
             "SELECT staged_storage_id, staged_wrapped_content_key, staged_content_key_nonce
                FROM sync_artifacts WHERE staged_storage_id IS NOT NULL",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         rows.collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
     };
     for (storage_id, wrapped, key_nonce) in staged {
         let wrapped = WrappedContentKey {
@@ -430,12 +530,14 @@ pub fn verify_rekeyed_copy(
         blob_present(&storage_id)?;
     }
     // So are the `attachment_staging` rows (an origin's staging and a retained one).
-    let staging: Vec<(String, Vec<u8>, Vec<u8>)> = {
+    let staging: Vec<(String, Vec<u8>, Vec<u8>)> = if has_table(conn, "attachment_staging")? {
         let mut stmt = conn.prepare(
             "SELECT storage_id, wrapped_content_key, content_key_nonce FROM attachment_staging",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         rows.collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
     };
     for (storage_id, wrapped, key_nonce) in staging {
         let wrapped = WrappedContentKey {
@@ -445,8 +547,7 @@ pub fn verify_rekeyed_copy(
         vault_crypto::unwrap_content_key(new_dek, &wrapped)?;
         blob_present(&storage_id)?;
     }
-    drop(conn);
-    assert_no_side_files(copy)
+    Ok(())
 }
 
 /// Free space, in bytes, on the filesystem holding `dir` (ADR 0083 §5 precheck).

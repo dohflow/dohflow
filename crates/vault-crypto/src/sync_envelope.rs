@@ -32,17 +32,18 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key};
 use hkdf::Hkdf;
 use sha2::Sha256;
-use sync_core::envelope::ReceiverError;
+use sync_core::envelope::{IdempotencyKey, ReceiverError};
 use sync_core::header::{
-    encode_container, ClearHeader, Fingerprint, NonceDomain, ParsedContainer,
+    encode_container, ClearHeader, Fingerprint, IdempotencyKeyTag, NonceDomain, ParsedContainer,
     MAX_ENVELOPE_CONTAINER_LEN, OBJECT_ENVELOPE, OBJECT_SNAPSHOT, PROTOCOL_VERSION,
 };
 use sync_core::membership::{EpochAtPosition, VerifiedState};
-use sync_core::producer::EnvelopeOpener;
+use sync_core::producer::{verify_before_upload, EnvelopeOpener, ProducerError, UploadApproved};
 use thiserror::Error;
 
 use crate::secret::SecretBytes;
 use crate::sync::label_bytes;
+use crate::sync_counter::CounterReservation;
 use crate::sync_keys::epoch_key_commitment;
 
 /// The label of the AEAD-key derivation.
@@ -289,6 +290,69 @@ pub fn seal_envelope(
         return Err(SealError::Unencodable);
     }
     Ok(container)
+}
+
+/// Why a producer got no envelope it may upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum SealForUploadError {
+    /// The reservation is for another vault, epoch, device key or object type. Nothing was
+    /// encrypted.
+    #[error("the counter was reserved for another context")]
+    ReservationMismatch,
+    /// The envelope was not sealed.
+    #[error(transparent)]
+    Seal(#[from] SealError),
+    /// The sealed object failed the producer's own receiver check.
+    #[error(transparent)]
+    Verify(#[from] ProducerError),
+}
+
+/// The producer's seal-then-verify (C.4 producer rules 2 and 3): seal with a counter the register
+/// has already advanced past, then open the result through the receiver path. The header's
+/// `invocation_counter` is taken from `reservation`, which is consumed.
+///
+/// # Errors
+/// A [`SealForUploadError`]; nothing may be uploaded on any of them.
+pub fn seal_for_upload(
+    key: &EpochKey,
+    chain: &VerifiedState,
+    sealer: &SealerIdentity,
+    header: &ClearHeader,
+    reservation: CounterReservation,
+    plaintext: &[u8],
+    tag_for: impl FnOnce(&IdempotencyKey) -> IdempotencyKeyTag,
+) -> Result<UploadApproved, SealForUploadError> {
+    let context = reservation.context();
+    if context.vault_id != sealer.vault_id
+        || context.key_epoch != key.key_epoch
+        || context.fingerprint != *sealer.fingerprint.as_bytes()
+        || context.object_type != OBJECT_ENVELOPE
+    {
+        return Err(SealForUploadError::ReservationMismatch);
+    }
+    let mut header = header.clone();
+    header.invocation_counter = reservation.counter();
+    let container = seal_envelope(key, sealer, &header, plaintext)?;
+    Ok(approve_for_upload(&container, key, chain, tag_for)?)
+}
+
+/// The producer's receiver check on a sealed container, for the bytes just sealed and for the
+/// saved bytes of an exact retry. It encrypts nothing and uses no counter.
+///
+/// # Errors
+/// A [`ProducerError`]; the container must not be uploaded.
+pub fn approve_for_upload(
+    container: &[u8],
+    key: &EpochKey,
+    chain: &VerifiedState,
+    tag_for: impl FnOnce(&IdempotencyKey) -> IdempotencyKeyTag,
+) -> Result<UploadApproved, ProducerError> {
+    verify_before_upload(
+        container,
+        &ReceiverOpener::for_producer(key, chain),
+        tag_for,
+    )
 }
 
 /// The receiver path: opens an envelope the way every replica does, and the way a producer
