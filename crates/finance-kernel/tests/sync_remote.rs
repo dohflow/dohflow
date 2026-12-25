@@ -87,7 +87,7 @@ fn chain() -> VerifiedState {
     verify_chain(&VAULT, &[&membership], &[&epoch]).unwrap()
 }
 
-/// Test double: the "ciphertext" is the plaintext.
+/// TEST DOUBLE: the "ciphertext" is the plaintext.
 struct Plain(Vec<u8>);
 
 impl EnvelopeOpener for Plain {
