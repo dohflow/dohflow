@@ -1356,6 +1356,7 @@ dependencies = [
  "job-runtime",
  "observability",
  "pay-schedule",
+ "platform-traits",
  "serde",
  "serde_json",
  "sha2 0.11.3",
