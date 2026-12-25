@@ -1660,6 +1660,7 @@ mod protocol_tests {
                     original,
                     "refused: read after lock and unlock"
                 );
+                panic!("the rotate-then-swap was refused at {refusal}; it must swap");
             }
         }
     }
