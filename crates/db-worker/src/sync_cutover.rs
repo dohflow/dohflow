@@ -13,18 +13,24 @@
 //!
 //! 1. **Refuse** a stopped or halted replica, before any key is read, any counter is spent or any
 //!    request is made (Addendum D rule 5). The text keeps the operator order: the void comes first.
+//!    Then refuse a chain of another vault, before an attempt is read, promoted or deleted.
 //! 2. **Settle earlier attempts** against the chain ([`resume_cutover`]): an attempt the chain shows
 //!    installed is promoted, one it shows another commitment against is deleted, and one the chain
 //!    does not show is left alone. Nothing is ever deleted blindly.
 //! 3. **Check the head**: the device must have pulled to the service's head `h`
-//!    ([`CutoverError::NotAtHead`]); a head that moves afterwards is a lost compare-and-swap.
+//!    ([`CutoverError::NotAtHead`]); a head that moves afterwards is a lost compare-and-swap. A
+//!    recorded void that reaches past the base image is refused here too
+//!    ([`CutoverError::VoidAfterBase`]).
 //! 4. **Build the records** with a fresh `K_{e+1}` on every attempt, and accept them as the sealer, so
 //!    the key that seals comes from the same verified path any recipient takes.
 //! 5. **Re-address the closure** (`readdress_closure`), then **export** the snapshot at `h`
-//!    (`export_at_head`, from the base image plus the pulled tail, never the live vault) naming
-//!    exactly the re-addressed closure, then **publish** it as a [`PublishKind::KeyChanging`].
+//!    (`export_cutover_at_head`, from the base image plus the pulled tail, never the live vault)
+//!    naming exactly the re-addressed closure and recording the whole void ledger, then **publish**
+//!    it as a [`PublishKind::KeyChanging`]. A closure or a ledger that is not the exported state's
+//!    discards this attempt's rows and stages nothing.
 //! 6. **On install**, the device accepts the records the service installed (never the in-memory key),
-//!    checks the answer (the epoch record's id, the epoch, and the position equal to `h`), installs
+//!    checks the answer (the epoch record's id, the epoch, the membership head, and the position
+//!    equal to `h`), installs
 //!    `K_{e+1}`, records the chain, and promotes the attempt whose commitment the **installed record**
 //!    carries. **On a lost compare-and-swap** (`HeadMismatch`) it discards the attempt, zeroizes the
 //!    key and answers [`CutoverOutcome::HeadMoved`]; the caller pulls and tries again with a fresh
@@ -35,10 +41,14 @@
 //!
 //! An answer that is lost (`Unavailable`) leaves the attempt's rows and its saved container where they
 //! are: the next call, or [`resume_cutover`] at open, reads the chain and decides.
+//!
+//! **Residual.** The saved container of a lost answer stays in `sync/snapshots`, also after
+//! [`resume_cutover`] settles the attempt, which holds no snapshot id to remove it by. It is
+//! ciphertext under `K_{e+1}`. Cleaning it up belongs to the open path (`personal-cfo-elciw`),
+//! which holds the record ids.
 
 use platform_traits::{RollbackWitness, SecretStore};
 use sync_core::artifact_transport::ArtifactTransport;
-use sync_core::envelope::BoundArtifact;
 use sync_core::epoch_position::{check_snapshot_position, EpochPositionError};
 use sync_core::membership::VerifiedState;
 use sync_core::snapshot_service::{InstalledEpoch, ServiceError, SnapshotService, SnapshotSource};
@@ -56,12 +66,11 @@ use vault_crypto::sync_snapshot_flow::{
     PublishRequest,
 };
 
-use crate::base_image::saved_snapshots_dir;
-use crate::logical_export::ExportInput;
+use crate::base_image::{saved_snapshots_dir, BaseImageStatus};
 use crate::rebase::PulledEnvelope;
 use crate::sync_artifacts::MappingError;
 use crate::sync_cutover_closure::{CutoverClosureError, LostArtifact};
-use crate::sync_cutover_source::CutoverSourceError;
+use crate::sync_cutover_source::{recorded_voids, CutoverSourceError};
 use crate::sync_register::SqliteRegisterStore;
 use crate::{DbError, DbWorker, ENGINE_VERSION};
 
@@ -82,6 +91,9 @@ pub struct ChainReadError;
 /// The verified chain, as a settlement of an attempt needs it: the commitment the chain carries at a
 /// key epoch. The persisted chain is `personal-cfo-elciw`'s; a [`VerifiedState`] is one.
 pub trait ChainRead {
+    /// The vault the chain is of. A chain of another vault settles nothing.
+    fn vault_id(&self) -> [u8; 16];
+
     /// What the chain shows at `key_epoch`.
     ///
     /// # Errors
@@ -90,6 +102,11 @@ pub trait ChainRead {
 }
 
 impl ChainRead for VerifiedState {
+    fn vault_id(&self) -> [u8; 16] {
+        // The inherent method, which answers a reference.
+        *VerifiedState::vault_id(self)
+    }
+
     fn epoch_at(&self, key_epoch: u64) -> Result<ChainEpoch, ChainReadError> {
         Ok(self
             .epoch_key_commitment(key_epoch)
@@ -107,7 +124,8 @@ pub struct InstalledChain<'a> {
     /// The accepted chain after the installed records, as `accept_records` verified it from the
     /// records the service installed.
     pub accepted: &'a Accepted,
-    /// The service's answer.
+    /// The service's answer. Its epoch record id, key epoch, position and membership head were
+    /// checked; its `ordinal` is the service's claim, which the device cannot verify here.
     pub installed: &'a InstalledEpoch,
     /// The `revoke` record that was installed, for a cutover.
     pub membership_record: Option<&'a [u8]>,
@@ -170,6 +188,20 @@ pub enum CutoverOutcome {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum CutoverError {
+    /// The chain handed over is another vault's. Refused before an attempt is read or changed.
+    #[error("the chain is not this vault's")]
+    WrongVault,
+    /// A recorded void reaches past the base image, so the snapshot cannot be built from it.
+    /// Refused before anything is made; the base advances first.
+    #[error(
+        "a void reaches position {last}, after the base image at {base_seq}: advance the base before the cutover"
+    )]
+    VoidAfterBase {
+        /// The base image's position.
+        base_seq: i64,
+        /// The last position the newest void skips.
+        last: u64,
+    },
     /// The replica is halted at a poisoned position (Addendum D rule 5). Refused before anything.
     #[error("sync is halted: the void comes first and the cutover after it")]
     Halted,
@@ -191,7 +223,7 @@ pub enum CutoverError {
     #[error("{} artifacts of the closure are lost", .0.len())]
     ArtifactsLost(Vec<LostArtifact>),
     /// The answer to the install is not the record that was sent (its id, its epoch or its
-    /// position). Nothing was promoted.
+    /// membership head). Nothing was promoted.
     #[error("the service's answer is not the epoch that was installed")]
     InstalledMismatch,
     /// A key could not be read or installed.
@@ -297,8 +329,12 @@ pub struct Settled {
 /// is deleted blindly and no in-memory "current attempt" is ever promoted.
 ///
 /// # Errors
-/// [`CutoverError`]; an attempt settled before the error stays settled.
+/// [`CutoverError`]; an attempt settled before the error stays settled. A chain of another vault is
+/// [`CutoverError::WrongVault`], and no attempt is read or changed.
 pub fn resume_cutover(worker: &DbWorker, chain: &impl ChainRead) -> Result<Settled, CutoverError> {
+    if chain.vault_id() != *worker.vault_id()?.as_bytes() {
+        return Err(CutoverError::WrongVault);
+    }
     let mut settled = Settled::default();
     for (commitment, key_epoch) in worker.cutover_attempts()? {
         match chain.epoch_at(key_epoch)? {
@@ -316,23 +352,15 @@ pub fn resume_cutover(worker: &DbWorker, chain: &impl ChainRead) -> Result<Settl
     Ok(settled)
 }
 
-/// The closure's ids and the ciphertext hashes they bind, the snapshot's closure.
-fn bound(closure: &[crate::sync_live_closure::LiveEntry]) -> Vec<BoundArtifact> {
-    closure
-        .iter()
-        .map(|entry| BoundArtifact {
-            id: *entry.id.as_bytes(),
-            ciphertext_sha256: entry.ciphertext_sha256,
-        })
-        .collect()
-}
-
 /// Run one cutover (`request.revoke` names the device) or forced rotation (`None`). See the module
 /// comment for the order and for what is refused before anything is made.
 ///
 /// # Errors
-/// A [`CutoverError`]. [`CutoverError::ArtifactsLost`] and [`CutoverError::NotAtHead`] change
-/// nothing; any other error before the install leaves the attempt's rows for the chain to settle.
+/// A [`CutoverError`]. [`CutoverError::Halted`], [`CutoverError::Stopped`] and
+/// [`CutoverError::WrongVault`] change nothing. Every later refusal comes after [`resume_cutover`],
+/// which may already have promoted or deleted earlier attempts. A closure or void list that is not
+/// the exported state's discards this attempt's rows; any other error after they are written and
+/// before the install leaves them for the chain to settle.
 #[allow(clippy::too_many_lines)]
 pub fn cutover_or_rotate<W, Service, Artifacts>(
     worker: &DbWorker,
@@ -355,6 +383,9 @@ where
         _ => return Err(CutoverError::Stopped),
     }
     let vault_id = *worker.vault_id()?.as_bytes();
+    if ChainRead::vault_id(request.chain) != vault_id {
+        return Err(CutoverError::WrongVault);
+    }
 
     // 2. Earlier attempts, settled against the chain this device has verified.
     resume_cutover(worker, request.chain)?;
@@ -366,6 +397,14 @@ where
             local: request.head,
             service: service_head,
         });
+    }
+    // The snapshot is built from the base image and the tail, and a tail cannot cross a void.
+    let voids = recorded_voids(worker)?;
+    if let BaseImageStatus::Ready { base_seq } = worker.base_image_status()? {
+        let base = u64::try_from(base_seq).unwrap_or(0);
+        if let Some(last) = voids.iter().map(|v| v.last).filter(|&l| l > base).max() {
+            return Err(CutoverError::VoidAfterBase { base_seq, last });
+        }
     }
 
     // 4. Records under a fresh `K_{e+1}`, accepted as the sealer so the sealing key comes from the
@@ -400,14 +439,19 @@ where
 
     // 5. Re-address, export at the head, publish.
     let closure = worker.readdress_closure(artifacts, &old_key, new_key)?;
-    let exported = worker.export_at_head(
-        request.head,
-        request.tail,
-        &ExportInput {
-            artifacts: &bound(&closure),
-            ..ExportInput::default()
-        },
-    )?;
+    let exported = worker
+        .export_cutover_at_head(request.head, request.tail, &closure, &voids)
+        .or_else(|error| -> Result<_, CutoverError> {
+            // This attempt was never sent, so it cannot have been installed.
+            if matches!(
+                error,
+                CutoverSourceError::ClosureNotAtHead { .. }
+                    | CutoverSourceError::VoidLedgerNotAtHead
+            ) {
+                worker.discard_cutover_attempt(&commitment)?;
+            }
+            Err(CutoverError::from(error))
+        })?;
     let snapshot_id = key_changing_snapshot_id(&install.record_id);
     let identity = SealerIdentity {
         vault_id,
@@ -477,6 +521,7 @@ where
         .ok_or(CutoverError::InstalledMismatch)?;
     if installed.epoch_record_id != installed_key.record_id
         || installed.key_epoch != installed_key.epoch_key.key_epoch()
+        || Some(installed.membership_head) != accepted.state.head_id()
     {
         return Err(CutoverError::InstalledMismatch);
     }
@@ -490,7 +535,7 @@ where
     })?;
     let installed_commitment = installed_key.epoch_key.commitment();
     worker.promote_cutover_attempt(&installed_commitment, installed.key_epoch)?;
-    worker.discard_cutover_attempts_except(&installed_commitment)?;
+    worker.discard_cutover_attempts_except(installed.key_epoch, &installed_commitment)?;
     sealer
         .discard(&snapshot_id)
         .map_err(PublishError::Snapshot)?;

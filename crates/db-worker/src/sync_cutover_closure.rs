@@ -619,6 +619,10 @@ impl DbWorker {
     /// The live closure is replaced from the attempt's own rows (the accepted cutover snapshot's
     /// closure), so a pending outbox row does not matter and none is touched.
     ///
+    /// A commitment with no rows writes nothing and returns `0`: the attempt was already promoted,
+    /// or its closure is empty, and in neither case is there anything to write. So a second
+    /// settlement never empties the live closure.
+    ///
     /// # Errors
     /// [`CutoverClosureError`]; on any error nothing is promoted.
     pub fn promote_cutover_attempt(
@@ -628,6 +632,9 @@ impl DbWorker {
     ) -> Result<usize, CutoverClosureError> {
         self.write_sync_state(|tx| -> Result<usize, CutoverClosureError> {
             let rows = attempt_rows(tx, commitment)?;
+            if rows.is_empty() {
+                return Ok(0);
+            }
             let mut entries = Vec::with_capacity(rows.len());
             for row in &rows {
                 let logical = match row.kind {
@@ -665,20 +672,24 @@ impl DbWorker {
         })
     }
 
-    /// Delete every attempt's rows except `keep`'s: the fresh-key retry has started, and every
-    /// earlier attempt is superseded. The caller has already read the chain (an earlier attempt the
-    /// chain shows as installed is promoted first, never discarded here). Returns how many rows went.
+    /// Delete the rows of every attempt **at `key_epoch`** except `keep`'s. The chain carries one
+    /// record per epoch (C.9), so once `keep`'s is installed every other attempt at that epoch has
+    /// lost. An attempt at another epoch is left for the chain to settle. Returns how many rows
+    /// went.
     ///
     /// # Errors
     /// [`CutoverClosureError`].
     pub fn discard_cutover_attempts_except(
         &self,
+        key_epoch: u64,
         keep: &[u8; 32],
     ) -> Result<usize, CutoverClosureError> {
+        let epoch = epoch_i64(key_epoch)?;
         self.write_sync_state(|tx| -> Result<usize, CutoverClosureError> {
             Ok(tx.execute(
-                "DELETE FROM sync_cutover_artifacts WHERE attempt_commitment <> ?1",
-                [keep.as_slice()],
+                "DELETE FROM sync_cutover_artifacts
+                  WHERE key_epoch = ?1 AND attempt_commitment <> ?2",
+                params![epoch, keep.as_slice()],
             )?)
         })
     }
