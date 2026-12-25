@@ -15,7 +15,7 @@ mod common;
 mod snapshot_service;
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read};
 use std::sync::Mutex;
 
@@ -654,8 +654,12 @@ fn a_lost_compare_and_swap_discards_the_attempt_and_the_retry_installs_with_a_fr
     assert!(device.recorder.seen.lock().unwrap().is_empty());
     assert_eq!(device.snapshots.published().len(), 1, "only the genesis");
 
+    // A device is enrolled before the retry, so the recipients change too.
+    const JOINED: [u8; 16] = [0xb2; 16];
+    let joiner = enroll_second_device(&device, JOINED);
     // The device pulls to the new head (here its base advances to it) and tries again with the
     // chain as it then stands. The retry is a fresh attempt under a fresh key.
+    let chain = device.service_chain();
     device.worker.advance_base_image(7).unwrap();
     let retry = device
         .run_with(&service, &device.recorder, &chain, &SyncStatus::Healthy, 7)
@@ -676,6 +680,20 @@ fn a_lost_compare_and_swap_discards_the_attempt_and_the_retry_installs_with_a_fr
         device.service_chain().epoch_key_commitment(2),
         Some(sent[1])
     );
+    let records = service.epoch_records.borrow();
+    let recipients = |signed: &[u8]| -> BTreeSet<[u8; 16]> {
+        let record = SignedRecord::parse(signed, MAX_EPOCH_BODY).unwrap();
+        let body = EpochBody::decode(&record.body).unwrap();
+        body.recipients.iter().map(|r| r.device_id).collect()
+    };
+    assert_eq!(recipients(&records[0]), BTreeSet::from([DEVICE.device_id]));
+    assert_eq!(
+        recipients(&records[1]),
+        BTreeSet::from([DEVICE.device_id, JOINED])
+    );
+    let joined = accept_records(&chain, &[], &[records[1].as_slice()], &joiner).unwrap();
+    assert_eq!(joined.installs.len(), 1, "the new device holds K_2");
+    assert_eq!(joined.installs[0].epoch_key.commitment(), sent[1]);
 }
 
 /// Condition (b), first crash test: the service accepted the epoch and the answer was lost. The
@@ -1081,6 +1099,67 @@ fn a_live_closure_naming_an_attachment_the_state_does_not_hold_is_refused() {
         "{error:?}"
     );
     assert_eq!(device.live_ids(1), before);
+    device.assert_nothing_was_installed();
+}
+
+/// R2: the live closure labels artifact B as attachment A, which the state holds. The check judges
+/// what B binds, which is what promotion would name, never the label.
+#[test]
+fn a_live_entry_labelled_as_another_attachment_is_refused_and_nothing_is_staged() {
+    const OTHER: [u8; 16] = [0x61; 16];
+    let device = Device::with(&Setup {
+        without_closure: true,
+        ..Setup::default()
+    });
+    let key = device.epoch_key(&device.genesis_chain(), 1);
+    let id = first_artifact_id(&key, &[0x51; 32]);
+    let metadata = format!(
+        r#"{{"attachment_id":"{}","mime_type":"application/pdf"}}"#,
+        artifacts::hyphenated(&OTHER)
+    );
+    let published = publish(
+        &device.bridge(),
+        &key,
+        &TransportPlaintext {
+            artifact_id: id,
+            kind: ArtifactKind::Attachment,
+            logical_metadata: metadata.as_bytes(),
+            blob: PDF,
+        },
+        Fixity::First,
+    )
+    .unwrap();
+    let mislabelled = LiveEntry {
+        id,
+        ciphertext_sha256: published.receipt.ciphertext_sha256,
+        logical: device.epoch_one_entries()[0].logical,
+    };
+    device.worker.seed_live_closure(1, &[mislabelled]).unwrap();
+    let live = || entries(&device.worker.read_connection().unwrap(), 1).unwrap();
+    let before = live();
+    let fetches = device.artifacts.gets.get();
+    let calls = device.snapshots.calls().len();
+
+    let error = device.run(&SyncStatus::Healthy, 0).unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            CutoverError::Source(CutoverSourceError::ClosureNotAtHead {
+                missing: 1,
+                unexpected: 1
+            })
+        ),
+        "{error:?}"
+    );
+    assert!(device.artifacts.gets.get() > fetches, "B was fetched");
+    assert_eq!(
+        device.snapshots.calls().len(),
+        calls + 1,
+        "only the head was asked for: nothing was staged or installed"
+    );
+    assert_eq!(live(), before);
+    assert!(device.has_epoch_key(1));
     device.assert_nothing_was_installed();
 }
 
