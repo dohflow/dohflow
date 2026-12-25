@@ -38,7 +38,10 @@ use sync_core::artifact::{ArtifactId, ArtifactKind, ArtifactReceipt, TransportPl
 use sync_core::artifact_closure::LogicalRef;
 use sync_core::artifact_transport::{ArtifactStatus, ArtifactTransport, TransportError};
 use sync_core::header::parse_container;
-use sync_core::membership::{verify_chain, EpochBody, SignedRecord, VerifiedState, MAX_EPOCH_BODY};
+use sync_core::membership::{
+    verify_chain, Action, EpochBody, MembershipBody, Reason, SignedRecord, VerifiedState, KEM_ID,
+    MAX_EPOCH_BODY, SUITE_ID,
+};
 use sync_core::snapshot::{verify, RecordedVoid, Verified};
 use sync_core::snapshot_service::{
     EpochInstall, InstalledEpoch, PublishedSnapshot, ServiceError, SnapshotService, StagedClosure,
@@ -51,7 +54,9 @@ use vault_crypto::sync_artifact::{first_artifact_id, Fixity};
 use vault_crypto::sync_artifact_flow::publish;
 use vault_crypto::sync_custody::SyncKeyCustody;
 use vault_crypto::sync_envelope::EpochKey;
-use vault_crypto::sync_records::accept_records;
+use vault_crypto::sync_records::{
+    accept_records, seal_epoch_record, sign_membership, RecipientKeys, RevokeTarget, SealSpec,
+};
 use vault_crypto::sync_snapshot::SnapshotOpener;
 
 const DEVICE: EnablingDevice = EnablingDevice {
@@ -794,6 +799,113 @@ fn a_recorder_that_refuses_leaves_the_install_to_be_settled_by_the_chain() {
     let settled = resume_cutover(&device.worker, &device.service_chain()).unwrap();
     assert_eq!(settled.promoted.len(), 1);
     assert_eq!(device.mapping_rows(2), 1);
+}
+
+/// Add a second device to the service's chain, as an enrollment would: this device signs its `add`
+/// and seals the epoch-1 key to it in the `grant`. Answers the new device's keys.
+fn enroll_second_device(
+    device: &Device,
+    device_id: [u8; 16],
+) -> vault_crypto::sync_keys::DeviceKeys {
+    let chain = device.genesis_chain();
+    let custody = SyncKeyCustody::new(&device.secrets, device.vault_id());
+    let founder = custody.load_device_keys().unwrap();
+    let joiner = vault_crypto::sync_keys::DeviceKeys::generate().unwrap();
+    let public = joiner.public();
+    let add = sign_membership(
+        &founder,
+        &MembershipBody {
+            suite_id: SUITE_ID,
+            kem_id: KEM_ID,
+            vault_id: device.vault_id(),
+            version: chain.head_version() + 1,
+            prev_id: chain.head_id(),
+            action: Action::Add,
+            signer_fingerprint: founder.public().fingerprint,
+            device_id,
+            ed25519_pk: public.ed25519_pk,
+            kem_public_key: public.kem_public_key,
+            issued_at: 1_700_000_050,
+        },
+    )
+    .unwrap();
+    let grant = seal_epoch_record(&SealSpec {
+        reason: Reason::Grant,
+        membership_head: SignedRecord::parse(&add, MAX_EPOCH_BODY).unwrap().id(),
+        prev_epoch_id: chain.epoch_head_id(),
+        sealer: &founder,
+        epoch_key: &custody.load_epoch_key(&chain, 1).unwrap(),
+        tag_secret: &custody.load_tag_secret(&chain).unwrap(),
+        recipients: &[RecipientKeys { device_id, public }],
+    })
+    .unwrap();
+    let accepted = accept_records(&chain, &[&add], &[&grant], &joiner).unwrap();
+    assert_eq!(accepted.installs.len(), 1, "the new device holds K_1");
+    device
+        .snapshots
+        .add_device(&device.vault_id(), add, grant)
+        .unwrap();
+    joiner
+}
+
+/// A revocation cutover: the named device is revoked and the new epoch is sealed to the other one.
+#[test]
+fn a_cutover_revokes_a_device_and_seals_the_new_epoch_to_the_remaining_member() {
+    const REVOKED: [u8; 16] = [0xb1; 16];
+    let device = Device::new();
+    let revoked = enroll_second_device(&device, REVOKED);
+    let chain = device.service_chain();
+    assert_eq!(chain.authorized().count(), 2);
+
+    let outcome = cutover_or_rotate(
+        &device.worker,
+        &device.secrets,
+        &device.witness,
+        &device.snapshots,
+        &device.bridge(),
+        &device.recorder,
+        &CutoverRequest {
+            chain: &chain,
+            status: &SyncStatus::Healthy,
+            device_id: DEVICE.device_id,
+            revoke: Some(RevokeTarget { device_id: REVOKED }),
+            head: 0,
+            tail: &[],
+            issued_at: 1_700_000_100,
+        },
+    )
+    .unwrap();
+
+    assert!(matches!(
+        outcome,
+        CutoverOutcome::Installed { key_epoch: 2, .. }
+    ));
+    let after = device.service_chain();
+    assert_eq!(after.key_epoch(), 2);
+    assert_ne!(
+        after.head_id(),
+        chain.head_id(),
+        "the membership head moved"
+    );
+    let remaining: Vec<[u8; 16]> = after.authorized().map(|m| m.device_id).collect();
+    assert_eq!(remaining, vec![DEVICE.device_id]);
+
+    let (memberships, epochs) = device.snapshots.chain_records().unwrap();
+    let revoke = memberships.last().unwrap().as_slice();
+    let body =
+        MembershipBody::decode(&SignedRecord::parse(revoke, MAX_EPOCH_BODY).unwrap().body).unwrap();
+    assert!(matches!(body.action, Action::Revoke));
+    assert_eq!(body.device_id, REVOKED);
+    // The epoch-2 record lists the remaining member only, so the revoked keys get nothing from it.
+    let epoch = epochs.last().unwrap().as_slice();
+    let denied = accept_records(&chain, &[revoke], &[epoch], &revoked).unwrap();
+    assert!(denied.installs.is_empty() && denied.tag_secret.is_none());
+    let sealed_to = EpochBody::decode(&SignedRecord::parse(epoch, MAX_EPOCH_BODY).unwrap().body)
+        .unwrap()
+        .recipients;
+    assert_eq!(sealed_to.len(), 1);
+    assert_eq!(sealed_to[0].device_id, DEVICE.device_id);
+    assert!(device.has_epoch_key(2));
 }
 
 /// R1: the snapshot of a rotation records every void of the ledger, so a replica bootstrapped from it

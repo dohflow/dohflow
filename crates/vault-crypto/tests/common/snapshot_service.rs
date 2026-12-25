@@ -161,6 +161,31 @@ impl FakeSnapshotService {
         });
     }
 
+    /// Another device was added (what an enrollment leaves behind): its `add` record and the
+    /// `grant` that names it join the chain, which is verified as an install's is. A grant keeps
+    /// the key epoch in force; anything else is refused and the chain is as it was.
+    pub fn add_device(
+        &self,
+        vault_id: &[u8; 16],
+        membership: Vec<u8>,
+        grant: Vec<u8>,
+    ) -> Result<(), ServiceError> {
+        let mut state = self.state.lock().unwrap();
+        let vault = state.vault.as_mut().ok_or(ServiceError::VaultNotFound)?;
+        let mut memberships: Vec<&[u8]> = vault.memberships.iter().map(Vec::as_slice).collect();
+        memberships.push(&membership);
+        let mut epochs: Vec<&[u8]> = vault.epochs.iter().map(Vec::as_slice).collect();
+        epochs.push(&grant);
+        let chain = verify_chain(vault_id, &memberships, &epochs)
+            .map_err(|_| ServiceError::EpochRecordInvalid)?;
+        if chain.key_epoch() != vault.key_epoch {
+            return Err(ServiceError::EpochRejected);
+        }
+        vault.memberships.push(membership);
+        vault.epochs.push(grant);
+        Ok(())
+    }
+
     /// A client put this artifact (it has a durable receipt).
     pub fn receipt(&self, id: ArtifactId) {
         // The hash a test binds by default is `common::bound`'s: derived from the id.
