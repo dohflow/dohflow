@@ -23,6 +23,9 @@ use vault_crypto::sync_envelope::{
 use vault_crypto::sync_keys::tag_key_commitment;
 use vault_crypto::SecretBytes;
 
+#[path = "common/source_scan.rs"]
+mod source_scan;
+
 const SPEC: &str = include_str!("../../../docs/architecture/vault-format.md");
 
 fn vector(name: &str) -> Vec<u8> {
@@ -586,30 +589,23 @@ fn the_receiver_path_is_the_only_production_envelope_opener() {
 /// tests; any other crate that calls it fails here.
 #[test]
 fn replica_code_never_uses_the_producer_window_opener() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut stack = vec![root.join("crates"), root.join("apps")];
+    let tree = source_scan::walk(&source_scan::workspace_root());
+    let guarded = tree.guarded_files();
+    assert!(
+        guarded >= source_scan::MIN_GUARDED_FILES,
+        "the guard left only {guarded} files guarded"
+    );
+    let mut seen = 0;
     let mut offenders = Vec::new();
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if path.is_dir() {
-                if name != "target" && name != "node_modules" && !name.starts_with('.') {
-                    stack.push(path);
-                }
-            } else if name.ends_with(".rs") {
-                let shown = path.to_string_lossy().replace('\\', "/");
-                let allowed = shown.contains("crates/vault-crypto/") || shown.contains("/tests/");
-                let text = std::fs::read_to_string(&path).unwrap_or_default();
-                if !allowed && text.contains("ReceiverOpener::for_producer(") {
-                    offenders.push(shown);
-                }
-            }
+    for file in &tree.files {
+        if file.text.contains(source_scan::PRODUCER_WINDOW_OPENER) {
+            seen += 1;
+        }
+        if source_scan::misuses_producer_window(&file.rel, &tree.test_roots, &file.text) {
+            offenders.push(file.shown());
         }
     }
+    assert!(seen >= 1, "the guard found no use at all");
     assert!(
         offenders.is_empty(),
         "replica code must use ReceiverOpener::at_position, not for_producer: {offenders:?}"
