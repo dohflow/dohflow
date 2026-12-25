@@ -24,8 +24,9 @@
 //! The tests from `outbox_row` down are different: they call the client push,
 //! `db_worker::sync_push`, against the same in-memory log. Three state the lost-acknowledgement
 //! retry with an honest pull, with the accepted position missing from it, and with another envelope
-//! there; the rest state what a push refuses or keeps, and a confirmation below the base. The "not
-//! covered" list above is about T1 to T6.
+//! there; others state what a push refuses or keeps, and a confirmation below the base; the last
+//! ones push more than one command in one request. The "not covered" list above is about T1 to
+//! T6.
 
 #![allow(dead_code)]
 
@@ -59,7 +60,7 @@ use db_worker::sync_push::{
 use db_worker::{ActorType, DbWorker, Outcome, WriteCommand};
 use log_service::{LogService, Refused};
 use platform_mock::{MockSecretStore, MockWitness};
-use platform_traits::{CounterContext, RollbackWitness};
+use platform_traits::{CounterContext, RollbackWitness, WitnessError};
 use rusqlite::OptionalExtension;
 use snapshot_service::{Credential, FakeSnapshotService};
 use sync_core::envelope::{
@@ -1286,6 +1287,13 @@ enum Tail {
     Replaced(Vec<u8>),
 }
 
+fn refusal(refused: Refused) -> LogError {
+    match refused {
+        Refused::HeadMismatch { head_seq } => LogError::HeadMismatch { head_seq },
+        Refused::ProtocolFork => LogError::ProtocolFork,
+    }
+}
+
 /// The in-memory log behind the client's interface. It can drop the answer to a push **after**
 /// the log has handled it, and can misreport position 1 on a pull.
 struct Wire<'a> {
@@ -1303,7 +1311,18 @@ struct Wire<'a> {
 }
 
 impl ClientLog for Wire<'_> {
-    fn push(&mut self, base_seq: u64, approved: &UploadApproved) -> Result<Accepted, LogError> {
+    fn push_batch_max(&self) -> usize {
+        64
+    }
+
+    fn push(
+        &mut self,
+        base_seq: u64,
+        approved: &[UploadApproved],
+    ) -> Result<Vec<Accepted>, LogError> {
+        let [approved] = approved else {
+            panic!("this wire carries one envelope, got {}", approved.len());
+        };
         self.sent.push(Sent {
             base_seq,
             bytes: approved.bytes().to_vec(),
@@ -1316,14 +1335,13 @@ impl ClientLog for Wire<'_> {
         }
         self.answered |= answer.is_ok();
         answer
-            .map(|seq| Accepted {
-                seq,
-                result_ref: None,
+            .map(|seq| {
+                vec![Accepted {
+                    seq,
+                    result_ref: None,
+                }]
             })
-            .map_err(|refused| match refused {
-                Refused::HeadMismatch { head_seq } => LogError::HeadMismatch { head_seq },
-                Refused::ProtocolFork => LogError::ProtocolFork,
-            })
+            .map_err(refusal)
     }
 
     fn pull(&mut self, after_seq: u64) -> Result<Vec<PulledEntry>, LogError> {
@@ -1403,6 +1421,11 @@ fn lose_the_answer_then_retry(after_retry: AfterRetry) {
     assert_eq!(first.base_seq, 0);
     assert_eq!(first.row, approved, "committed before the first send");
     assert_eq!(first.counters, [1], "reserved before the first send");
+    let sent_header = parse_container(&first.bytes).unwrap().header;
+    assert_eq!(
+        sent_header.invocation_counter, 0,
+        "the register is past every saved counter"
+    );
     assert_eq!(outbox_row(&worker, command_id), approved);
     assert_eq!(log.head_seq(), 1, "the service had accepted it");
 
@@ -1502,12 +1525,17 @@ struct Answers {
 }
 
 impl ClientLog for Answers {
-    fn push(&mut self, _: u64, _: &UploadApproved) -> Result<Accepted, LogError> {
+    /// The smallest limit the protocol allows.
+    fn push_batch_max(&self) -> usize {
+        1
+    }
+
+    fn push(&mut self, _: u64, _: &[UploadApproved]) -> Result<Vec<Accepted>, LogError> {
         self.pushes += 1;
-        Ok(Accepted {
+        Ok(vec![Accepted {
             seq: self.seq,
             result_ref: None,
-        })
+        }])
     }
 
     fn pull(&mut self, _: u64) -> Result<Vec<PulledEntry>, LogError> {
@@ -1562,6 +1590,7 @@ fn push_b_once(renames: &[&str], witnessed: Option<u64>, log: &mut Answers) -> P
     (result, outbox(&worker), next_counters(&worker, &b.keys))
 }
 
+/// The log takes one envelope per push here, so two unsealed commands do not fit in one.
 #[test]
 fn a_second_unsealed_command_is_refused_before_anything_is_reserved_or_sent() {
     let mut log = Answers {
@@ -1762,4 +1791,408 @@ fn a_position_that_does_not_follow_the_base_is_a_fork_and_is_not_bound() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].1, "Approved");
     assert_eq!(counters, [1]);
+}
+
+/// The second device with its sealing material and an empty log, before any rename.
+struct Offline {
+    founder: Founder,
+    enrolled: Enrolled,
+    dir: tempfile::TempDir,
+    dek: Arc<Dek>,
+    worker: DbWorker,
+    log: LogService,
+    witness: MockWitness,
+}
+
+impl Offline {
+    fn new() -> Self {
+        let founder = Founder::armed();
+        let enrolled = enroll(&founder);
+        let dek = Arc::new(vault_crypto::generate_dek().unwrap());
+        let (dir, worker) = second_replica_keyed(&founder, &enrolled, &dek);
+        let log = LogService::new(founder.vault_id(), enrolled.chain_a.clone());
+        Self {
+            founder,
+            enrolled,
+            dir,
+            dek,
+            worker,
+            log,
+            witness: MockWitness::new(),
+        }
+    }
+
+    fn rename(&self, name: &str) -> Uuid {
+        rename(&self.worker, self.founder.account, name)
+    }
+
+    /// Close B's vault and open it again. The log and the witness live on.
+    fn reopen(self) -> Self {
+        let Self {
+            founder,
+            enrolled,
+            dir,
+            dek,
+            worker,
+            log,
+            witness,
+        } = self;
+        drop(worker);
+        let worker =
+            DbWorker::open_with_raw_key(dir.path().join("b.vault"), copy_dek(&dek)).unwrap();
+        Self {
+            founder,
+            enrolled,
+            dir,
+            dek,
+            worker,
+            log,
+            witness,
+        }
+    }
+
+    fn sealer(&self) -> Sealer<'_> {
+        sealer(
+            self.founder.vault_id(),
+            SECOND_DEVICE_ID,
+            &self.enrolled.enrollment.secrets,
+            &self.enrolled.chain_b,
+        )
+    }
+
+    /// One push of B's outbox, and what each request it made carried.
+    fn push(&mut self, plan: Plan) -> (Result<Vec<Confirmed>, PushError>, Vec<Request>) {
+        let b = sealer(
+            self.founder.vault_id(),
+            SECOND_DEVICE_ID,
+            &self.enrolled.enrollment.secrets,
+            &self.enrolled.chain_b,
+        );
+        let device = PushDevice {
+            device_id: b.device_id,
+            keys: &b.keys,
+            epoch_key: &b.key,
+            tag_secret: &b.secret,
+            chain: b.chain,
+        };
+        let mut batches = Batches {
+            log: &mut self.log,
+            worker: &self.worker,
+            plan,
+            requests: Vec::new(),
+        };
+        let result = push_pending(&self.worker, &mut batches, &device, &self.witness);
+        let requests = batches.requests;
+        (result, requests)
+    }
+
+    fn counters(&self) -> Vec<i64> {
+        next_counters(&self.worker, &self.sealer().keys)
+    }
+
+    fn states(&self) -> Vec<(Uuid, String)> {
+        outbox(&self.worker)
+    }
+
+    fn base(&self) -> Option<(i64, String)> {
+        base_row(&self.worker).map(|(seq, _, state)| (seq, state))
+    }
+}
+
+/// What one [`Batches`] push does.
+#[derive(Clone, Copy)]
+struct Plan {
+    max: usize,
+    /// Drop the answer **after** the log has handled the push.
+    lose_answer: bool,
+    /// Leave this position out of every pull.
+    omit: Option<u64>,
+}
+
+const HONEST: Plan = Plan {
+    max: 64,
+    lose_answer: false,
+    omit: None,
+};
+
+/// One push request, with what was committed for its envelopes when it reached the service.
+struct Request {
+    base_seq: u64,
+    envelopes: Vec<Vec<u8>>,
+    rows: Vec<OutboxRow>,
+}
+
+/// The in-memory log behind the client's interface, for pushes of any size.
+struct Batches<'a> {
+    log: &'a mut LogService,
+    worker: &'a DbWorker,
+    plan: Plan,
+    requests: Vec<Request>,
+}
+
+impl ClientLog for Batches<'_> {
+    fn push_batch_max(&self) -> usize {
+        self.plan.max
+    }
+
+    fn push(
+        &mut self,
+        base_seq: u64,
+        approved: &[UploadApproved],
+    ) -> Result<Vec<Accepted>, LogError> {
+        let rows = approved
+            .iter()
+            .map(|one| {
+                let header = parse_container(one.bytes()).unwrap().header;
+                outbox_row(self.worker, Uuid::from_bytes(header.object_id))
+            })
+            .collect();
+        self.requests.push(Request {
+            base_seq,
+            envelopes: approved.iter().map(|one| one.bytes().to_vec()).collect(),
+            rows,
+        });
+        let answer = self.log.push_batch(base_seq, approved);
+        if self.plan.lose_answer {
+            return Err(LogError::ResponseLost);
+        }
+        answer
+            .map(|seqs| {
+                seqs.into_iter()
+                    .map(|seq| Accepted {
+                        seq,
+                        result_ref: None,
+                    })
+                    .collect()
+            })
+            .map_err(refusal)
+    }
+
+    fn pull(&mut self, after_seq: u64) -> Result<Vec<PulledEntry>, LogError> {
+        Ok(self
+            .log
+            .pull(after_seq)
+            .into_iter()
+            .filter(|(seq, _)| Some(*seq) != self.plan.omit)
+            .map(|(seq, envelope)| PulledEntry { seq, envelope })
+            .collect())
+    }
+}
+
+/// The command id, counter and base position each envelope's header names.
+fn headers(envelopes: &[Vec<u8>]) -> Vec<(Uuid, u64, u64)> {
+    envelopes
+        .iter()
+        .map(|bytes| {
+            let header = parse_container(bytes).unwrap().header;
+            (
+                Uuid::from_bytes(header.object_id),
+                header.invocation_counter,
+                header.base_seq,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn two_offline_commands_go_in_one_push_and_settle_in_order_after_a_lost_answer() {
+    let mut b = Offline::new();
+    let first = b.rename("B");
+    let second = b.rename("C");
+    assert!(b.counters().is_empty(), "applying reserves nothing");
+
+    let (result, requests) = b.push(Plan {
+        lose_answer: true,
+        ..HONEST
+    });
+    assert_eq!(result, Err(PushError::Log(LogError::ResponseLost)));
+    let [sent] = requests.as_slice() else {
+        panic!("one request, got {}", requests.len());
+    };
+    assert_eq!(sent.base_seq, 0);
+    assert_eq!(headers(&sent.envelopes), [(first, 0, 0), (second, 1, 0)]);
+    let approved: Vec<OutboxRow> = sent
+        .envelopes
+        .iter()
+        .map(|bytes| Some(("Approved".to_owned(), Some(bytes.clone()), None)))
+        .collect();
+    assert_eq!(sent.rows, approved, "both committed before the send");
+    assert_eq!(b.counters(), [2]);
+    assert_eq!(b.log.head_seq(), 2, "the service had accepted both");
+
+    let mut b = b.reopen();
+    let saved = sent.envelopes.clone();
+
+    // A log that now takes fewer per push than were saved gets nothing.
+    let (result, requests) = b.push(Plan { max: 1, ..HONEST });
+    assert_eq!(result, Err(PushError::Unsupported));
+    assert!(requests.is_empty());
+
+    // The retry sends the saved bytes. The second position is missing from the pull, so neither
+    // command is removed.
+    let (result, requests) = b.push(Plan {
+        omit: Some(2),
+        ..HONEST
+    });
+    assert_eq!(
+        result,
+        Err(PushError::LostWrite {
+            command_id: second,
+            seq: 2
+        })
+    );
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].envelopes == saved, "the retry sealed again");
+    assert_eq!(b.counters(), [2], "the retry reserved again");
+    assert_eq!(
+        b.states(),
+        [(first, "Bound".to_owned()), (second, "Bound".to_owned())]
+    );
+    assert_eq!(b.base(), Some((0, "Ready".to_owned())));
+
+    let (result, requests) = b.push(HONEST);
+    assert_eq!(
+        result,
+        Ok(vec![
+            Confirmed {
+                command_id: first,
+                seq: 1
+            },
+            Confirmed {
+                command_id: second,
+                seq: 2
+            },
+        ])
+    );
+    assert!(requests.is_empty(), "a Bound entry is not sent again");
+    assert!(b.states().is_empty());
+    assert_eq!(b.base(), Some((2, "Ready".to_owned())));
+    assert_eq!(b.counters(), [2]);
+    assert_eq!(
+        b.log.pull(0),
+        [(1, saved[0].clone()), (2, saved[1].clone())]
+    );
+    assert_eq!(account_name(&b.worker, b.founder.account), "C");
+}
+
+/// The second command is recorded after the first was sealed and sent. It cannot join the saved
+/// push, and sealing it on the confirmed head needs the `HeadMismatch` rebase, which is not built.
+#[test]
+fn a_command_recorded_after_a_lost_answer_is_not_sent_with_the_saved_push() {
+    let mut b = Offline::new();
+    let first = b.rename("B");
+    let (result, requests) = b.push(Plan {
+        lose_answer: true,
+        ..HONEST
+    });
+    assert_eq!(result, Err(PushError::Log(LogError::ResponseLost)));
+    let saved = requests[0].envelopes.clone();
+    let second = b.rename("C");
+
+    let (result, requests) = b.push(HONEST);
+    assert_eq!(
+        result,
+        Ok(vec![Confirmed {
+            command_id: first,
+            seq: 1
+        }])
+    );
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].envelopes == saved, "only the saved envelope");
+    assert_eq!(b.states(), [(second, "Pending".to_owned())]);
+    assert_eq!(b.counters(), [1]);
+    assert_eq!(b.base(), Some((0, "Ready".to_owned())));
+
+    let (result, _) = b.push(HONEST);
+    assert_eq!(
+        result,
+        Err(PushError::Log(LogError::HeadMismatch { head_seq: 1 }))
+    );
+    assert_eq!(b.states(), [(second, "Approved".to_owned())]);
+    assert_eq!(b.log.head_seq(), 1);
+}
+
+#[test]
+fn a_burned_counter_is_never_sealed_with() {
+    let mut b = Offline::new();
+    let command_id = b.rename("B");
+    // The new context's first advance goes through and the reservation's own fails.
+    b.witness.fail_counter_advances_after(1, 1);
+
+    let (result, requests) = b.push(HONEST);
+    assert_eq!(
+        result,
+        Err(PushError::Counter(NonceError::Witness(
+            WitnessError::Unavailable
+        )))
+    );
+    assert!(requests.is_empty());
+    assert_eq!(b.states(), [(command_id, "Pending".to_owned())]);
+    assert_eq!(b.counters(), [1]);
+
+    let (result, requests) = b.push(HONEST);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(headers(&requests[0].envelopes), [(command_id, 1, 0)]);
+    assert_eq!(b.counters(), [2]);
+}
+
+#[test]
+fn a_counter_failure_on_the_second_command_saves_and_sends_neither() {
+    let mut b = Offline::new();
+    let first = b.rename("B");
+    let second = b.rename("C");
+    b.witness.fail_counter_advances_after(2, 1);
+
+    let (result, requests) = b.push(HONEST);
+    assert!(matches!(result, Err(PushError::Counter(_))), "{result:?}");
+    assert!(requests.is_empty());
+    assert_eq!(
+        b.states(),
+        [
+            (first, "Pending".to_owned()),
+            (second, "Pending".to_owned())
+        ]
+    );
+    assert_eq!(b.counters(), [2]);
+
+    let (result, requests) = b.push(HONEST);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        headers(&requests[0].envelopes),
+        [(first, 2, 0), (second, 3, 0)]
+    );
+    assert_eq!(b.counters(), [4]);
+}
+
+/// The second command's refusal is decided before the first command takes a counter.
+#[test]
+fn a_later_command_from_another_version_reserves_nothing() {
+    let mut b = Offline::new();
+    let first = b.rename("B");
+    let second = b.rename("C");
+    b.worker
+        .read_connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER operation_log_no_update;")
+        .unwrap();
+    b.worker
+        .read_connection()
+        .unwrap()
+        .execute(
+            "UPDATE operation_log SET engine_version = 'dohflow-engine-0' WHERE command_id = ?1",
+            [second],
+        )
+        .unwrap();
+
+    let (result, requests) = b.push(HONEST);
+    assert_eq!(result, Err(PushError::VersionMismatch));
+    assert!(requests.is_empty());
+    assert_eq!(
+        b.states(),
+        [
+            (first, "Pending".to_owned()),
+            (second, "Pending".to_owned())
+        ]
+    );
+    assert!(b.counters().is_empty());
 }

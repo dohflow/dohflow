@@ -54,32 +54,60 @@ impl LogService {
 
     /// Push one envelope. An exact retry answers its original `seq`, whatever `base_seq` says.
     pub fn push(&mut self, base_seq: u64, approved: &UploadApproved) -> Result<u64, Refused> {
-        let parsed = parse_push(approved.bytes(), &self.vault_id).expect("a well formed push");
-        match decide_push(&self.index, &parsed.identity).expect("a consistent index") {
-            PushDecision::Replay(record) => return Ok(record.seq),
-            PushDecision::ProtocolFork => return Err(Refused::ProtocolFork),
-            PushDecision::Unknown => {}
+        self.push_batch(base_seq, std::slice::from_ref(approved))
+            .map(|seqs| seqs[0])
+    }
+
+    /// Push several envelopes as one unit and answer one `seq` each, in order: all the unknown
+    /// ones are appended or none is (protocol section 5).
+    pub fn push_batch(
+        &mut self,
+        base_seq: u64,
+        approved: &[UploadApproved],
+    ) -> Result<Vec<u64>, Refused> {
+        let mut known = Vec::new();
+        let mut unknown = Vec::new();
+        for one in approved {
+            let parsed = parse_push(one.bytes(), &self.vault_id).expect("a well formed push");
+            match decide_push(&self.index, &parsed.identity).expect("a consistent index") {
+                PushDecision::Replay(record) => {
+                    known.push(Some(record.seq));
+                    continue;
+                }
+                PushDecision::ProtocolFork => return Err(Refused::ProtocolFork),
+                PushDecision::Unknown => known.push(None),
+            }
+            check_new_push(
+                &parsed.header,
+                &PushView {
+                    routed_vault: self.vault_id,
+                    chain: &self.chain,
+                    epoch_in_force: self.chain.key_epoch(),
+                },
+            )
+            .expect("a member sealing under the epoch in force");
+            assert_eq!(parsed.header.base_seq, base_seq, "header and request agree");
+            unknown.push((parsed, one.bytes()));
         }
-        check_new_push(
-            &parsed.header,
-            &PushView {
-                routed_vault: self.vault_id,
-                chain: &self.chain,
-                epoch_in_force: self.chain.key_epoch(),
-            },
-        )
-        .expect("a member sealing under the epoch in force");
-        assert_eq!(parsed.header.base_seq, base_seq, "header and request agree");
         let head_seq = self.head_seq();
-        if base_seq != head_seq {
+        if !unknown.is_empty() && base_seq != head_seq {
             return Err(Refused::HeadMismatch { head_seq });
         }
-        let seq = head_seq + 1;
-        self.index
-            .0
-            .push(parsed.identity.accepted(parsed.header.key_epoch, seq, None));
-        self.envelopes.push(approved.bytes().to_vec());
-        Ok(seq)
+        let mut unknown = unknown.into_iter();
+        Ok(known
+            .into_iter()
+            .map(|seq| {
+                seq.unwrap_or_else(|| {
+                    let (parsed, bytes) = unknown.next().expect("one per unknown envelope");
+                    let seq = self.head_seq() + 1;
+                    self.index
+                        .0
+                        .push(parsed.identity.accepted(parsed.header.key_epoch, seq, None));
+                    self.envelopes.push(bytes.to_vec());
+                    seq
+                })
+            })
+            .collect())
     }
 
     /// Every entry after `after_seq`, in order.
