@@ -621,11 +621,23 @@ pub(crate) fn prepare_and_commit(
             "a previous key rotation was not cleaned up; reopen the vault first".to_owned(),
         ));
     }
+    // The rotation and a rebase swap never overlap (personal-cfo-bxsbz.7): a rebase journal means a
+    // swap is half done, and re-encrypting the files it is moving would split them across two keys.
+    if crate::rebase_swap::journal_present(&paths.db) {
+        return Err(KernelError::RebaseInProgress);
+    }
 
     let needed = rotation_space_needed(kernel, &paths)?;
     check_space(needed, db_worker::available_space(paths.dir())?)?;
 
-    let result = prepare_inner(kernel, password, &paths, stop);
+    // The base gate (the lock every capture holds for its whole run) is held from before the copy
+    // of the vault until the images are re-encrypted and recorded, so no capture lands between the
+    // two copies (bxsbz.7, rule 1). From prepare to the apply, the controller's exclusive borrow of
+    // the kernel keeps every capture out (the worker is owned by value, never shared), and the
+    // apply closes the worker.
+    let hold = kernel.worker.hold_base_gate();
+    let result = prepare_inner(kernel, password, &paths, &hold, stop);
+    drop(hold);
     if let Err(error) = &result {
         if !is_simulated_crash(error) {
             let journal = read_journal(&paths).ok().flatten();
@@ -654,6 +666,7 @@ fn prepare_inner(
     kernel: &Kernel,
     password: &[u8],
     paths: &RekeyPaths,
+    hold: &db_worker::base_image::BaseGateHold<'_>,
     stop: Option<CrashPoint>,
 ) -> Result<(), KernelError> {
     let new_dek = generate_dek()?;
@@ -664,7 +677,7 @@ fn prepare_inner(
     drop(new_kek);
 
     let user_version = kernel.worker.user_version()?;
-    let renames = kernel
+    let mut renames = kernel
         .worker
         .prepare_rekeyed_copy(&new_dek, &paths.new_db)?
         .into_iter()
@@ -675,16 +688,31 @@ fn prepare_inner(
         .collect::<Vec<_>>();
     crash(stop, CrashPoint::Copied)?;
     // The Sync images are re-encrypted under the new key in the same prepare, and the rekeyed
-    // copy of the vault records the new base digest (bxsbz.3).
-    let images = kernel
+    // copy of the vault records the new base digest (bxsbz.3). A blob only an image names is
+    // renamed with the vault's own (bxsbz.7).
+    let mut images = Vec::new();
+    for RekeyedImage {
+        file,
+        new_sha256,
+        renames: moved,
+    } in kernel
         .worker
-        .prepare_rekeyed_images(&new_dek, &paths.new_db)?
-        .into_iter()
-        .map(|RekeyedImage { file, new_sha256 }| ImageRecord {
+        .prepare_rekeyed_images_held(&new_dek, &paths.new_db, hold)?
+    {
+        for r in moved {
+            let rename = Rename {
+                old: r.old,
+                new: r.new,
+            };
+            if !renames.contains(&rename) {
+                renames.push(rename);
+            }
+        }
+        images.push(ImageRecord {
             file: file.to_owned(),
             new_sha256: new_sha256.map(|digest| format!("{}", HexDigest(&digest))),
-        })
-        .collect::<Vec<_>>();
+        });
+    }
     crash(stop, CrashPoint::ImagesRekeyed)?;
 
     let mut journal = Journal {
@@ -1207,6 +1235,367 @@ mod protocol_tests {
                 .unwrap(),
             db_worker::base_image::BaseImageStatus::NoBase
         );
+    }
+
+    // ---- attachment rows inside the Sync images (personal-cfo-bxsbz.7) --------------------------
+
+    const DOC: &[u8] = b"%PDF-1.4\nonly the pre-rebase copy names this\n%%EOF\n";
+
+    /// The receiver-local fields of one row.
+    #[derive(Debug)]
+    struct Keys {
+        storage_id: String,
+        wrapped: Vec<u8>,
+        key_nonce: Vec<u8>,
+        content_nonce: Vec<u8>,
+    }
+
+    /// The rows of `table` in the database `worker` holds, ordered by attachment id.
+    fn key_rows(worker: &db_worker::DbWorker, table: &str) -> Vec<Keys> {
+        let order = if table == "attachments" {
+            "id"
+        } else {
+            "attachment_id"
+        };
+        let conn = worker.read_connection().unwrap();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT storage_id, wrapped_content_key, content_key_nonce, content_nonce
+                   FROM {table} ORDER BY {order}"
+            ))
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Keys {
+                    storage_id: r.get(0)?,
+                    wrapped: r.get(1)?,
+                    key_nonce: r.get(2)?,
+                    content_nonce: r.get(3)?,
+                })
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        rows
+    }
+
+    /// The rows of `table` inside the image `file`, read from a copy so the image is untouched.
+    fn image_rows(path: &Path, file: &str, dek: vault_crypto::Dek, table: &str) -> Vec<Keys> {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("vault.db");
+        fs::copy(RekeyPaths::new(path).image(file), &copy).unwrap();
+        let worker = db_worker::DbWorker::open_existing_with_raw_key(&copy, dek).unwrap();
+        key_rows(&worker, table)
+    }
+
+    fn content_key(keys: &Keys, dek: &vault_crypto::Dek) -> Option<vault_crypto::ContentKey> {
+        let wrapped = vault_crypto::WrappedContentKey {
+            nonce: keys.key_nonce.as_slice().try_into().unwrap(),
+            ciphertext: keys.wrapped.clone(),
+        };
+        vault_crypto::unwrap_content_key(dek, &wrapped).ok()
+    }
+
+    /// The bytes the row reads from its blob beside `path`; panics unless it does.
+    fn plaintext(path: &Path, keys: &Keys, dek: &vault_crypto::Dek) -> Vec<u8> {
+        let blob = vault_crypto::EncryptedBlob {
+            nonce: keys.content_nonce.as_slice().try_into().unwrap(),
+            ciphertext: fs::read(RekeyPaths::new(path).blobs.join(&keys.storage_id))
+                .expect("the row names a present file"),
+        };
+        vault_crypto::decrypt_blob(&content_key(keys, dek).expect("the key unwraps"), &blob)
+            .expect("the blob decrypts")
+    }
+
+    fn lock_and_unlock(controller: &mut VaultController) {
+        controller.lock().unwrap();
+        controller.unlock(PASSWORD).unwrap();
+    }
+
+    fn txn() -> TransactionId {
+        TransactionId::from_uuid(Uuid::from_bytes([4; 16]))
+    }
+
+    /// `seeded()` with no pre-rebase copy and the PNG removed, so only the base names its blob.
+    /// Returns that blob's name.
+    fn seeded_with_a_base_only_blob() -> (
+        tempfile::TempDir,
+        PathBuf,
+        VaultController,
+        crate::AttachmentId,
+        String,
+    ) {
+        let (dir, path, controller, attachment) = seeded();
+        let kernel = controller.kernel().unwrap();
+        assert!(kernel.discard_pre_rebase_copy().unwrap());
+        let png = kernel
+            .transaction_attachments(txn())
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id != attachment)
+            .unwrap()
+            .id;
+        let dek = dek_on_disk(&path);
+        let name = key_rows(&kernel.worker, "attachments")
+            .into_iter()
+            .find(|keys| plaintext(&path, keys, &dek) == PNG)
+            .unwrap()
+            .storage_id;
+        kernel.remove_attachment(png, txn()).unwrap();
+        assert!(RekeyPaths::new(&path).blobs.join(&name).is_file());
+        (dir, path, controller, attachment, name)
+    }
+
+    /// `seeded()` with a third document that only the pre-rebase copy names. Returns its blob's
+    /// name.
+    fn seeded_with_a_pre_rebase_only_blob() -> (
+        tempfile::TempDir,
+        PathBuf,
+        VaultController,
+        crate::AttachmentId,
+        String,
+    ) {
+        let (dir, path, controller, attachment) = seeded();
+        let kernel = controller.kernel().unwrap();
+        let paths = RekeyPaths::new(&path);
+        let doc = kernel
+            .attach_document(txn(), DOC, Some("application/pdf"), Some("d.pdf"))
+            .unwrap()
+            .id;
+        fs::write(
+            paths.image(PRE_REBASE_FILE),
+            kernel.worker.snapshot_bytes().unwrap(),
+        )
+        .unwrap();
+        let dek = dek_on_disk(&path);
+        let name = key_rows(&kernel.worker, "attachments")
+            .into_iter()
+            .find(|keys| plaintext(&path, keys, &dek) == DOC)
+            .unwrap()
+            .storage_id;
+        kernel.remove_attachment(doc, txn()).unwrap();
+        kernel
+            .worker
+            .read_connection()
+            .unwrap()
+            .execute("DELETE FROM sync_outbox", [])
+            .unwrap();
+        kernel.worker.advance_base_image(6).unwrap();
+
+        // Controls: only the pre-rebase copy names the blob, and the file is on disk.
+        let names = |rows: Vec<Keys>| rows.iter().any(|keys| keys.storage_id == name);
+        for table in ["attachments", "attachment_staging"] {
+            assert!(!names(key_rows(&kernel.worker, table)), "vault {table}");
+            assert!(
+                !names(image_rows(
+                    &path,
+                    BASE_IMAGE_FILE,
+                    dek_on_disk(&path),
+                    table
+                )),
+                "base {table}"
+            );
+            assert!(
+                names(image_rows(
+                    &path,
+                    PRE_REBASE_FILE,
+                    dek_on_disk(&path),
+                    table
+                )),
+                "pre-rebase {table}"
+            );
+        }
+        assert!(paths.blobs.join(&name).is_file());
+        (dir, path, controller, attachment, name)
+    }
+
+    #[test]
+    fn a_rotation_rewraps_the_attachment_rows_inside_both_sync_images() {
+        let (_dir, path, mut controller, _) = seeded();
+        let envelope = fs::read(RekeyPaths::new(&path).envelope).unwrap();
+
+        controller.rotate_key(PASSWORD).unwrap();
+
+        let (old, new) = (dek_from_envelope(&envelope), dek_on_disk(&path));
+        let vault = key_rows(&controller.kernel().unwrap().worker, "attachments");
+        for file in [BASE_IMAGE_FILE, PRE_REBASE_FILE] {
+            let rows = image_rows(&path, file, dek_on_disk(&path), "attachments");
+            assert_eq!(rows.len(), vault.len(), "{file}");
+            for (row, live) in rows.iter().zip(&vault) {
+                assert_eq!(row.storage_id, live.storage_id, "{file}");
+                assert!(content_key(row, &new).is_some(), "{file}: new key");
+                assert!(content_key(row, &old).is_none(), "{file}: old key");
+                assert!(RekeyPaths::new(&path).blobs.join(&row.storage_id).is_file());
+            }
+        }
+    }
+
+    #[test]
+    fn a_blob_only_the_base_names_is_renamed_by_a_rotation_and_survives_the_next_unlock() {
+        let (_dir, path, mut controller, _, _) = seeded_with_a_base_only_blob();
+        let before = blob_names(&path);
+
+        controller.rotate_key(PASSWORD).unwrap();
+
+        let now = blob_names(&path);
+        assert!(
+            now.iter().all(|n| !before.contains(n)),
+            "no name from before"
+        );
+        lock_and_unlock(&mut controller);
+        let dek = dek_on_disk(&path);
+        let rows = image_rows(&path, BASE_IMAGE_FILE, dek_on_disk(&path), "attachments");
+        let read: Vec<Vec<u8>> = rows.iter().map(|r| plaintext(&path, r, &dek)).collect();
+        assert!(read.iter().any(|bytes| bytes == PNG));
+        assert!(read.iter().any(|bytes| bytes == PDF));
+    }
+
+    #[test]
+    fn after_a_rotation_an_unlink_keeps_the_blob_the_base_still_names() {
+        let (_dir, path, mut controller, attachment) = seeded();
+        assert!(controller
+            .kernel()
+            .unwrap()
+            .discard_pre_rebase_copy()
+            .unwrap());
+
+        controller.rotate_key(PASSWORD).unwrap();
+
+        let dek = dek_on_disk(&path);
+        let kernel = controller.kernel().unwrap();
+        let name = key_rows(&kernel.worker, "attachments")
+            .into_iter()
+            .find(|keys| plaintext(&path, keys, &dek) == PDF)
+            .unwrap()
+            .storage_id;
+        kernel.remove_attachment(attachment, txn()).unwrap();
+        let blob = RekeyPaths::new(&path).blobs.join(name);
+        assert!(blob.is_file(), "the base still names it");
+        lock_and_unlock(&mut controller);
+        assert!(blob.is_file(), "after the next unlock");
+    }
+
+    #[test]
+    fn a_crash_at_any_point_of_a_rotation_leaves_the_images_attachment_rows_readable_under_the_key_on_disk(
+    ) {
+        for point in BEFORE_COMMIT.into_iter().chain(AFTER_COMMIT) {
+            let (_dir, path, mut controller, _, _) = seeded_with_a_base_only_blob();
+            let error = controller
+                .rotate_key_with(PASSWORD, Some(point))
+                .unwrap_err();
+            assert!(is_simulated_crash(&error), "{point:?}: {error}");
+            drop(controller);
+            let _reopened = VaultController::open(&path);
+
+            assert_no_artifacts(&path);
+            assert_eq!(sync_files(&path), ["base.db"], "{point:?}");
+            let dek = dek_on_disk(&path);
+            let rows = image_rows(&path, BASE_IMAGE_FILE, dek_on_disk(&path), "attachments");
+            assert_eq!(rows.len(), 2, "{point:?}");
+            for row in &rows {
+                let bytes = plaintext(&path, row, &dek);
+                assert!(bytes == PDF || bytes == PNG, "{point:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_base_naming_a_missing_blob_is_dropped_by_a_rotation_and_the_vault_says_no_base() {
+        let (_dir, path, mut controller, attachment, name) = seeded_with_a_base_only_blob();
+        let paths = RekeyPaths::new(&path);
+        fs::remove_file(paths.blobs.join(name)).unwrap();
+
+        controller.rotate_key(PASSWORD).unwrap();
+
+        assert!(!paths.image(BASE_IMAGE_FILE).exists());
+        assert!(!paths.image_new(BASE_IMAGE_FILE).exists());
+        assert_no_artifacts(&path);
+        let kernel = controller.kernel().unwrap();
+        assert_eq!(
+            kernel.worker.base_image_status().unwrap(),
+            db_worker::base_image::BaseImageStatus::NoBase
+        );
+        assert_eq!(kernel.read_attachment_bytes(attachment).unwrap(), PDF);
+    }
+
+    #[test]
+    fn a_blob_that_cannot_be_read_stops_the_rotation_and_keeps_the_base() {
+        let (_dir, path, mut controller, _, name) = seeded_with_a_base_only_blob();
+        let paths = RekeyPaths::new(&path);
+        let blob = paths.blobs.join(name);
+        fs::remove_file(&blob).unwrap();
+        fs::create_dir(&blob).unwrap();
+        let envelope = fs::read(&paths.envelope).unwrap();
+
+        let error = controller.rotate_key(PASSWORD).unwrap_err();
+
+        assert!(!is_simulated_crash(&error));
+        assert_eq!(controller.state(), VaultState::Unlocked);
+        assert_no_artifacts(&path);
+        assert!(!paths.image_new(BASE_IMAGE_FILE).exists());
+        assert_eq!(fs::read(&paths.envelope).unwrap(), envelope);
+        assert!(image_opens(&path, BASE_IMAGE_FILE, &dek_on_disk(&path)));
+        assert_eq!(
+            controller
+                .kernel()
+                .unwrap()
+                .worker
+                .base_image_status()
+                .unwrap(),
+            db_worker::base_image::BaseImageStatus::Ready { base_seq: 5 }
+        );
+        lock_and_unlock(&mut controller);
+    }
+
+    #[test]
+    fn a_blob_only_the_pre_rebase_copy_names_is_renamed_by_a_rotation_with_its_row_and_its_staging()
+    {
+        let (_dir, path, mut controller, _, _) = seeded_with_a_pre_rebase_only_blob();
+        let before = blob_names(&path);
+        let envelope = fs::read(RekeyPaths::new(&path).envelope).unwrap();
+
+        controller.rotate_key(PASSWORD).unwrap();
+
+        let now = blob_names(&path);
+        assert!(
+            now.iter().all(|n| !before.contains(n)),
+            "no name from before"
+        );
+        let (old, new) = (dek_from_envelope(&envelope), dek_on_disk(&path));
+        let mut names = Vec::new();
+        for table in ["attachments", "attachment_staging"] {
+            let row = image_rows(&path, PRE_REBASE_FILE, dek_on_disk(&path), table)
+                .into_iter()
+                .find(|keys| {
+                    content_key(keys, &new).is_some() && plaintext(&path, keys, &new) == DOC
+                })
+                .unwrap_or_else(|| panic!("{table} reads the document"));
+            assert!(content_key(&row, &old).is_none(), "{table}: old key");
+            names.push(row.storage_id);
+        }
+        assert_eq!(names[0], names[1], "one file");
+        lock_and_unlock(&mut controller);
+        assert!(RekeyPaths::new(&path).blobs.join(&names[0]).is_file());
+    }
+
+    #[test]
+    fn a_pre_rebase_copy_holding_a_row_that_cannot_be_moved_is_dropped_and_the_base_is_carried() {
+        let (_dir, path, mut controller, attachment, name) = seeded_with_a_pre_rebase_only_blob();
+        let paths = RekeyPaths::new(&path);
+        fs::remove_file(paths.blobs.join(name)).unwrap();
+
+        controller.rotate_key(PASSWORD).unwrap();
+
+        assert!(!paths.image(PRE_REBASE_FILE).exists());
+        assert!(!paths.image_new(PRE_REBASE_FILE).exists());
+        assert_no_artifacts(&path);
+        assert!(image_opens(&path, BASE_IMAGE_FILE, &dek_on_disk(&path)));
+        let kernel = controller.kernel().unwrap();
+        assert_eq!(
+            kernel.worker.base_image_status().unwrap(),
+            db_worker::base_image::BaseImageStatus::Ready { base_seq: 6 }
+        );
+        assert_eq!(kernel.read_attachment_bytes(attachment).unwrap(), PDF);
     }
 
     #[test]

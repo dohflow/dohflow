@@ -85,6 +85,10 @@ or service-facing identifier.
 | `vault.db.runner.lock` | advisory exclusive lock (the vault lease) held while a vault is unlocked, and across every step that renames or removes the vault's files with no worker running: startup rotation recovery, the rotation swap, delete, restore. A second opener fails with a typed vault-in-use error and touches no file. The OS releases it on close, exit or crash; a leftover file never blocks the next open |
 | `vault.db-wal`, `vault.db-shm`, `vault.db-journal` | SQLite side files: the WAL files while the vault is open, and a rollback journal if the database briefly uses that mode |
 | `vault.db.rekey`, `vault.db.rekey.tmp`, `vault.db.rekey-new`, `vault.db.envelope.rekey-new`, `vault.db.rekey-old` | transient files of an in-progress or interrupted key rotation: the journal (`preparing`, `prepared`, `committed`), its temp file, the re-encrypted copy, the new envelope and the old database |
+| `vault.db.rebase`, `vault.db.rebase.tmp` | transient files of an in-progress or interrupted Sync rebase swap: the journal (`preparing`, `prepared`, `committed`) and its temp file |
+| `sync/base.db` | the Sync base image: the vault as of `sync_base.base_seq`, credentials stripped, under the vault's DEK; a rebase swap replaces it with the new base; a rotation re-encrypts it and re-wraps and re-addresses the attachment key material inside it, as it does in the vault ([ADR 0083](../adr/0083-vault-key-rotation.md) Addendum C) |
+| `sync/pre-rebase.db` | the vault a rebase swap replaced, kept until the next accepted push: a full copy under the current DEK, connector credentials included; re-encrypted by a rotation and scrubbed of a removed connection's credential. A backup carries the vault, its envelope and its blobs, not `sync/`, so no backup holds it; a rotation also re-wraps and re-addresses the attachment key material inside it |
+| `sync/rebase-*` | a rebase's working files: the rebuilt vault, the new base image, trial copies, their SQLite side files and runner-lock sidecars. Each is a full copy of the vault under the current DEK, so none outlives its rebase: the swap, an abandoned rebase, a rotation's prepare and every open remove them. The scratch vault of a key-changing epoch's snapshot export (`sync/rebase-cutover.db`, C.8 "Publishing a snapshot") has the same prefix: the export removes it whatever its outcome, and nothing removes it while that export is running |
 
 While a rotation runs, SQLite can leave `-wal`, `-shm` and `-journal` side files
 beside `vault.db.rekey-new`, and the hard-link probe leaves a transient
@@ -98,6 +102,24 @@ A rotation journal present at startup is finished (`committed`) or undone
 are reported as needing recovery and nothing is deleted
 ([ADR 0083](../adr/0083-vault-key-rotation.md) §4). Vault deletion removes every
 name in this file family, including the rotation side-file names.
+
+A rebase-swap journal present at startup is finished (`committed`) or undone (`preparing`,
+`prepared`) before the vault is classified, under the vault lease, by the recovery that also runs
+the rotation's. Before the commit point the live vault's data is unchanged; only its `sync_base` row
+says `Rebasing`, which the next open turns back into `Ready` when `sync/base.db` still matches the
+recorded digest (and into `NoBase` when it does not). After the commit point recovery finishes the
+rename sequence: the live vault becomes `sync/pre-rebase.db`, the rebuilt vault becomes `vault.db`,
+the new base image becomes `sync/base.db`, the rebase's working files are removed, and the journal
+goes last. The rotation journal and the rebase journal are mutually exclusive: if both are present
+neither recovery runs, nothing is moved or deleted, and the open fails with a typed error
+(`ConflictingJournals`). `Kernel::unlock_vault`, called directly without the vault controller that
+runs recovery, refuses a rebase journal alone with `RebaseInProgress`. A rotation does not prepare
+while a rebase journal exists. The journal names two files under `sync/`, the rebuilt vault and the
+new base image, and each is a rename source: both must be plain `sync/rebase-*` files, or the
+journal is a contradiction and nothing is moved; the rename targets (`vault.db`, `sync/base.db`,
+`sync/pre-rebase.db`) are fixed. Any housekeeping of `sync/` temporary files leaves `sync/snapshots/`
+alone. Vault deletion removes every rebase name: the journal beside `vault.db`, and `sync/` with the
+rest.
 
 ### Envelope byte layout (v1)
 
@@ -272,6 +294,12 @@ synthetic no-app recovery test before any such public claim.
   door, and that a client MUST run the receiver checks on the exact bytes it uploads), binds the
   receiver-check rule set to `engine_version`, and adds the typed failure
   `AuthenticatedEnvelopeInvalid` to C.11. No wire layout or vector changes.
+- `spec-version = 61` (personal-cfo-bxsbz.7; provisional, it settles at merge) specifies the rebase
+  swap's on-disk surface: the journal and its crash-safe rename sequence, the `sync/rebase-*` working
+  files, the `sync/pre-rebase.db` lifecycle, the `Rebasing` record's recovery, and the rule that a
+  rotation and a rebase swap never overlap. It also records that a rotation re-wraps and re-addresses
+  the attachment key material inside both Sync images, so a rebase that follows a rotation restores
+  readable attachment rows. No wire layout, write-set rule, vector, `engine_version` or schema change.
 - `spec-version = 60` (personal-cfo-elciw, no schema change; provisional: it settles at merge, in merge order with 55 to 59) moves the counter reservation of C.4 "Push and producer rules" from the op-log transaction to the seal (ADR 0074 Addendum N). Step (1) is the local apply and the op-log commit alone; step (2) reserves the next counter of the sealing context (the register advance committed, then the witness advanced, both before encrypting) and seals with it. The advance is a transaction of its own, an unsealed outbox entry holds no counter, the local apply touches neither the counter register nor the witness's counter entries, and a re-seal always reserves again. Unchanged: the advance is durable before any encryption, the register and witness comparison, the burn on a crash or a changed retry, the exact-byte retransmission, the cap, and every byte on the wire. No wire layout, vector, write-set rule, schema or `engine_version` change.
 - `spec-version = 59` (personal-cfo-1cltt.6, slice C1, no schema change; provisional: it settles at merge, in merge order with 55 to 58) specifies the id of the snapshot that starts a key-changing epoch (C.8 "A key-changing snapshot's id"): the first 16 bytes of `SHA-256("dohflow/key-changing-snapshot-id/v1" ‖ epoch_record_id)` with the version and variant bits set, a label of its own, never the genesis's. A publish of such a snapshot under any other id is refused before sealing. It adds one case to the C.14 sample set, `key_changing_snapshot_id`. The genesis snapshot id, its label and its vector are unchanged. No wire layout, write-set rule, `engine_version` or schema change.
 - `spec-version = 58` (personal-cfo-1cltt.6, slice A, spec only; provisional: it settles at merge, in merge order with 55 to 57; `dohflow-engine-9`, schema version 81, provisional, for the table and the nullable receiver-local `attachments` columns the build slice adds) specifies **the lost set** of a key-changing epoch (ADR 0074 Addendum M, provisional letter). A cutover (`reason 2`) or a forced rotation (`reason 4`) may, after the owner's explicit confirmation naming each one, record an attachment whose bytes are gone from the service and from the sealing device as **lost**: the mark travels sealed inside the epoch's snapshot as one more required member of its manifest (`lost_attachments`, C.8), is cumulative and carried forward by every later snapshot, is recorded by every member at the epoch position into a device-derived class-3 table (`sync_lost_attachments`, B.2 row and migration in the build slice), and removes the attachment from the closure, so stage 9 of C.4 and the snapshot's closure check judge the references **minus** the lost set (C.9). It adds no command, no class-1 column and no write-set rule, and no logical attachment id reaches the service. The manifest gains a member, which is an engine change under C.13 and moves the engine to `dohflow-engine-9`. `format_version` stays `1` because no build that publishes a snapshot has shipped (v0.4.1 has no Sync, and `enable_sync` has no non-test caller at `f77dcee6`), as field 18 did; the build slice updates the `snapshot.rs`, sync-core void-vector and vault-crypto `sync_snapshot` fixtures and lists the vectors that move, and tests that a manifest missing the member, or with a bad entry, is refused.

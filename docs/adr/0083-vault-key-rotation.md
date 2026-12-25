@@ -348,10 +348,27 @@ rule is therefore **re-encrypt, never refuse**: a non-empty outbox does not bloc
   are only read. When `base.db` was a base the vault could vouch for (the recorded digest matched
   the file), the rekeyed copy of `vault.db` records the digest of the re-encrypted base in the same
   step; a base already lost stays lost.
+- **Attachment key material inside the images** (`personal-cfo-bxsbz.7`). Inside each re-encrypted
+  copy, in one transaction and before the copy is hashed, every attachment row, staged attachment
+  mapping and attachment staging row is re-wrapped under the new DEK and re-addressed, by the same
+  step that does it in the copy of the vault (sections 2 and 3), and each is then checked to unwrap
+  under the new DEK. A blob that only an image names is listed in the journal, linked under its new
+  name and loses its old name like any other, so the journal's blob list covers the images as well
+  as the vault, and a committed journal is contradicted by a listed name that is missing. A blob is
+  therefore decrypted once for each file that names it, not once in all (section 3).
+  `attachments` rows are replicated state (ADR 0074 Addendum L) and a rebase restores them from the
+  base image, so an attachment the base holds stays readable when a rebase follows a rotation.
 - **An image that cannot be read** under the current key (damaged, or not this vault's) is not
   carried over and does not stop the rotation: the journal lists it for removal, and when it is
-  `base.db` the rekeyed vault records `NoBase`, so the vault rebootstraps pull-first. A failure
-  while *writing* a copy is the rotation's to report, never a reason to drop an image.
+  `base.db` the rekeyed vault records `NoBase`, so the vault rebootstraps pull-first. An image that
+  holds an attachment row, staged mapping or staging row which cannot be moved to the new key is
+  treated the same way, `sync/pre-rebase.db` as well as the base: a copy that would keep a content
+  key wrapped under the retired DEK must not outlive the rotation, and a base with such a row could
+  not give that attachment back. A row cannot be moved when a nonce stored in it is malformed, when
+  its content key does not unwrap under the current DEK, when its blob is missing, or when its blob
+  does not decrypt under that content key. Any other failure while preparing a copy (writing it,
+  wrapping a content key under the new DEK, checking the moved rows, or a blob that is present and
+  cannot be read from disk) is the rotation's to report, never a reason to drop an image.
 - **The journal** gains an `images` list: for each image, the hash of its finalized `.rekey-new`
   copy, or none when it is removed. Journals written before it have none.
 - **Commit agreement** (section 4) requires each listed copy to be either waiting as `.rekey-new`
@@ -363,25 +380,35 @@ rule is therefore **re-encrypt, never refuse**: a non-empty outbox does not bloc
   can re-run it from any interruption, including between the two images.
 - **A capture that died before its strip** leaves `sync/base.db.tmp` (and any SQLite side file):
   a full copy of the vault, connector secrets included. Prepare removes it before anything is
-  re-encrypted, under the same gate that keeps a capture from recreating it, and every open
-  removes it too (the vault lease means no capture is running then), so no copy under the retired
-  key survives a rotation.
+  re-encrypted, and holds the base gate (the lock every capture holds for its whole run) from before
+  the copy of the vault until the images are re-encrypted and recorded, so no capture lands between
+  the two copies. From prepare to the apply, the controller's exclusive borrow of the kernel (the
+  worker is owned by value and never shared) keeps every capture out, and the apply closes the
+  worker. A rebase's working files (`sync/rebase-*`) are removed by prepare too, and a rotation
+  refuses to prepare while a rebase journal exists (`personal-cfo-bxsbz.7`). Every open removes the
+  capture's leftover as well (the vault lease means no capture is running then), so no copy under
+  the retired key survives a rotation.
 - **Rollback** removes both `.rekey-new` copies whether or not the journal names them.
 - **Disk space** (section 5) counts the images, since they are re-encrypted beside the live ones.
 - **Delete** removes the whole `sync/` directory, and **restore** clears any stale one at its
   destination: a backup carries `vault.db` (and so the `sync_base` row) but not `sync/`, so a
   restored vault has no base and records `NoBase` on its first open.
 
-Known residual: the base image's `attachments` rows are class 4 and keep their receiver-local
-fields (`wrapped_content_key`, `storage_id`), still wrapped under the retired DEK. They sit inside
-a file that is now encrypted under the new key, so they are unreadable without it, and a rebase
-never reads them (class-4 rows are materialized from the live vault, not restored from the base).
+After a rotation the attachment key material in every image it carried depends only on the new
+DEK, as the vault's does (section 6): no row in them holds a content key wrapped under the retired
+DEK, and no blob that the vault or a carried image names keeps a name derived from it. A blob that
+only a dropped image named is named by nothing afterwards, and the orphan sweep removes it like any
+other blob nothing names. Until `personal-cfo-bxsbz.7` the images' rows were left as captured, on
+the reasoning that a rebase never read them. That stopped holding when attachments became
+replicated state, and a rebase swap would have installed them.
 
 ## Linked beads
 
 - `personal-cfo-7ie.17` (keys through `sqlite3_key_v2`; Addendum A)
 - `personal-cfo-bxsbz.2` (the vault lease across apply, recovery, delete and restore; Addendum B)
 - `personal-cfo-bxsbz.3` (the Sync images across a rotation; Addendum C)
+- `personal-cfo-bxsbz.7` (the rebase swap never overlaps a rotation; the base gate across prepare;
+  attachment key material inside the images; Addendum C)
 - `personal-cfo-2y8` (implementation)
 - `personal-cfo-g3m.5` (engine remediation; implementation follows it)
 - `personal-cfo-zxq` (password change — the KEK-only re-wrap this extends)
