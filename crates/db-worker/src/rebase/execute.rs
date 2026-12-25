@@ -165,8 +165,26 @@ impl Scratch<'_> {
                 return Err(error);
             }
         };
-        // The copy is the vault at the new head, before the local commands: it becomes the new base
-        // image (`Scratch::into_swap` strips and hashes it).
+        // Every trial needs the bindings from apply_reconciled until the next push confirms
+        // them. Only now, after the winning trial has its own copy, remove them from the
+        // rollback image. Otherwise a later rollback resurrects already confirmed entries.
+        // As in ordinary base capture, no other outbox state belongs in a base either.
+        {
+            let image = self
+                .live
+                .key
+                .open_image(&post_pull, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            image.pragma_update(None, "journal_mode", "DELETE")?;
+            image.execute("DELETE FROM sync_outbox WHERE state = 'Bound'", [])?;
+            let remaining: bool =
+                image.query_row("SELECT EXISTS(SELECT 1 FROM sync_outbox)", [], |r| r.get(0))?;
+            if remaining {
+                return Err(DbError::SelfTestFailed(
+                    "the post-pull base contains an unsettled command".to_owned(),
+                )
+                .into());
+            }
+        }
         self.new_base = Some(post_pull);
 
         // The trial becomes the scratch vault; the pre-trial copy is no longer needed.

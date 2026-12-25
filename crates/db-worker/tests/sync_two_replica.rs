@@ -25,8 +25,10 @@
 //! `db_worker::sync_push`, against the same in-memory log. Three state the lost-acknowledgement
 //! retry with an honest pull, with the accepted position missing from it, and with another envelope
 //! there; others state what a push refuses or keeps, and a confirmation below the base; the last
-//! ones push more than one command in one request. The "not covered" list above is about T1 to
-//! T6.
+//! ones push more than one command in one request, and the ones after them call
+//! `db_worker::sync_rebase` when the log is past the base. That prepares the rebuilt files and
+//! installs nothing, so no test here shows a rebased command being pushed. The "not covered" list
+//! above is about T1 to T6.
 
 #![allow(dead_code)]
 
@@ -47,7 +49,7 @@ use db_worker::base_image::{base_image_path, BaseImageStatus};
 use db_worker::payload::{decode_payload, PAYLOAD_SCHEMA_VERSION};
 use db_worker::rebase::{
     reconcile_and_replay, AcceptedEvidence, Executed, LocalCommand, OutboxEntryState,
-    PulledEnvelope, PulledLogEntry, QueueCause, QueueReason, RebaseError, Scratch,
+    PulledEnvelope, PulledLogEntry, QueueCause, QueueReason, RebaseError, Scratch, SwapInputs,
 };
 use db_worker::sync_bootstrap::{bootstrap_replica, ReplicaSource};
 use db_worker::sync_enable::{enable_sync, EnableOutcome, EnablingDevice};
@@ -57,6 +59,7 @@ use db_worker::sync_push::{
     push_pending, Accepted, Confirmed, LogError, LogService as ClientLog, PulledEntry, PushDevice,
     PushError,
 };
+use db_worker::sync_rebase::{prepare_rebase, PrepareError, PreparedRebase};
 use db_worker::{ActorType, DbWorker, Outcome, WriteCommand};
 use log_service::{LogService, Refused};
 use platform_mock::{MockSecretStore, MockWitness};
@@ -696,6 +699,17 @@ impl Sealer<'_> {
     /// Seal `local` as recorded and pass it through the producer's own receiver check. The
     /// envelope names the Sync device id, which the header must restate.
     fn approve(&self, worker: &DbWorker, local: &LocalCommand, base_seq: u64) -> UploadApproved {
+        let schema_version = u32::try_from(worker.schema_version()).unwrap();
+        self.approve_for_schema(local, base_seq, schema_version)
+    }
+
+    /// [`Self::approve`] with the schema version the header states.
+    fn approve_for_schema(
+        &self,
+        local: &LocalCommand,
+        base_seq: u64,
+        schema_version: u32,
+    ) -> UploadApproved {
         let meta = &local.meta;
         let meta = ImmutableMeta {
             command_id: *meta.command_id.as_bytes(),
@@ -728,7 +742,7 @@ impl Sealer<'_> {
             base_seq,
             payload_schema_version: local.payload_version,
             engine_version: db_worker::ENGINE_VERSION.to_owned(),
-            schema_version: u32::try_from(worker.schema_version()).unwrap(),
+            schema_version,
         };
         let plaintext = EnvelopePlaintext {
             meta,
@@ -1907,12 +1921,15 @@ struct Plan {
     lose_answer: bool,
     /// Leave this position out of every pull.
     omit: Option<u64>,
+    /// Flip the last byte of the envelope pulled from this position.
+    flip: Option<u64>,
 }
 
 const HONEST: Plan = Plan {
     max: 64,
     lose_answer: false,
     omit: None,
+    flip: None,
 };
 
 /// One push request, with what was committed for its envelopes when it reached the service.
@@ -1974,7 +1991,12 @@ impl ClientLog for Batches<'_> {
             .pull(after_seq)
             .into_iter()
             .filter(|(seq, _)| Some(*seq) != self.plan.omit)
-            .map(|(seq, envelope)| PulledEntry { seq, envelope })
+            .map(|(seq, mut envelope)| {
+                if Some(seq) == self.plan.flip {
+                    *envelope.last_mut().unwrap() ^= 1;
+                }
+                PulledEntry { seq, envelope }
+            })
             .collect())
     }
 }
@@ -2076,7 +2098,7 @@ fn two_offline_commands_go_in_one_push_and_settle_in_order_after_a_lost_answer()
 }
 
 /// The second command is recorded after the first was sealed and sent. It cannot join the saved
-/// push, and sealing it on the confirmed head needs the `HeadMismatch` rebase, which is not built.
+/// push, and on the old base the log refuses it: what follows is the rebase below.
 #[test]
 fn a_command_recorded_after_a_lost_answer_is_not_sent_with_the_saved_push() {
     let mut b = Offline::new();
@@ -2195,4 +2217,566 @@ fn a_later_command_from_another_version_reserves_nothing() {
         ]
     );
     assert!(b.counters().is_empty());
+}
+
+impl Offline {
+    /// One rebase of B onto the log, and each request it made.
+    fn rebase(
+        &mut self,
+        plan: Plan,
+    ) -> (Result<Option<PreparedRebase>, PrepareError>, Vec<Request>) {
+        let b = sealer(
+            self.founder.vault_id(),
+            SECOND_DEVICE_ID,
+            &self.enrolled.enrollment.secrets,
+            &self.enrolled.chain_b,
+        );
+        let device = PushDevice {
+            device_id: b.device_id,
+            keys: &b.keys,
+            epoch_key: &b.key,
+            tag_secret: &b.secret,
+            chain: b.chain,
+        };
+        let mut batches = Batches {
+            log: &mut self.log,
+            worker: &self.worker,
+            plan,
+            requests: Vec::new(),
+        };
+        let scratch = self.dir.path().join("b.scratch");
+        let result = prepare_rebase(&self.worker, &mut batches, &device, &scratch);
+        let requests = batches.requests;
+        (result, requests)
+    }
+
+    /// The founder renames the account once per name and pushes, through the client push.
+    fn founder_pushes(&mut self, names: &[&str]) {
+        for name in names {
+            rename(&self.founder.worker, self.founder.account, name);
+        }
+        let a = sealer(
+            self.founder.vault_id(),
+            FOUNDER.device_id,
+            &self.founder.secrets,
+            &self.enrolled.chain_a,
+        );
+        let device = PushDevice {
+            device_id: a.device_id,
+            keys: &a.keys,
+            epoch_key: &a.key,
+            tag_secret: &a.secret,
+            chain: a.chain,
+        };
+        let mut batches = Batches {
+            log: &mut self.log,
+            worker: &self.founder.worker,
+            plan: HONEST,
+            requests: Vec::new(),
+        };
+        push_pending(
+            &self.founder.worker,
+            &mut batches,
+            &device,
+            &self.founder.witness,
+        )
+        .unwrap();
+    }
+
+    /// B's first rename is accepted with its answer lost, a second is recorded, the retry
+    /// confirms the first, and the second is refused on the old base.
+    fn behind_its_own_command() -> (Self, Uuid, Uuid) {
+        let mut b = Self::new();
+        let first = b.rename("B");
+        let (result, _) = b.push(Plan {
+            lose_answer: true,
+            ..HONEST
+        });
+        assert_eq!(result, Err(PushError::Log(LogError::ResponseLost)));
+        let second = b.rename("C");
+        let (result, _) = b.push(HONEST);
+        assert!(result.is_ok(), "{result:?}");
+        let (result, _) = b.push(HONEST);
+        assert_eq!(
+            result,
+            Err(PushError::Log(LogError::HeadMismatch { head_seq: 1 }))
+        );
+        assert_eq!(b.states(), [(second, "Approved".to_owned())]);
+        (b, first, second)
+    }
+}
+
+/// Copies of the two files a prepared rebase produced, opened to read what is in them. This is
+/// not the swap, and nothing about the live vault follows from it.
+fn rebuilt(inputs: &SwapInputs, dek: &Dek) -> (tempfile::TempDir, DbWorker) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("b.vault");
+    let base = base_image_path(&path);
+    std::fs::create_dir_all(base.parent().unwrap()).unwrap();
+    std::fs::copy(&inputs.scratch_path, &path).unwrap();
+    std::fs::copy(&inputs.new_base_path, &base).unwrap();
+    let worker = DbWorker::open_with_raw_key(&path, copy_dek(dek)).unwrap();
+    (dir, worker)
+}
+
+/// The command recorded after a push was sealed builds on this device's own earlier command,
+/// which the push already confirmed and removed. That one is not another device's change.
+#[test]
+fn a_command_behind_its_own_confirmed_one_is_replayed_and_not_queued() {
+    let (mut b, first, second) = Offline::behind_its_own_command();
+    let saved = outbox_row(&b.worker, second).unwrap().1.unwrap();
+    let live = vault_files(&b.worker);
+
+    let (result, requests) = b.rebase(HONEST);
+    let prepared = result.unwrap().unwrap();
+
+    let [probe] = requests.as_slice() else {
+        panic!("one probe, got {}", requests.len());
+    };
+    assert_eq!(probe.base_seq, 0);
+    assert!(probe.envelopes == [saved], "the probe sealed again");
+    let replayed: Vec<Uuid> = prepared
+        .executed
+        .replayed
+        .iter()
+        .map(|command| command.command_id)
+        .collect();
+    assert_eq!(replayed, [second]);
+    assert_eq!(prepared.executed.plan.queued().count(), 0);
+    assert_eq!(
+        (prepared.inputs.old_base_seq, prepared.inputs.head_seq),
+        (0, 1)
+    );
+
+    // Nothing is installed or settled.
+    assert!(vault_files(&b.worker) == live, "the live vault changed");
+    assert_eq!(b.states(), [(second, "Approved".to_owned())]);
+    assert_eq!(b.base(), Some((0, "Ready".to_owned())));
+    assert_eq!(b.log.head_seq(), 1);
+    assert_eq!(b.counters(), [2]);
+
+    let (_dir, copy) = rebuilt(&prepared.inputs, &b.dek);
+    assert_eq!(account_name(&copy, b.founder.account), "C");
+    assert_eq!(outbox(&copy), [(second, "Pending".to_owned())]);
+    assert!(queue_rows(&copy).is_empty());
+    assert_eq!(causes(&copy, first).len(), 1);
+    assert_eq!(
+        base_row(&copy).map(|(seq, _, state)| (seq, state)),
+        Some((1, "Ready".to_owned()))
+    );
+}
+
+/// Another device's rename is at the head, whether this one's was already sealed or not.
+#[test]
+fn a_rename_behind_another_devices_is_queued_for_a_choice() {
+    for sealed in [true, false] {
+        let mut b = Offline::new();
+        b.founder_pushes(&["A"]);
+        let from_b = b.rename("B");
+        if sealed {
+            let (result, _) = b.push(HONEST);
+            assert_eq!(
+                result,
+                Err(PushError::Log(LogError::HeadMismatch { head_seq: 1 }))
+            );
+        }
+        let live = vault_files(&b.worker);
+
+        let (result, requests) = b.rebase(HONEST);
+        let prepared = result.unwrap().unwrap();
+
+        assert_eq!(
+            requests.len(),
+            usize::from(sealed),
+            "only a sealed one is probed"
+        );
+        assert!(prepared.executed.replayed.is_empty());
+        let planned: Vec<_> = prepared
+            .executed
+            .plan
+            .queued()
+            .map(|(command, cause, reason)| (command.command_id, cause, reason))
+            .collect();
+        assert_eq!(
+            planned,
+            [(from_b, QueueCause::Touched, QueueReason::Choose)]
+        );
+        assert!(vault_files(&b.worker) == live, "the live vault changed");
+        assert_eq!(b.log.head_seq(), 1);
+
+        let (_dir, copy) = rebuilt(&prepared.inputs, &b.dek);
+        let account = b.founder.account;
+        assert_eq!(account_name(&copy, account), "A");
+        assert!(outbox(&copy).is_empty());
+        let held = queued(&copy);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].0, from_b);
+        assert_renames(&held[0].2, account, "B");
+    }
+}
+
+/// The tail holds this device's own entry, so it is bound there and not probed, and the command
+/// built on it is replayed.
+#[test]
+fn an_accepted_entry_still_in_the_outbox_is_bound_and_the_later_one_replayed() {
+    let mut b = Offline::new();
+    let first = b.rename("B");
+    let (result, _) = b.push(Plan {
+        lose_answer: true,
+        ..HONEST
+    });
+    assert_eq!(result, Err(PushError::Log(LogError::ResponseLost)));
+    let second = b.rename("C");
+
+    let (result, requests) = b.rebase(HONEST);
+    let prepared = result.unwrap().unwrap();
+
+    assert!(requests.is_empty());
+    assert_eq!(prepared.reconciliation.settled.len(), 1);
+    assert_eq!(prepared.executed.plan.queued().count(), 0);
+    let (_dir, copy) = rebuilt(&prepared.inputs, &b.dek);
+    assert_eq!(account_name(&copy, b.founder.account), "C");
+    assert_eq!(
+        outbox(&copy),
+        [(first, "Bound".to_owned()), (second, "Pending".to_owned())]
+    );
+}
+
+#[test]
+fn nothing_past_the_base_prepares_no_rebase() {
+    let mut b = Offline::new();
+    let command_id = b.rename("B");
+
+    let (result, requests) = b.rebase(HONEST);
+    assert!(matches!(result, Ok(None)), "{result:?}");
+    assert!(requests.is_empty());
+    assert_eq!(b.states(), [(command_id, "Pending".to_owned())]);
+    assert!(!b.dir.path().join("b.scratch").exists());
+}
+
+#[test]
+fn a_probe_with_no_answer_makes_no_scratch_vault_and_keeps_the_entry() {
+    let (mut b, _, second) = Offline::behind_its_own_command();
+
+    let (result, requests) = b.rebase(Plan {
+        lose_answer: true,
+        ..HONEST
+    });
+    assert!(
+        matches!(
+            result,
+            Err(PrepareError::Push(PushError::Log(LogError::ResponseLost)))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(requests.len(), 1);
+    assert_eq!(b.states(), [(second, "Approved".to_owned())]);
+    assert!(!b.dir.path().join("b.scratch").exists());
+}
+
+#[test]
+fn a_pulled_envelope_that_does_not_open_is_refused_before_anything_is_applied() {
+    let mut b = Offline::new();
+    b.founder_pushes(&["A"]);
+    let from_b = b.rename("B");
+
+    let (result, requests) = b.rebase(Plan {
+        flip: Some(1),
+        ..HONEST
+    });
+    assert!(
+        matches!(
+            result,
+            Err(PrepareError::Refused {
+                seq: 1,
+                verdict: Verdict::Invalid(_)
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(requests.is_empty());
+    assert_eq!(b.states(), [(from_b, "Pending".to_owned())]);
+    assert!(!b.dir.path().join("b.scratch").exists());
+}
+
+#[test]
+fn a_pulled_log_with_a_hole_is_refused() {
+    let mut b = Offline::new();
+    b.founder_pushes(&["A", "A2"]);
+    let from_b = b.rename("B");
+
+    let (result, _) = b.rebase(Plan {
+        omit: Some(1),
+        ..HONEST
+    });
+    assert!(
+        matches!(
+            result,
+            Err(PrepareError::Rebase(RebaseError::OutOfOrder {
+                expected: 1,
+                got: 2
+            }))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(b.states(), [(from_b, "Pending".to_owned())]);
+    assert_eq!(b.base(), Some((0, "Ready".to_owned())));
+}
+
+/// What the log holds under a confirmed command's id must be what this device recorded.
+#[test]
+fn an_own_envelope_that_differs_from_the_operation_log_is_refused() {
+    let (mut b, first, second) = Offline::behind_its_own_command();
+    let conn = b.worker.read_connection().unwrap();
+    conn.execute_batch("DROP TRIGGER operation_log_no_update;")
+        .unwrap();
+    conn.execute(
+        "UPDATE operation_log SET write_set_hash = zeroblob(32) WHERE command_id = ?1",
+        [first],
+    )
+    .unwrap();
+    drop(conn);
+
+    let (result, _) = b.rebase(HONEST);
+    assert!(
+        matches!(
+            result,
+            Err(PrepareError::OwnCommandDiffers { command_id, seq: 1 }) if command_id == first
+        ),
+        "{result:?}"
+    );
+    assert_eq!(b.states(), [(second, "Approved".to_owned())]);
+    assert!(!b.dir.path().join("b.scratch").exists());
+}
+
+impl Offline {
+    /// Go on in [`rebuilt`] copies of a prepared rebase. This is not the swap.
+    fn continue_on_copies(&mut self, inputs: &SwapInputs) {
+        let (dir, worker) = rebuilt(inputs, &self.dek);
+        self.worker = worker;
+        self.dir = dir;
+    }
+
+    /// The founder renames the account and its envelope is appended at the head, stating a schema
+    /// version `ahead` of the founder's. The founder's own vault does not pull, so its client
+    /// push cannot be used here.
+    fn founder_appends(&mut self, name: &str, ahead: u32) {
+        rename(&self.founder.worker, self.founder.account, name);
+        let local = only_local(&self.founder.worker);
+        let schema = u32::try_from(self.founder.worker.schema_version()).unwrap() + ahead;
+        let head = self.log.head_seq();
+        let approved = sealer(
+            self.founder.vault_id(),
+            FOUNDER.device_id,
+            &self.founder.secrets,
+            &self.enrolled.chain_a,
+        )
+        .approve_for_schema(&local, head, schema);
+        self.log.push(head, &approved).unwrap();
+    }
+}
+
+/// A command still waiting for a choice has no memo, so only this check keeps a log that holds it
+/// from applying it. An honest log does not: this one is made to.
+#[test]
+fn a_log_holding_a_waiting_command_is_refused_and_the_choice_stays() {
+    for same_id in [true, false] {
+        let mut b = Offline::new();
+        b.founder_pushes(&["A"]);
+        let from_b = b.rename("B");
+        let mut waiting = only_local(&b.worker);
+        let (result, _) = b.rebase(HONEST);
+        let prepared = result.unwrap().unwrap();
+        b.continue_on_copies(&prepared.inputs);
+        let held = queue_rows(&b.worker);
+        assert_eq!(held.len(), 1);
+
+        let other = b.rename("D");
+        if same_id {
+            // Only the command id matches the waiting command.
+            let key = Uuid::new_v4().to_string();
+            assert_ne!(key, waiting.meta.idempotency_key);
+            waiting.meta.idempotency_key = key;
+        } else {
+            // Another command id under the waiting command's idempotency key.
+            waiting.meta.command_id = Uuid::now_v7();
+        }
+        let approved = b.sealer().approve(&b.worker, &waiting, 1);
+        assert_eq!(b.log.push(1, &approved), Ok(2));
+
+        let (result, requests) = b.rebase(HONEST);
+        assert!(
+            matches!(
+                result,
+                Err(PrepareError::WaitingCommandInTail { command_id, seq: 2 })
+                    if command_id == from_b
+            ),
+            "{result:?}"
+        );
+        assert!(requests.is_empty());
+        assert_eq!(queue_rows(&b.worker), held);
+        assert_eq!(account_name(&b.worker, b.founder.account), "D");
+        assert_eq!(b.states(), [(other, "Pending".to_owned())]);
+        assert!(!b.dir.path().join("b.scratch").exists());
+    }
+}
+
+/// The rebuilt vault keeps the binding until confirmation. Its base keeps the accepted
+/// operation, but not the binding, even when restored outside the preparation driver.
+#[test]
+fn a_second_rebase_does_not_restore_a_confirmed_row() {
+    let mut b = Offline::new();
+    let first = b.rename("B");
+    let (result, _) = b.push(Plan {
+        lose_answer: true,
+        ..HONEST
+    });
+    assert_eq!(result, Err(PushError::Log(LogError::ResponseLost)));
+    let second = b.rename("C");
+    let (result, _) = b.rebase(HONEST);
+    let prepared = result.unwrap().unwrap();
+    b.continue_on_copies(&prepared.inputs);
+    assert_eq!(
+        b.states(),
+        [(first, "Bound".to_owned()), (second, "Pending".to_owned())]
+    );
+
+    let (result, _) = b.push(HONEST);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(b.states(), [(second, "Pending".to_owned())]);
+    assert_eq!(b.base(), Some((1, "Ready".to_owned())));
+    {
+        let path = b.dir.path().join("direct-rollback.db");
+        let scratch = b.worker.rollback_to(1, &path).unwrap();
+        assert!(outbox(scratch.worker()).is_empty());
+        assert_eq!(account_name(scratch.worker(), b.founder.account), "B");
+    }
+    b.founder_appends("A", 0);
+
+    let (result, _) = b.rebase(HONEST);
+    let prepared = result.unwrap().unwrap();
+    let (_dir, copy) = rebuilt(&prepared.inputs, &b.dek);
+    assert!(outbox(&copy).is_empty(), "{first} came back");
+    let held = queued(&copy);
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].0, second);
+}
+
+/// Only this device's own envelope is let through: the other device's, after it, still queues the
+/// later rename of the same account.
+#[test]
+fn another_devices_rename_after_an_own_one_still_queues_the_later_rename() {
+    let (mut b, _, second) = Offline::behind_its_own_command();
+    b.founder_appends("A", 0);
+
+    let (result, _) = b.rebase(HONEST);
+    let prepared = result.unwrap().unwrap();
+
+    assert!(prepared.executed.replayed.is_empty());
+    let (_dir, copy) = rebuilt(&prepared.inputs, &b.dek);
+    let account = b.founder.account;
+    assert_eq!(account_name(&copy, account), "A");
+    assert!(outbox(&copy).is_empty());
+    let held = queued(&copy);
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].0, second);
+    assert_renames(&held[0].2, account, "C");
+}
+
+/// A service no call may reach.
+struct NoService;
+
+impl ClientLog for NoService {
+    fn push_batch_max(&self) -> usize {
+        0
+    }
+
+    fn push(&mut self, _: u64, _: &[UploadApproved]) -> Result<Vec<Accepted>, LogError> {
+        panic!("a push reached the service")
+    }
+
+    fn pull(&mut self, _: u64) -> Result<Vec<PulledEntry>, LogError> {
+        panic!("a pull reached the service")
+    }
+}
+
+#[test]
+fn a_device_of_another_vault_reaches_no_service() {
+    let b = Offline::new();
+    let command_id = b.rename("B");
+    let other = Founder::armed();
+    let other_enrolled = enroll(&other);
+    let stranger = sealer(
+        other.vault_id(),
+        SECOND_DEVICE_ID,
+        &other_enrolled.enrollment.secrets,
+        &other_enrolled.chain_b,
+    );
+    let device = PushDevice {
+        device_id: stranger.device_id,
+        keys: &stranger.keys,
+        epoch_key: &stranger.key,
+        tag_secret: &stranger.secret,
+        chain: stranger.chain,
+    };
+    let scratch = b.dir.path().join("b.scratch");
+
+    let result = prepare_rebase(&b.worker, &mut NoService, &device, &scratch);
+
+    assert!(
+        matches!(result, Err(PrepareError::OtherVault)),
+        "{result:?}"
+    );
+    assert_eq!(b.states(), [(command_id, "Pending".to_owned())]);
+    assert!(!scratch.exists());
+}
+
+#[test]
+fn a_pulled_envelope_of_another_schema_version_is_refused_before_a_probe() {
+    let mut b = Offline::new();
+    b.founder_appends("A", 1);
+    let from_b = b.rename("B");
+    let (result, _) = b.push(HONEST);
+    assert_eq!(
+        result,
+        Err(PushError::Log(LogError::HeadMismatch { head_seq: 1 }))
+    );
+
+    let (result, requests) = b.rebase(HONEST);
+    assert!(
+        matches!(result, Err(PrepareError::Push(PushError::VersionMismatch))),
+        "{result:?}"
+    );
+    assert!(requests.is_empty());
+    assert_eq!(b.states(), [(from_b, "Approved".to_owned())]);
+    assert!(!b.dir.path().join("b.scratch").exists());
+}
+
+/// The envelope binds no artifact, and its command still names one.
+#[test]
+fn a_pulled_command_that_names_an_artifact_is_refused() {
+    let mut b = Offline::new();
+    b.founder
+        .worker
+        .import_attachment(b"synthetic", Some("text/plain"), Some("note.txt"))
+        .unwrap();
+    let local = only_local(&b.founder.worker);
+    let approved = sealer(
+        b.founder.vault_id(),
+        FOUNDER.device_id,
+        &b.founder.secrets,
+        &b.enrolled.chain_a,
+    )
+    .approve(&b.founder.worker, &local, 0);
+    assert_eq!(b.log.push(0, &approved), Ok(1));
+    let from_b = b.rename("B");
+
+    let (result, requests) = b.rebase(HONEST);
+    assert!(
+        matches!(result, Err(PrepareError::Push(PushError::Unsupported))),
+        "{result:?}"
+    );
+    assert!(requests.is_empty());
+    assert_eq!(b.states(), [(from_b, "Pending".to_owned())]);
+    assert!(!b.dir.path().join("b.scratch").exists());
 }

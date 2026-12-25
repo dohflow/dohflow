@@ -112,6 +112,7 @@ pub mod sync_live_closure;
 pub mod sync_materialize;
 pub mod sync_produce;
 pub mod sync_push;
+pub mod sync_rebase;
 pub mod sync_receive;
 pub mod sync_references;
 pub mod sync_register;

@@ -6,10 +6,10 @@
 //! sends a run as one push sealed on one base. It has no desktop caller. Not covered yet, each
 //! refused or kept rather than guessed at: more unsealed commands than one push may carry, a
 //! command recorded after older ones were sealed (it is not added to their push; once they are
-//! confirmed it is behind the log head, and sealing it there needs the `HeadMismatch` rebase), a
-//! command that references class-1b artifacts, a command recorded or sealed under another engine
-//! or schema version (C.4 re-seals it after an update; this refuses it), that rebase, paged pulls,
-//! voids and epoch records, and the probe for an `Approved` entry the log refuses.
+//! confirmed it is behind the log head, and [`crate::sync_rebase`] prepares the rebase that
+//! follows, which is not installed), a command that references class-1b artifacts, a command
+//! recorded or sealed under another engine or schema version (C.4 re-seals it after an update;
+//! this refuses it), paged pulls, voids and epoch records.
 
 use platform_traits::{CounterContext, RollbackWitness};
 use rusqlite::params;
@@ -355,7 +355,7 @@ fn send<L: LogService>(
 
 /// Refuse a command that another engine or schema version recorded or sealed (C.13): every
 /// replica of that version would stop at its position.
-fn same_version(worker: &DbWorker, engine: &str, schema: i64) -> Result<(), PushError> {
+pub(crate) fn same_version(worker: &DbWorker, engine: &str, schema: i64) -> Result<(), PushError> {
     if engine == crate::ENGINE_VERSION && schema == worker.schema_version() {
         Ok(())
     } else {
@@ -363,7 +363,7 @@ fn same_version(worker: &DbWorker, engine: &str, schema: i64) -> Result<(), Push
     }
 }
 
-fn ready_base(worker: &DbWorker) -> Result<u64, PushError> {
+pub(crate) fn ready_base(worker: &DbWorker) -> Result<u64, PushError> {
     let row = worker.write_sync_state(|tx| read_base_row(tx).map_err(PushError::from))?;
     match row {
         Some((seq, _, SyncBaseState::Ready)) => {
@@ -373,7 +373,7 @@ fn ready_base(worker: &DbWorker) -> Result<u64, PushError> {
     }
 }
 
-fn tag_of(device: &PushDevice<'_>, key: &IdempotencyKey) -> IdempotencyKeyTag {
+pub(crate) fn tag_of(device: &PushDevice<'_>, key: &IdempotencyKey) -> IdempotencyKeyTag {
     IdempotencyKeyTag::from_derived(idempotency_key_tag(
         &idempotency_tag_key(device.tag_secret, device.epoch_key.vault_id()),
         key.as_bytes(),
@@ -381,7 +381,10 @@ fn tag_of(device: &PushDevice<'_>, key: &IdempotencyKey) -> IdempotencyKeyTag {
 }
 
 /// [`same_version`] for what the operation log recorded of each command.
-fn same_recorded_versions(worker: &DbWorker, pending: &[&LocalCommand]) -> Result<(), PushError> {
+pub(crate) fn same_recorded_versions(
+    worker: &DbWorker,
+    pending: &[&LocalCommand],
+) -> Result<(), PushError> {
     let conn = worker.read_connection()?;
     for command in pending {
         let (engine, schema): (String, i64) = conn
@@ -412,8 +415,8 @@ fn seal_pending<W: RollbackWitness>(
     }
     let schema_version =
         u32::try_from(worker.schema_version()).map_err(|_| PushError::Unsealable)?;
-    // Whatever can be refused without a counter is settled, for every command, before the first
-    // reservation.
+    // Every command's vault, schema, envelope, tag and commitment refusal is settled before the
+    // first reservation. The sealer's own header and membership checks come after it.
     let mut prepared = Vec::with_capacity(pending.len());
     for command in pending {
         let plaintext = command_envelope(
