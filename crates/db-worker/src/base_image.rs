@@ -43,8 +43,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use vault_crypto::Dek;
 
-use crate::rekey::{self, BlobRename, RewrapError};
-use crate::{attachments, DbError, DbWorker, KeyMaterial, WorkerState};
+use crate::{DbError, DbWorker, KeyMaterial, WorkerState};
 
 /// The tables whose rows are credentials: emptied from every base image at capture. This is the
 /// set the CLASS-0 manifest marks `secret_bearing = "true"`; `tests/table_classes.rs` fails if
@@ -363,9 +362,6 @@ pub struct RekeyedImage {
     pub file: &'static str,
     /// `Some` hash of the re-encrypted copy; `None` when the image is removed instead.
     pub new_sha256: Option<[u8; 32]>,
-    /// The old and new names of every blob the re-encrypted copy's rows name, which the caller
-    /// links with the vault's own. Empty when the image is removed.
-    pub renames: Vec<BlobRename>,
 }
 
 /// A refusal that is about the images, not about a command: it is an I/O-shaped error so it stays
@@ -828,16 +824,13 @@ impl DbWorker {
 
     /// Re-encrypt the Sync images under `new_dek` for a key rotation, beside the live ones (ADR
     /// 0083 Addendum C). Each existing image becomes `<image>.rekey-new`, written and verified
-    /// under the new key, its attachment rows, staged mappings and staging rows moved to the new
-    /// key like the vault's; the live image is only read. An image that cannot be re-encrypted (it
-    /// is damaged, or not under the current key), or that holds a row which cannot be moved, is
-    /// reported for removal instead, so a rotation after a suspected compromise never waits on a
-    /// bad image. When `base.db` is re-encrypted and the recorded base is the one on disk, the new
-    /// digest is written into `new_db` (the rekeyed copy of the vault) in the same step; a base
-    /// that was already lost stays lost.
+    /// under the new key; the live image is only read. An image that cannot be re-encrypted (it is
+    /// damaged, or not under the current key) is reported for removal instead, so a rotation after
+    /// a suspected compromise never waits on a bad image. When `base.db` is re-encrypted and the
+    /// recorded base is the one on disk, the new digest is written into `new_db` (the rekeyed copy
+    /// of the vault) in the same step; a base that was already lost stays lost.
     ///
-    /// The caller journals the result, links the blobs under their new names and swaps the files
-    /// at commit.
+    /// The caller journals the result and swaps the files at commit.
     ///
     /// # Errors
     /// [`DbError::KeyUnavailable`] in passphrase mode, [`DbError::Io`] (invalid data) if a
@@ -939,34 +932,18 @@ impl DbWorker {
             }
             #[cfg(test)]
             observe::at("rekey-images-exporting");
-            // Only an image that cannot be READ under the current key, or that holds a row which
-            // cannot be moved to the new one, is dropped; a failure while writing the copy is the
-            // rotation's to report, never a reason to lose an image.
-            let mut renames = Vec::new();
+            // Only an image that cannot be READ under the current key is dropped (it is damaged,
+            // or not this vault's); a failure while writing the copy is the rotation's to report,
+            // never a reason to lose an image.
             let rekeyed = if image_readable(&live, old_dek) {
                 export_image(&live, old_dek, new_dek, &dest)?;
-                let blobs = attachments::blobs_dir(&self.path);
-                match rekey::rewrap_attachments(&dest, old_dek, new_dek, &blobs) {
-                    Ok(moved) => {
-                        rekey::verify_image_rows(&dest, new_dek)?;
-                        seal_rekeyed_image(&dest)?;
-                        renames = moved;
-                        // Taken after the rewrite: the journal and the vault record these bytes.
-                        Some(sha256_file(&dest)?)
-                    }
-                    Err(RewrapError::Row(_)) => {
-                        remove_image_files(&dest)?;
-                        None
-                    }
-                    Err(RewrapError::Other(error)) => return Err(error),
-                }
+                Some(sha256_file(&dest)?)
             } else {
                 None
             };
             images.push(RekeyedImage {
                 file,
                 new_sha256: rekeyed,
-                renames,
             });
         }
         if let Some(base) = images.iter().find(|i| i.file == BASE_IMAGE_FILE) {
@@ -1067,11 +1044,6 @@ fn export_image(live: &Path, old_dek: &Dek, new_dek: &Dek, dest: &Path) -> Resul
             "a rekeyed image failed integrity_check".to_owned(),
         ));
     }
-    seal_rekeyed_image(dest)
-}
-
-/// A rekeyed image is one closed file: no side file beside it, and synced.
-fn seal_rekeyed_image(dest: &Path) -> Result<(), DbError> {
     for suffix in SIDE_SUFFIXES {
         if with_suffix(dest, suffix).exists() {
             return Err(image_error(format!(

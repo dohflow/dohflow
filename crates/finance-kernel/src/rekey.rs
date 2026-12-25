@@ -677,7 +677,7 @@ fn prepare_inner(
     drop(new_kek);
 
     let user_version = kernel.worker.user_version()?;
-    let mut renames = kernel
+    let renames = kernel
         .worker
         .prepare_rekeyed_copy(&new_dek, &paths.new_db)?
         .into_iter()
@@ -688,31 +688,16 @@ fn prepare_inner(
         .collect::<Vec<_>>();
     crash(stop, CrashPoint::Copied)?;
     // The Sync images are re-encrypted under the new key in the same prepare, and the rekeyed
-    // copy of the vault records the new base digest (bxsbz.3). A blob only an image names is
-    // renamed with the vault's own (bxsbz.7).
-    let mut images = Vec::new();
-    for RekeyedImage {
-        file,
-        new_sha256,
-        renames: moved,
-    } in kernel
+    // copy of the vault records the new base digest (bxsbz.3).
+    let images = kernel
         .worker
         .prepare_rekeyed_images_held(&new_dek, &paths.new_db, hold)?
-    {
-        for r in moved {
-            let rename = Rename {
-                old: r.old,
-                new: r.new,
-            };
-            if !renames.contains(&rename) {
-                renames.push(rename);
-            }
-        }
-        images.push(ImageRecord {
+        .into_iter()
+        .map(|RekeyedImage { file, new_sha256 }| ImageRecord {
             file: file.to_owned(),
             new_sha256: new_sha256.map(|digest| format!("{}", HexDigest(&digest))),
-        });
-    }
+        })
+        .collect::<Vec<_>>();
     crash(stop, CrashPoint::ImagesRekeyed)?;
 
     let mut journal = Journal {
