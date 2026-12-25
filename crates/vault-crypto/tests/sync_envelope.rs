@@ -535,51 +535,33 @@ fn flipping_any_single_byte_of_a_sealed_envelope_stops_it_opening() {
 // ---- the only-implementation guard --------------------------------------------------------
 
 /// Every `impl ... EnvelopeOpener for ...` in the workspace must be the receiver path in
-/// `vault-crypto`, or a marked test double under a `tests/` directory. Otherwise "verified by
-/// opening" could mean "handed back the plaintext the producer still held".
+/// `vault-crypto`, or a marked test double in a test root (a `tests` directory beside a
+/// `Cargo.toml`). Otherwise "verified by opening" could mean "handed back the plaintext the
+/// producer still held".
 #[test]
 fn the_receiver_path_is_the_only_production_envelope_opener() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut found = Vec::new();
-    let mut stack = vec![root.join("crates"), root.join("apps")];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if path.is_dir() {
-                if name != "target" && name != "node_modules" && !name.starts_with('.') {
-                    stack.push(path);
-                }
-            } else if name.ends_with(".rs") {
-                let text = std::fs::read_to_string(&path).unwrap_or_default();
-                let lines: Vec<&str> = text.lines().collect();
-                for (i, line) in lines.iter().enumerate() {
-                    let t = line.trim_start();
-                    if t.starts_with("impl") && t.contains("EnvelopeOpener for") {
-                        let preceding = lines[i.saturating_sub(4)..i].join("\n");
-                        found.push((path.clone(), preceding.contains("TEST DOUBLE")));
-                    }
-                }
+    let tree = source_scan::walk(&source_scan::workspace_root());
+    let guarded = tree.guarded_files();
+    assert!(
+        guarded >= source_scan::MIN_GUARDED_FILES,
+        "the guard left only {guarded} files guarded"
+    );
+    let mut found = 0;
+    let mut offenders = Vec::new();
+    for file in &tree.files {
+        for allowed in source_scan::envelope_opener_impls(&file.rel, &tree.test_roots, &file.text) {
+            found += 1;
+            if !allowed {
+                offenders.push(file.shown());
             }
         }
     }
+    assert!(found > 0, "the guard found no implementations at all");
     assert!(
-        !found.is_empty(),
-        "the guard found no implementations at all"
+        offenders.is_empty(),
+        "only the receiver path in vault-crypto (or a marked TEST DOUBLE in a test root) may \
+         implement EnvelopeOpener: {offenders:?}"
     );
-    for (path, marked) in found {
-        let shown = path.to_string_lossy().replace('\\', "/");
-        let is_receiver_path = shown.ends_with("crates/vault-crypto/src/sync_envelope.rs");
-        let is_marked_test_double = shown.contains("/tests/") && marked;
-        assert!(
-            is_receiver_path || is_marked_test_double,
-            "{shown} implements EnvelopeOpener: only the receiver path in vault-crypto \
-             (or a marked TEST DOUBLE under tests/) may"
-        );
-    }
 }
 
 /// The producer-window opener (`ReceiverOpener::for_producer`) judges a device against the last
