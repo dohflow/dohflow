@@ -2,21 +2,25 @@
 //! [`db_worker::sync_loop::step`]s, install what a step rebuilt, and acknowledge the position the
 //! base image reached. No caller yet.
 //!
-//! The caller builds the [`CycleService`] and the [`PushDevice`] for the cycle and supplies the
-//! witness and the permit. There is no clock, thread or network call here, and no stop is stored:
-//! each is worked out again by the next cycle.
+//! The caller supplies the transport, the credential, the [`PushDevice`], the witness and the
+//! permit. There is no clock or thread here, the only network calls are the transport's, and no
+//! stop is stored: each is worked out again by the next cycle.
 //!
-//! The permit is asked at the start, by the step before every push and pull, before the swap
-//! freezes the vault and before the acknowledgement. It is never asked between the freeze and the
-//! installed files, so a swap that has begun finishes, and a refusal given during it is honoured
-//! at the next step.
+//! The permit is asked at the start, before every request (`getInfo` and each page of a pull
+//! included), before the swap freezes the vault and before the acknowledgement. One refusal ends
+//! the cycle as [`Stop::Off`]. It is never asked between the freeze and the installed files, so a
+//! swap that has begun finishes, and a refusal given during it is honoured at the next step.
+
+use std::cell::Cell;
 
 use db_worker::base_image::BaseImageStatus;
 use db_worker::sync_loop::{step, CycleService, Evidence, Step, Stop};
 use db_worker::sync_push::{Confirmed, LogError, PushDevice};
 use platform_traits::RollbackWitness;
+use sync_client::{Credential, Request, Response, Transport, TransportError};
 
 use crate::rebase_swap::CrashPoint;
+use crate::sync_remote::RemoteLog;
 use crate::{Kernel, KernelError, VaultController};
 
 /// The most rebuilds one cycle tries to install. A log that moves faster waits for the next cycle.
@@ -36,6 +40,30 @@ pub struct Synced {
     pub swap_limit_reached: bool,
 }
 
+/// What a test may do to a cycle.
+pub(crate) struct Hooks<'a> {
+    /// Runs once a rebuild is ready, before the permit is asked for its swap.
+    pub before_swap: &'a dyn Fn(&Kernel),
+    /// Stops the swap as a process death would.
+    pub crash: Option<CrashPoint>,
+}
+
+/// The transport behind the permit. A request it refuses is never sent.
+struct Permitted<'a, T> {
+    transport: T,
+    permit: &'a dyn Fn() -> bool,
+}
+
+impl<T: Transport> Transport for Permitted<'_, T> {
+    fn send(&self, request: &Request<'_>) -> Result<Response, TransportError> {
+        if (self.permit)() {
+            self.transport.send(request)
+        } else {
+            Err(TransportError::NoAnswer)
+        }
+    }
+}
+
 impl VaultController {
     /// Run one Sync cycle on the unlocked vault. It ends after a confirmed push, when there is
     /// nothing to send or take in, or at the swap limit. It sends one run of the outbox at most,
@@ -45,27 +73,71 @@ impl VaultController {
     ///
     /// # Errors
     /// The [`Stop`] that ended the cycle. A vault that is not unlocked is [`Stop::LocalFault`].
-    pub fn sync_cycle<S: CycleService, W: RollbackWitness>(
+    pub fn sync_cycle<T: Transport, W: RollbackWitness>(
         &mut self,
-        service: &mut S,
+        transport: T,
+        credential: Credential,
         device: &PushDevice<'_>,
         witness: &W,
         permit: &dyn Fn() -> bool,
     ) -> Result<Synced, Stop> {
-        self.sync_cycle_with(service, device, witness, permit, &|_| {}, None)
+        let hooks = Hooks {
+            before_swap: &|_| {},
+            crash: None,
+        };
+        self.sync_cycle_with(transport, credential, device, witness, permit, hooks)
     }
 
-    /// [`Self::sync_cycle`] with two test hooks: `before_swap` runs once a rebuild is ready and
-    /// before the permit is asked for its swap, and `crash` stops the swap as a process death
-    /// would.
-    pub(crate) fn sync_cycle_with<S: CycleService, W: RollbackWitness>(
+    /// [`Self::sync_cycle`] with test hooks.
+    pub(crate) fn sync_cycle_with<T: Transport, W: RollbackWitness>(
+        &mut self,
+        transport: T,
+        credential: Credential,
+        device: &PushDevice<'_>,
+        witness: &W,
+        permit: &dyn Fn() -> bool,
+        hooks: Hooks<'_>,
+    ) -> Result<Synced, Stop> {
+        // The first refusal holds for the rest of the cycle.
+        let refused = Cell::new(false);
+        let permit = || {
+            let allowed = !refused.get() && permit();
+            refused.set(!allowed);
+            allowed
+        };
+        let kernel = self.kernel().ok_or(Stop::LocalFault)?;
+        if !permit() {
+            return Err(Stop::Off);
+        }
+        // A vault never set up makes no request, `getInfo` included.
+        if matches!(
+            kernel.worker.base_image_status(),
+            Ok(BaseImageStatus::SyncOff)
+        ) {
+            return Err(Stop::NotSetUp);
+        }
+        let transport = Permitted {
+            transport,
+            permit: &permit,
+        };
+        let ended = RemoteLog::connect(transport, credential, device.chain)
+            .map_err(Stop::from)
+            .and_then(|mut service| self.run_cycle(&mut service, device, witness, &permit, hooks));
+        // A request that was not sent reads as unanswered below the gate.
+        if refused.get() {
+            Err(Stop::Off)
+        } else {
+            ended
+        }
+    }
+
+    fn run_cycle<S: CycleService, W: RollbackWitness>(
         &mut self,
         service: &mut S,
         device: &PushDevice<'_>,
         witness: &W,
         permit: &dyn Fn() -> bool,
-        before_swap: &dyn Fn(&Kernel),
-        crash: Option<CrashPoint>,
+        hooks: Hooks<'_>,
     ) -> Result<Synced, Stop> {
         let scratch = db_worker::base_image::rebase_scratch_path(self.path());
         let mut swaps = 0;
@@ -116,12 +188,12 @@ impl VaultController {
                 });
             }
             tries += 1;
-            before_swap(kernel);
+            (hooks.before_swap)(kernel);
             if !permit() {
                 abandon(kernel)?;
                 return Err(Stop::Off);
             }
-            match self.swap_rebased_with(&prepared.inputs, &prepared.captured, crash) {
+            match self.swap_rebased_with(&prepared.inputs, &prepared.captured, hooks.crash) {
                 Ok(()) => swaps += 1,
                 // Something was recorded while the rebuild was made. Nothing changed and the
                 // rebuild's files are gone, so build it again.

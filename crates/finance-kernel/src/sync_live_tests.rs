@@ -29,20 +29,20 @@ use db_worker::sync_bootstrap::{bootstrap_replica, ReplicaSource};
 use db_worker::sync_enable::{enable_sync, EnableOutcome, EnablingDevice};
 use db_worker::sync_genesis;
 use db_worker::sync_genesis_gap::{fetch_genesis, reconcile_genesis_gap_with, GenesisProof};
-use db_worker::sync_loop::{CycleService, ServiceStop, Stop};
-use db_worker::sync_push::{Accepted, LogError, LogService, PulledEntry, PushDevice};
+use db_worker::sync_loop::Stop;
+use db_worker::sync_push::{LogService, PushDevice};
 use db_worker::{ActorType, CommandMeta, DbWorker, WriteCommand};
 use fake_service::{FakeService, Script};
 use platform_mock::{MockSecretStore, MockWitness};
-use serde_json::json;
+use serde_json::{json, Value};
 use snapshot_service::{Credential as GenesisCredential, FakeSnapshotService};
-use sync_client::{Credential, Method};
+use sync_client::{Credential, Method, Request, Response, Transport, TransportError};
 use sync_core::envelope::EnvelopePlaintext;
 use sync_core::membership::{
     verify_chain, Action, MembershipBody, Reason, SignedRecord, VerifiedState, KEM_ID,
     MAX_EPOCH_BODY, SUITE_ID,
 };
-use sync_core::producer::UploadApproved;
+use sync_core::service::parse_push;
 use sync_core::snapshot::TableEntry;
 use sync_core::status::{EngineVersion, SyncStatus};
 use tempfile::TempDir;
@@ -58,7 +58,7 @@ use vault_crypto::{derive_kek, generate_dek, generate_salt, wrap_dek, Profile, V
 
 use crate::rebase_swap::CrashPoint;
 use crate::sync_remote::RemoteLog;
-use crate::sync_session::{Synced, MAX_SWAPS_PER_CYCLE};
+use crate::sync_session::{Hooks, Synced, MAX_SWAPS_PER_CYCLE};
 use crate::{
     Account, AccountFlags, AccountId, CashflowRole, Currency, IssuedAt, Kernel, LedgerAccountId,
     Money, RebaseRecovery, TransactionId, VaultController,
@@ -119,8 +119,13 @@ fn create_account(worker: &DbWorker, name: &str) -> Uuid {
     )
 }
 
+fn credential() -> Credential {
+    Credential::new("synthetic".to_owned())
+}
+
+/// A reader of the fake's log, outside any cycle.
 fn connect<'a>(service: &'a FakeService, chain: &VerifiedState) -> RemoteLog<&'a FakeService> {
-    RemoteLog::connect(service, Credential::new("synthetic".to_owned()), chain).unwrap()
+    RemoteLog::connect(service, credential(), chain).unwrap()
 }
 
 /// One device's sealing material.
@@ -176,19 +181,34 @@ impl Device {
         worker(&self.vault)
     }
 
-    /// One cycle. `scripts` apply to the cycle's own requests: `getInfo` has been answered.
+    fn cycle_over<T: Transport>(
+        &mut self,
+        transport: T,
+        permit: &dyn Fn() -> bool,
+    ) -> Result<Synced, Stop> {
+        self.vault.sync_cycle(
+            transport,
+            credential(),
+            &self.material.device(),
+            &self.witness,
+            permit,
+        )
+    }
+
+    /// One cycle. `scripts` apply to the requests after its `getInfo`.
     fn cycle_with(
         &mut self,
         service: &FakeService,
         scripts: Vec<Script>,
         permit: &dyn Fn() -> bool,
     ) -> Result<Synced, Stop> {
-        let mut log = connect(service, &self.material.chain);
+        if !scripts.is_empty() {
+            service.script(Script::Pass);
+        }
         for script in scripts {
             service.script(script);
         }
-        self.vault
-            .sync_cycle(&mut log, &self.material.device(), &self.witness, permit)
+        self.cycle_over(service, permit)
     }
 
     fn cycle(&mut self, service: &FakeService) -> Result<Synced, Stop> {
@@ -201,14 +221,13 @@ impl Device {
         before_swap: &dyn Fn(&Kernel),
         crash: Option<CrashPoint>,
     ) -> Result<Synced, Stop> {
-        let mut log = connect(service, &self.material.chain);
         self.vault.sync_cycle_with(
-            &mut log,
+            service,
+            credential(),
             &self.material.device(),
             &self.witness,
             &|| true,
-            before_swap,
-            crash,
+            Hooks { before_swap, crash },
         )
     }
 
@@ -495,12 +514,36 @@ impl World {
         self.service.count(Method::Post, "acks")
     }
 
-    /// A renames once per name and sends them all in one cycle.
-    fn a_sends(&mut self, names: &[&str]) {
-        for name in names {
-            self.a.rename(self.checking, name);
-        }
+    /// A renames once per name and sends them all in one cycle. The command ids, in order.
+    fn a_sends(&mut self, names: &[&str]) -> Vec<Uuid> {
+        let sent = names
+            .iter()
+            .map(|name| self.a.rename(self.checking, name))
+            .collect();
         self.a.cycle(&self.service).unwrap();
+        sent
+    }
+
+    /// The command is applied once on each vault and held once by the service.
+    fn assert_once(&self, command_id: Uuid) {
+        let chain = &self.a.material.chain;
+        let in_service = connect(&self.service, chain)
+            .pull(0)
+            .unwrap()
+            .iter()
+            .filter(|entry| {
+                let parsed = parse_push(&entry.envelope, chain.vault_id()).unwrap();
+                parsed.header.object_id == *command_id.as_bytes()
+            })
+            .count();
+        assert_eq!(
+            (
+                self.a.logged(command_id),
+                self.b.logged(command_id),
+                in_service
+            ),
+            (1, 1, 1)
+        );
     }
 
     fn assert_converged(&self) {
@@ -665,23 +708,21 @@ fn e8_a_lost_answer_is_completed_after_a_reopen_and_applied_once() {
         .unwrap_err();
     assert_eq!(stop, Stop::Waiting { retry_after: None });
     assert_eq!(world.service.head_seq(), 1);
+    world.a.reopen();
     world.b.reopen();
 
     let synced = world.b.cycle(&world.service).unwrap();
     assert_eq!(synced.confirmed.len(), 1);
     world.a.cycle(&world.service).unwrap();
     assert_eq!(world.service.head_seq(), 1, "the service holds it once");
-    assert_eq!(
-        (world.a.logged(command_id), world.b.logged(command_id)),
-        (1, 1)
-    );
+    world.assert_once(command_id);
     world.assert_converged();
 }
 
 #[test]
 fn e8_a_reopen_after_the_swap_and_before_the_push_completes() {
     let mut world = World::new();
-    world.a_sends(&["A"]);
+    let from_a = world.a_sends(&["A"])[0];
     let command_id = create_account(world.b.worker(), "From B");
 
     // The refused push, the rebase's pull and its probe; after the swap the push never arrives.
@@ -693,6 +734,7 @@ fn e8_a_reopen_after_the_swap_and_before_the_push_completes() {
     assert_eq!(stop, Stop::Waiting { retry_after: None });
     assert_eq!(world.b.base_seq(), 1, "the swap was installed");
     assert_eq!(world.service.head_seq(), 1);
+    world.a.reopen();
     world.b.reopen();
 
     let synced = world.b.cycle(&world.service).unwrap();
@@ -700,10 +742,8 @@ fn e8_a_reopen_after_the_swap_and_before_the_push_completes() {
     assert!(!pre_rebase_path(&world.b.path()).exists());
     world.a.cycle(&world.service).unwrap();
     assert_eq!(world.service.head_seq(), 2);
-    assert_eq!(
-        (world.a.logged(command_id), world.b.logged(command_id)),
-        (1, 1)
-    );
+    world.assert_once(from_a);
+    world.assert_once(command_id);
     world.assert_converged();
 }
 
@@ -712,16 +752,14 @@ fn e8_a_reopen_after_a_confirmed_push_sends_nothing_again() {
     let mut world = World::new();
     let command_id = create_account(world.b.worker(), "From B");
     world.b.cycle(&world.service).unwrap();
+    world.a.reopen();
     world.b.reopen();
 
     let synced = world.b.cycle(&world.service).unwrap();
     assert!(synced.confirmed.is_empty());
     assert_eq!(world.service.head_seq(), 1);
     world.a.cycle(&world.service).unwrap();
-    assert_eq!(
-        (world.a.logged(command_id), world.b.logged(command_id)),
-        (1, 1)
-    );
+    world.assert_once(command_id);
     world.assert_converged();
 }
 
@@ -797,10 +835,10 @@ fn e10_a_vault_never_set_up_and_a_refused_permit_make_no_call() {
     vault.create(PASSWORD).unwrap();
     create_account(worker(&vault), "Never set up");
     // It has no Sync identity, so another vault's stands in: the cycle must end before using it.
-    let mut log = connect(&world.service, &world.b.material.chain);
     let before = world.service.seen.borrow().len();
     let stop = vault.sync_cycle(
-        &mut log,
+        &world.service,
+        credential(),
         &world.b.material.device(),
         &world.b.witness,
         &|| true,
@@ -819,14 +857,8 @@ fn e10_a_vault_never_set_up_and_a_refused_permit_make_no_call() {
     assert_eq!(count("SELECT count(*) FROM accounts"), 1);
 
     let command_id = create_account(world.b.worker(), "While off");
-    let mut log = connect(&world.service, &world.b.material.chain);
     let before = world.service.seen.borrow().len();
-    let stop = world.b.vault.sync_cycle(
-        &mut log,
-        &world.b.material.device(),
-        &world.b.witness,
-        &|| false,
-    );
+    let stop = world.b.cycle_over(&world.service, &|| false);
     assert_eq!(stop, Err(Stop::Off));
     assert_eq!(world.service.seen.borrow().len(), before);
     assert_eq!(world.b.outbox(), [(command_id, "Pending".to_owned())]);
@@ -846,6 +878,28 @@ fn a_permit_refused_before_the_swap_leaves_the_vault_as_it_was() {
     });
 
     assert_eq!(stop, Err(Stop::Off));
+    assert!(world.b.held() == before, "the live vault changed");
+    assert!(!rebase_scratch_path(&world.b.path()).exists());
+    assert!(!pre_rebase_path(&world.b.path()).exists());
+}
+
+#[test]
+fn a_permit_refused_after_the_first_page_sends_no_second_one() {
+    let mut world = World::new();
+    world.a_sends(&["A1", "A2"]);
+    world.service.page_max.set(1);
+    let before = world.b.held();
+    let pulls = world.service.count(Method::Get, "envelopes");
+    let acks = world.acks();
+    let service = &world.service;
+
+    let stop = world.b.cycle_with(service, Vec::new(), &|| {
+        service.count(Method::Get, "envelopes") == pulls
+    });
+
+    assert_eq!(stop, Err(Stop::Off));
+    assert_eq!(world.service.count(Method::Get, "envelopes"), pulls + 1);
+    assert_eq!(world.acks(), acks);
     assert!(world.b.held() == before, "the live vault changed");
     assert!(!rebase_scratch_path(&world.b.path()).exists());
     assert!(!pre_rebase_path(&world.b.path()).exists());
@@ -893,40 +947,19 @@ fn a_rebuild_left_behind_does_not_stop_the_next_cycle() {
 
 /// A log that gains one envelope after each pull.
 struct Moving<'a> {
-    log: RemoteLog<&'a FakeService>,
     service: &'a FakeService,
-    later: VecDeque<Vec<u8>>,
+    later: RefCell<VecDeque<Vec<u8>>>,
 }
 
-impl LogService for Moving<'_> {
-    fn push_batch_max(&self) -> usize {
-        self.log.push_batch_max()
-    }
-
-    fn push(
-        &mut self,
-        base_seq: u64,
-        approved: &[UploadApproved],
-    ) -> Result<Vec<Accepted>, LogError> {
-        self.log.push(base_seq, approved)
-    }
-
-    fn pull(&mut self, after_seq: u64) -> Result<Vec<PulledEntry>, LogError> {
-        let pulled = self.log.pull(after_seq);
-        if let Some(next) = self.later.pop_front() {
-            self.service.append(next);
+impl Transport for Moving<'_> {
+    fn send(&self, request: &Request<'_>) -> Result<Response, TransportError> {
+        let answer = self.service.send(request);
+        if request.method == Method::Get && request.path.contains("envelopes") {
+            if let Some(next) = self.later.borrow_mut().pop_front() {
+                self.service.append(next);
+            }
         }
-        pulled
-    }
-}
-
-impl CycleService for Moving<'_> {
-    fn ack(&mut self, seq: u64) -> Result<(), LogError> {
-        self.log.ack(seq)
-    }
-
-    fn take_stop(&mut self) -> Option<ServiceStop> {
-        self.log.take_stop()
+        answer
     }
 }
 
@@ -947,22 +980,12 @@ fn a_log_that_keeps_moving_ends_the_cycle_at_the_swap_limit() {
         .collect();
     assert_eq!(later.len(), 5);
     world.service.append(later.pop_front().unwrap());
-    let mut log = Moving {
-        log: connect(&world.service, &world.b.material.chain),
+    let log = Moving {
         service: &world.service,
-        later,
+        later: RefCell::new(later),
     };
 
-    let synced = world
-        .b
-        .vault
-        .sync_cycle(
-            &mut log,
-            &world.b.material.device(),
-            &world.b.witness,
-            &|| true,
-        )
-        .unwrap();
+    let synced = world.b.cycle_over(log, &|| true).unwrap();
 
     assert!(synced.swap_limit_reached);
     assert_eq!(synced.swaps, MAX_SWAPS_PER_CYCLE);
@@ -1002,22 +1025,38 @@ fn e11_a_revoked_or_forbidden_device_stops_by_name_and_changes_nothing() {
 #[test]
 fn e11_suspended_writes_stop_by_name_and_keep_the_command() {
     let mut world = World::new();
+    world.a_sends(&["A"]);
+    world.b.cycle(&world.service).unwrap();
     let command_id = create_account(world.b.worker(), "From B");
-    let refusal = Script::Answer {
+    let refusal = || Script::Answer {
         status: 403,
         retry_after: None,
         body: fake_service::error_body("WritesSuspended", json!({})),
     };
+    let acks = world.acks();
 
     let stop = world
         .b
-        .cycle_with(&world.service, vec![refusal], &|| true)
+        .cycle_with(&world.service, vec![refusal()], &|| true)
         .unwrap_err();
 
     assert_eq!(stop, Stop::WritesSuspended);
-    assert_eq!(world.b.base_seq(), 0);
+    assert_eq!(world.b.base_seq(), 1);
     // The push saved what it sealed before it was refused.
     assert_eq!(world.b.outbox(), [(command_id, "Approved".to_owned())]);
+    assert_eq!(world.acks(), acks);
+
+    // The retry sends the saved bytes, so its refusal writes nothing.
+    let before = world.b.held();
+    let pushes = world.service.count(Method::Post, "envelopes");
+    let stop = world
+        .b
+        .cycle_with(&world.service, vec![refusal()], &|| true)
+        .unwrap_err();
+    assert_eq!(stop, Stop::WritesSuspended);
+    assert_eq!(world.service.count(Method::Post, "envelopes"), pushes + 1);
+    assert!(world.b.held() == before, "the local vault changed");
+    assert_eq!(world.acks(), acks);
     let later = create_account(world.b.worker(), "Later");
     assert_eq!(
         world.b.outbox(),
@@ -1030,8 +1069,50 @@ fn e11_suspended_writes_stop_by_name_and_keep_the_command() {
 
 // ---- E12: a void in the log (conditional on Decision 56) -----------------------------------------
 
+/// The fake only ever sends `voids: []`. With `at_seven`, every page and mismatch also holds a
+/// void at position 7, past the fake's six envelopes. The client reads no member of it.
+struct Voided<'a> {
+    service: &'a FakeService,
+    at_seven: bool,
+}
+
+impl Transport for Voided<'_> {
+    fn send(&self, request: &Request<'_>) -> Result<Response, TransportError> {
+        let mut response = self.service.send(request)?;
+        if !self.at_seven || !request.path.contains("envelopes") {
+            return Ok(response);
+        }
+        let mut body: Value = serde_json::from_slice(&response.body).unwrap();
+        let page = match (request.method, response.status) {
+            (Method::Get, 200) => Some(&mut body),
+            (Method::Post, 409) => body.pointer_mut("/error/details"),
+            _ => None,
+        };
+        if let Some(page) = page {
+            page["head_seq"] = json!("7");
+            page["voids"] = json!([{
+                "position": "7",
+                "void_id": "ab".repeat(32),
+                "record": "AAAA",
+            }]);
+            response.body = body.to_string().into_bytes();
+        }
+        Ok(response)
+    }
+}
+
 #[test]
 fn e12_a_void_in_the_log_stops_every_cycle_and_moves_nothing() {
+    assert_voids_stop_every_cycle(true);
+}
+
+#[test]
+fn e12_control_an_empty_voids_member_is_the_same_stop() {
+    assert_voids_stop_every_cycle(false);
+}
+
+/// A holds 1 to 6 in the log, B has applied 1 to 4, and the log then answers with `voids`.
+fn assert_voids_stop_every_cycle(at_seven: bool) {
     let mut world = World::new();
     world.a_sends(&["A1", "A2", "A3", "A4"]);
     world.b.cycle(&world.service).unwrap();
@@ -1040,17 +1121,20 @@ fn e12_a_void_in_the_log_stops_every_cycle_and_moves_nothing() {
     let before = world.b.held();
     assert_eq!(before.next_to_apply, Some(5));
     let acks = world.acks();
+    let service = &world.service;
+    let log = || Voided { service, at_seven };
 
-    let stop = world.b.cycle(&world.service).unwrap_err();
+    let stop = world.b.cycle_over(log(), &|| true).unwrap_err();
     assert_eq!(stop, Stop::VoidInLog);
     assert!(!stop.is_retryable());
     assert!(world.b.held() == before, "a stop changed the vault");
-    assert_eq!(world.acks(), acks);
+    assert_eq!(world.service.count(Method::Post, "acks"), acks);
 
     world.b.reopen();
-    assert_eq!(world.b.cycle(&world.service), Err(Stop::VoidInLog));
+    assert_eq!(world.b.cycle_over(log(), &|| true), Err(Stop::VoidInLog));
+    assert!(world.b.held() == before, "a stop changed the vault");
     let command_id = create_account(world.b.worker(), "Later");
-    assert_eq!(world.b.cycle(&world.service), Err(Stop::VoidInLog));
+    assert_eq!(world.b.cycle_over(log(), &|| true), Err(Stop::VoidInLog));
     assert_eq!(
         world.b.outbox().iter().map(|r| r.0).collect::<Vec<_>>(),
         [command_id]
@@ -1061,5 +1145,5 @@ fn e12_a_void_in_the_log_stops_every_cycle_and_moves_nothing() {
         Some(5),
         "the cursor never moved"
     );
-    assert_eq!(world.acks(), acks);
+    assert_eq!(world.service.count(Method::Post, "acks"), acks);
 }
