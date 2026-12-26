@@ -2,12 +2,15 @@
 //! freshness rules 4 and 5).
 //!
 //! The vault's own map is judged first, by [`DbWorker::admit_sync`]: a service's answer never
-//! repairs or replaces it. Then, over the answer: every record is put to rule 4, the whole chain is
-//! verified from the genesis, every held record is required at its place and position, and what
-//! follows is appended with the witness raised before the map is returned.
+//! repairs or replaces it. Then, over the answer: every record is put to rule 4 against the held
+//! chain and what extends it, the whole chain is verified from the genesis, every held record is
+//! required at its place and position, and what follows is appended with the witness raised before
+//! the map is returned.
 //!
 //! A fork is returned, not recorded: retaining the two records and halting is the caller's. No
 //! host calls this yet.
+
+use std::collections::HashMap;
 
 use platform_traits::RollbackWitness;
 use sync_core::membership::{
@@ -66,24 +69,97 @@ fn replay(vault_id: [u8; 16], rows: &[EpochMapEntry]) -> Option<VerifiedState> {
         })
 }
 
-/// Rule 4 over every record shown, one at a time, so that an invalid or missing record elsewhere in
-/// the answer does not hide a conflicting one. Unauthenticated bytes are never a fork.
-fn fork_in(held: &VerifiedEpochMap, chain: FetchedChain<'_>) -> Option<ChainError> {
-    let state = held.state();
-    for &record in chain.memberships {
-        let known = id_of(record, MAX_MEMBERSHIP_RECORD_LEN)
-            .is_some_and(|id| state.membership_version_of(&id).is_some());
-        if !known {
-            if let Err(error) = extend(state, &[record], &[]) {
-                if error.halts_sync() {
-                    return Some(error);
-                }
-            }
+/// The served membership records with this id. An id does not cover the signature, so an answer
+/// may hold several under one id.
+fn memberships_named<'a>(chain: FetchedChain<'a>, id: [u8; 32]) -> impl Iterator<Item = &'a [u8]> {
+    chain
+        .memberships
+        .iter()
+        .copied()
+        .filter(move |m| id_of(m, MAX_MEMBERSHIP_RECORD_LEN) == Some(id))
+}
+
+/// The held chain followed as far as the served records extend it, one record at a time: the state
+/// there and the rows that lead to it. A record that does not verify is passed over.
+fn reach(held: &VerifiedEpochMap, chain: FetchedChain<'_>) -> (VerifiedState, Vec<EpochMapEntry>) {
+    let mut followers: HashMap<[u8; 32], Vec<(u64, &[u8], [u8; 32])>> = HashMap::new();
+    for &(position, bytes) in chain.epochs {
+        let Ok(record) = SignedRecord::parse(bytes, MAX_EPOCH_BODY) else {
+            continue;
+        };
+        let Ok(body) = EpochBody::decode(&record.body) else {
+            continue;
+        };
+        if let Some(prev) = body.prev_epoch_id {
+            followers
+                .entry(prev)
+                .or_default()
+                .push((position, bytes, body.membership_head));
         }
     }
 
-    let held_ids: Vec<Option<[u8; 32]>> = held
-        .entries()
+    let mut state = held.state().clone();
+    let mut path = held.entries().to_vec();
+    while let Some(candidates) = state.epoch_head_id().and_then(|tip| followers.remove(&tip)) {
+        let next = candidates.into_iter().find_map(|(position, bytes, head)| {
+            let brought: Vec<Option<&[u8]>> = if state.membership_version_of(&head).is_some() {
+                vec![None]
+            } else {
+                memberships_named(chain, head).map(Some).collect()
+            };
+            brought.into_iter().find_map(|membership| {
+                let next = extend(&state, membership.as_slice(), &[bytes]).ok()?;
+                let row = EpochMapEntry {
+                    ordinal: path.len() as u64 + 1,
+                    position,
+                    epoch_record: bytes.to_vec(),
+                    membership_record: membership.map(<[u8]>::to_vec),
+                };
+                Some((next, row))
+            })
+        });
+        let Some((next, row)) = next else {
+            break;
+        };
+        state = next;
+        path.push(row);
+    }
+    (state, path)
+}
+
+/// Two served membership records for one version, neither of them held. The ones that verify are
+/// accumulated, so that one that does not cannot stand between two that do.
+fn membership_fork(state: &VerifiedState, memberships: &[&[u8]]) -> Option<ChainError> {
+    let mut verified: Vec<&[u8]> = Vec::new();
+    for &record in memberships {
+        let known = id_of(record, MAX_MEMBERSHIP_RECORD_LEN)
+            .is_some_and(|id| state.membership_version_of(&id).is_some());
+        if known {
+            continue;
+        }
+        verified.push(record);
+        match extend(state, &verified, &[]) {
+            Err(error) if error.halts_sync() => return Some(error),
+            // It verified and has no epoch record here: keep it.
+            Err(error) if error.is_retryable() => {}
+            _ => {
+                verified.pop();
+            }
+        }
+    }
+    None
+}
+
+/// Rule 4 over every record shown, against the held chain and the records that extend it, so that
+/// an invalid or missing record elsewhere in the answer does not hide a conflicting one.
+/// Unauthenticated bytes are never a fork.
+fn fork_in(held: &VerifiedEpochMap, chain: FetchedChain<'_>) -> Option<ChainError> {
+    let (state, path) = reach(held, chain);
+    if let Some(fork) = membership_fork(&state, chain.memberships) {
+        return Some(fork);
+    }
+
+    let path_ids: Vec<Option<[u8; 32]>> = path
         .iter()
         .map(|entry| id_of(&entry.epoch_record, MAX_EPOCH_BODY))
         .collect();
@@ -92,10 +168,10 @@ fn fork_in(held: &VerifiedEpochMap, chain: FetchedChain<'_>) -> Option<ChainErro
             continue;
         };
         let id = record.id();
-        if held_ids.contains(&Some(id)) {
+        if path_ids.contains(&Some(id)) {
             continue;
         }
-        if let Err(error) = extend(state, &[], &[bytes]) {
+        if let Err(error) = extend(&state, &[], &[bytes]) {
             if error.halts_sync() {
                 return Some(error);
             }
@@ -109,23 +185,21 @@ fn fork_in(held: &VerifiedEpochMap, chain: FetchedChain<'_>) -> Option<ChainErro
         }
         let Some(at) = body
             .prev_epoch_id
-            .and_then(|prev| held_ids.iter().position(|held| *held == Some(prev)))
+            .and_then(|prev| path_ids.iter().position(|held| *held == Some(prev)))
         else {
             continue;
         };
-        let Some(&Some(accepted)) = held_ids.get(at + 1) else {
+        let Some(&Some(accepted)) = path_ids.get(at + 1) else {
             continue;
         };
-        let Some(&membership) = chain
-            .memberships
-            .iter()
-            .find(|m| id_of(m, MAX_MEMBERSHIP_RECORD_LEN) == Some(body.membership_head))
-        else {
+        let mut brought = memberships_named(chain, body.membership_head).peekable();
+        if brought.peek().is_none() {
+            continue;
+        }
+        let Some(prefix) = replay(*state.vault_id(), &path[..=at]) else {
             continue;
         };
-        let valid_there = replay(*state.vault_id(), &held.entries()[..=at])
-            .is_some_and(|prefix| extend(&prefix, &[membership], &[bytes]).is_ok());
-        if valid_there {
+        if brought.any(|membership| extend(&prefix, &[membership], &[bytes]).is_ok()) {
             return Some(ChainError::EpochEquivocation {
                 accepted,
                 conflicting: id,
@@ -184,8 +258,15 @@ impl DbWorker {
         }
 
         let epochs: Vec<&[u8]> = chain.epochs.iter().map(|&(_, record)| record).collect();
+        // Verification from nothing trusts whoever founded the answer: a conflict it finds counts
+        // only if that is the founder the vault accepted.
+        let rooted = chain
+            .memberships
+            .first()
+            .and_then(|record| id_of(record, MAX_MEMBERSHIP_RECORD_LEN))
+            .is_some_and(|id| held.state().membership_version_of(&id) == Some(1));
         verify_chain(held.state().vault_id(), chain.memberships, &epochs).map_err(|error| {
-            if error.halts_sync() {
+            if error.halts_sync() && rooted {
                 ChainRefreshError::Fork(error)
             } else if error.is_retryable() {
                 ChainRefreshError::Older

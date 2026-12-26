@@ -1256,9 +1256,6 @@ pub fn extend(
 }
 
 fn apply_membership(state: &mut VerifiedState, at: usize, bytes: &[u8]) -> Result<(), ChainError> {
-    if state.steps.len() >= MAX_CHAIN_LEN {
-        return Err(ChainError::TooLong);
-    }
     let record = SignedRecord::parse(bytes, MAX_MEMBERSHIP_BODY).map_err(malformed(at))?;
     let body = MembershipBody::decode(&record.body).map_err(malformed(at))?;
     check_suite(body.suite_id, body.kem_id, at)?;
@@ -1278,6 +1275,10 @@ fn apply_membership(state: &mut VerifiedState, at: usize, bytes: &[u8]) -> Resul
                 ))
             };
         }
+    }
+    // The bound stops appends only: a full chain still judges a conflicting record above.
+    if state.steps.len() >= MAX_CHAIN_LEN {
+        return Err(ChainError::TooLong);
     }
 
     let recomputed = body.fingerprint();
@@ -1499,9 +1500,6 @@ fn conflicting_epoch(
 }
 
 fn apply_epoch(state: &mut VerifiedState, at: usize, bytes: &[u8]) -> Result<(), ChainError> {
-    if state.epochs.len() >= MAX_CHAIN_LEN {
-        return Err(ChainError::TooLong);
-    }
     let record = SignedRecord::parse(bytes, MAX_EPOCH_BODY).map_err(malformed(at))?;
     let body = EpochBody::decode(&record.body).map_err(malformed(at))?;
     check_suite(body.suite_id, body.kem_id, at)?;
@@ -1523,6 +1521,9 @@ fn apply_epoch(state: &mut VerifiedState, at: usize, bytes: &[u8]) -> Result<(),
         } else {
             Err(conflicting_epoch(state, at, &body, &record, accepted, id))
         };
+    }
+    if state.epochs.len() >= MAX_CHAIN_LEN {
+        return Err(ChainError::TooLong);
     }
 
     let head_index = state
