@@ -14,7 +14,7 @@
 //! 96-bit nonce per operation, matching the DEK envelope (ADR 0002).
 
 use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
+use aes_gcm::{Aes256Gcm, Key};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -111,8 +111,8 @@ fn addressing_subkey(dek: &Dek) -> [u8; 32] {
 #[must_use]
 pub fn storage_id(dek: &Dek, plaintext: &[u8]) -> StorageId {
     let mut subkey = addressing_subkey(dek);
-    let mut mac =
-        <Hmac<Sha256> as Mac>::new_from_slice(&subkey).expect("HMAC accepts a key of any length");
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&subkey)
+        .expect("HMAC accepts a key of any length");
     mac.update(plaintext);
     let tag = mac.finalize().into_bytes();
     subkey.zeroize();
@@ -133,11 +133,11 @@ pub fn generate_content_key() -> Result<ContentKey, VaultCryptoError> {
 /// [`VaultCryptoError::Rng`] if the nonce cannot be sampled, or
 /// [`VaultCryptoError::KeyWrap`] if the AEAD encryption fails.
 pub fn encrypt_blob(key: &ContentKey, plaintext: &[u8]) -> Result<EncryptedBlob, VaultCryptoError> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key.expose()));
+    let cipher = Aes256Gcm::new(<&Key<Aes256Gcm>>::from(key.expose()));
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::getrandom(&mut nonce).map_err(|_| VaultCryptoError::Rng)?;
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce), plaintext)
+        .encrypt((&nonce).into(), plaintext)
         .map_err(|_| VaultCryptoError::KeyWrap)?;
     Ok(EncryptedBlob { nonce, ciphertext })
 }
@@ -148,9 +148,9 @@ pub fn encrypt_blob(key: &ContentKey, plaintext: &[u8]) -> Result<EncryptedBlob,
 /// [`VaultCryptoError::KeyUnwrap`] if the AEAD tag does not verify (wrong key or
 /// tampered ciphertext).
 pub fn decrypt_blob(key: &ContentKey, blob: &EncryptedBlob) -> Result<Vec<u8>, VaultCryptoError> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key.expose()));
+    let cipher = Aes256Gcm::new(<&Key<Aes256Gcm>>::from(key.expose()));
     cipher
-        .decrypt(Nonce::from_slice(&blob.nonce), blob.ciphertext.as_ref())
+        .decrypt((&blob.nonce).into(), blob.ciphertext.as_ref())
         .map_err(|_| VaultCryptoError::KeyUnwrap)
 }
 
@@ -162,11 +162,11 @@ pub fn wrap_content_key(
     dek: &Dek,
     key: &ContentKey,
 ) -> Result<WrappedContentKey, VaultCryptoError> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(dek.expose_bytes()));
+    let cipher = Aes256Gcm::new(<&Key<Aes256Gcm>>::from(dek.expose_bytes()));
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::getrandom(&mut nonce).map_err(|_| VaultCryptoError::Rng)?;
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce), key.expose().as_ref())
+        .encrypt((&nonce).into(), key.expose().as_ref())
         .map_err(|_| VaultCryptoError::KeyWrap)?;
     Ok(WrappedContentKey { nonce, ciphertext })
 }
@@ -180,12 +180,9 @@ pub fn unwrap_content_key(
     dek: &Dek,
     wrapped: &WrappedContentKey,
 ) -> Result<ContentKey, VaultCryptoError> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(dek.expose_bytes()));
+    let cipher = Aes256Gcm::new(<&Key<Aes256Gcm>>::from(dek.expose_bytes()));
     let mut plaintext = cipher
-        .decrypt(
-            Nonce::from_slice(&wrapped.nonce),
-            wrapped.ciphertext.as_ref(),
-        )
+        .decrypt((&wrapped.nonce).into(), wrapped.ciphertext.as_ref())
         .map_err(|_| VaultCryptoError::KeyUnwrap)?;
     if plaintext.len() != CONTENT_KEY_LEN {
         plaintext.zeroize();

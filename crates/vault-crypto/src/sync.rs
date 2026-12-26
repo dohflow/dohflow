@@ -30,7 +30,7 @@
 //! rest of this crate (`storage_id` in `attachment.rs`).
 
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 use crate::secret::SecretBytes;
@@ -119,7 +119,7 @@ pub fn idempotency_tag_key(secret: &TagSecret, vault_id: &[u8; 16]) -> SecretByt
 /// caller outside the envelope path must pass a key it has already validated.
 #[must_use]
 pub fn idempotency_key_tag(tag_key: &SecretBytes<32>, canonical_key: &[u8; 16]) -> [u8; 32] {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(tag_key.expose())
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(tag_key.expose())
         .expect("HMAC accepts a key of any length");
     mac.update(&label_bytes(TAG_LABEL));
     mac.update(canonical_key);

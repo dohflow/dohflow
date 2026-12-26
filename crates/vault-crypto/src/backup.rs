@@ -12,7 +12,7 @@
 //! on disk — this crate stays pure (no filesystem).
 
 use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
+use aes_gcm::{Aes256Gcm, Key};
 use hkdf::Hkdf;
 use sha2::Sha256;
 
@@ -58,11 +58,11 @@ pub struct SealedPayload {
 /// [`VaultCryptoError::Rng`] if the nonce cannot be sampled, or
 /// [`VaultCryptoError::KeyWrap`] if the AEAD encryption fails.
 pub fn seal(dek: &Dek, plaintext: &[u8]) -> Result<SealedPayload, VaultCryptoError> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(dek.expose_bytes()));
+    let cipher = Aes256Gcm::new(<&Key<Aes256Gcm>>::from(dek.expose_bytes()));
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::getrandom(&mut nonce).map_err(|_| VaultCryptoError::Rng)?;
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce), plaintext)
+        .encrypt((&nonce).into(), plaintext)
         .map_err(|_| VaultCryptoError::KeyWrap)?;
     Ok(SealedPayload { nonce, ciphertext })
 }
@@ -73,9 +73,9 @@ pub fn seal(dek: &Dek, plaintext: &[u8]) -> Result<SealedPayload, VaultCryptoErr
 /// [`VaultCryptoError::KeyUnwrap`] if the AEAD tag does not verify (wrong DEK ⇐
 /// wrong password, or tampered ciphertext).
 pub fn open(dek: &Dek, sealed: &SealedPayload) -> Result<Vec<u8>, VaultCryptoError> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(dek.expose_bytes()));
+    let cipher = Aes256Gcm::new(<&Key<Aes256Gcm>>::from(dek.expose_bytes()));
     cipher
-        .decrypt(Nonce::from_slice(&sealed.nonce), sealed.ciphertext.as_ref())
+        .decrypt((&sealed.nonce).into(), sealed.ciphertext.as_ref())
         .map_err(|_| VaultCryptoError::KeyUnwrap)
 }
 

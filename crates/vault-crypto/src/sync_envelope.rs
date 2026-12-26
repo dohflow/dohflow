@@ -29,7 +29,7 @@
 //! its payload, a limitation tracked separately.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
+use aes_gcm::{Aes256Gcm, Key};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use sync_core::envelope::ReceiverError;
@@ -167,9 +167,9 @@ pub(crate) fn gcm_encrypt(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, ()> {
-    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(aead.expose()))
+    Aes256Gcm::new(<&Key<Aes256Gcm>>::from(aead.expose()))
         .encrypt(
-            Nonce::from_slice(&gcm_nonce(domain, counter)),
+            (&gcm_nonce(domain, counter)).into(),
             Payload {
                 msg: plaintext,
                 aad,
@@ -186,9 +186,9 @@ pub(crate) fn gcm_decrypt(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, ()> {
-    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(aead.expose()))
+    Aes256Gcm::new(<&Key<Aes256Gcm>>::from(aead.expose()))
         .decrypt(
-            Nonce::from_slice(&gcm_nonce(domain, counter)),
+            (&gcm_nonce(domain, counter)).into(),
             Payload {
                 msg: ciphertext,
                 aad,
