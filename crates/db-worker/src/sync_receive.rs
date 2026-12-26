@@ -77,6 +77,20 @@ pub fn receive_delta(
     refs: &[PayloadRef],
     live: &LiveClosure,
 ) -> Result<Received, ReceiveError> {
+    receive_delta_permitted(worker, transport, key, delta, refs, live, &|| true)
+}
+
+/// [`receive_delta`], asking `permit` before every fetch. A refusal reads as a service that did not
+/// answer.
+pub(crate) fn receive_delta_permitted(
+    worker: &DbWorker,
+    transport: &(impl ArtifactTransport + ?Sized),
+    key: &EpochKey,
+    delta: &BoundManifest,
+    refs: &[PayloadRef],
+    live: &LiveClosure,
+    permit: &dyn Fn() -> bool,
+) -> Result<Received, ReceiveError> {
     // 1. The live-hash rule, before any request.
     for entry in delta.entries() {
         let id = ArtifactId::from_derived(entry.id);
@@ -95,6 +109,9 @@ pub fn receive_delta(
     let mut producer_fault: Option<Mismatch> = None;
     for entry in delta.entries() {
         let id = ArtifactId::from_derived(entry.id);
+        if !permit() {
+            return Err(ReceiveError::NotDeterminable(FetchError::Unavailable));
+        }
         match fetch(transport, key, &id, &entry.ciphertext_sha256) {
             Ok(artifact) => opened.push((id, entry.ciphertext_sha256, artifact)),
             Err(error) => match error.mismatch(id) {

@@ -310,7 +310,7 @@ pub use closure::{
 pub use effects::EffectsReport;
 #[cfg(test)]
 pub(crate) use effects::{effect_of, Class3Effect, CLASS3_APPLY_SITES};
-pub(crate) use execute::command_envelope;
+pub(crate) use execute::{command_envelope, command_envelope_with};
 pub use execute::{Executed, LocalCommand, OutboxEntryState, Replayed};
 #[cfg(test)]
 pub(crate) use overlay::class_three_tables_handled;

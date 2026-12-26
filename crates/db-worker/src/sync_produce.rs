@@ -41,7 +41,7 @@
 
 use core_ledger::AttachmentId;
 use sync_core::artifact::{ArtifactId, ArtifactKind, TransportPlaintext};
-use sync_core::artifact_transport::ArtifactTransport;
+use sync_core::artifact_transport::{ArtifactTransport, TransportError};
 use sync_core::source_batch::{SourceBatch, SourceBatchError};
 use thiserror::Error;
 use vault_crypto::batch_part_storage_id_raw;
@@ -597,6 +597,24 @@ impl DbWorker {
         key: &EpochKey,
         ids: &[ArtifactId],
     ) -> Result<(), ProduceError> {
+        self.reput_closure_permitted(transport, key, ids, &|| true)
+    }
+
+    /// [`Self::reput_closure`], asking `permit` before every call to the service. A refusal reads
+    /// as a service that did not answer.
+    pub(crate) fn reput_closure_permitted(
+        &self,
+        transport: &dyn ArtifactTransport,
+        key: &EpochKey,
+        ids: &[ArtifactId],
+        permit: &dyn Fn() -> bool,
+    ) -> Result<(), ProduceError> {
+        let mut put = |id: &ArtifactId, sealed: &SealedArtifact| {
+            if !permit() {
+                return Err(PublishError::Transport(TransportError::Unavailable));
+            }
+            put_sealed(transport, key, id, sealed)
+        };
         let mut recorded: Vec<(ArtifactId, [u8; 32], [u8; 16], bool)> = Vec::new();
         {
             let conn = self.read_connection()?;
@@ -616,6 +634,9 @@ impl DbWorker {
         let mut missing: Vec<usize> = Vec::new();
         for (page, chunk) in recorded.chunks(STATUS_PAGE).enumerate() {
             let asked: Vec<ArtifactId> = chunk.iter().map(|(id, ..)| *id).collect();
+            if !permit() {
+                return Err(ProduceError::Status);
+            }
             let answers = transport
                 .status(key.vault_id(), key.key_epoch(), &asked)
                 .map_err(|_| ProduceError::Status)?;
@@ -649,10 +670,10 @@ impl DbWorker {
         let mut again: Vec<ProducedArtifact> = Vec::new();
         for (logical_id, (is_attachment, first_missing)) in logical {
             let produced = if is_attachment {
-                self.produce_attachment_artifact(transport, key, &logical_id)
+                self.produce_attachment_with(key, &logical_id, &mut put)
                     .map(|one| vec![one])
             } else {
-                self.produce_batch_artifacts(transport, key, &logical_id)
+                self.produce_batch_with(key, &logical_id, &mut put)
             };
             match produced {
                 Ok(parts) => again.extend(parts),

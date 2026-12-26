@@ -83,7 +83,7 @@ pub fn publish(
 /// # Errors
 /// [`PublishError::Transport`] or [`PublishError::ReceiptMismatch`].
 pub fn put_sealed(
-    transport: &impl ArtifactTransport,
+    transport: &(impl ArtifactTransport + ?Sized),
     key: &EpochKey,
     artifact_id: &ArtifactId,
     sealed: &SealedArtifact,
@@ -152,7 +152,7 @@ impl FetchError {
 /// # Errors
 /// A [`FetchError`].
 pub fn fetch(
-    transport: &impl ArtifactTransport,
+    transport: &(impl ArtifactTransport + ?Sized),
     key: &EpochKey,
     id: &ArtifactId,
     bound_sha256: &[u8; 32],

@@ -931,6 +931,97 @@ impl Scratch<'_> {
         Ok(count)
     }
 
+    /// Carry what was materialized in the live vault for a pulled envelope onto the scratch
+    /// vault (`vault-format.md` C.9): the rows of `batches`, with only `records` of them, or
+    /// with every record and parser run when `records` is `None`. A later envelope of the tail
+    /// may still create a record that no envelope applied so far names, so all of a batch is
+    /// carried only once the whole tail has applied.
+    ///
+    /// A carried id counts as held by the base: the scratch vault has the live row, so
+    /// [`Scratch::overlay_class3`] does not add it a second time.
+    pub(crate) fn carry_received(
+        &mut self,
+        batches: &BTreeSet<[u8; 16]>,
+        records: Option<&[[u8; 16]]>,
+    ) -> Result<(), RebaseError> {
+        let mut wanted: Vec<(&'static str, &'static str, [u8; 16])> = batches
+            .iter()
+            .map(|batch| ("source_batches", "id", *batch))
+            .collect();
+        match records {
+            Some(records) => wanted.extend(
+                records
+                    .iter()
+                    .map(|record| ("source_records", "id", *record)),
+            ),
+            None => {
+                for table in ["parser_runs", "source_records"] {
+                    wanted.extend(
+                        batches
+                            .iter()
+                            .map(|batch| (table, "source_batch_id", *batch)),
+                    );
+                }
+            }
+        }
+        let mut found: Vec<(&'static str, Vec<String>, Vec<Value>)> = Vec::new();
+        {
+            let live = self.live.read_connection()?;
+            for (table, column, id) in wanted {
+                let columns = columns_of(&live, table)?;
+                let mut statement = live.prepare(&format!(
+                    "SELECT * FROM {} WHERE {} = ?1",
+                    quote(table),
+                    quote(column)
+                ))?;
+                let rows = statement
+                    .query_map([id.as_slice()], |r| {
+                        (0..columns.len())
+                            .map(|i| r.get::<_, Value>(i))
+                            .collect::<Result<Vec<_>, _>>()
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                found.extend(rows.into_iter().map(|row| (table, columns.clone(), row)));
+            }
+        }
+        {
+            let guard = self.worker.lock();
+            let tx = guard.conn.unchecked_transaction()?;
+            for (table, columns, row) in &found {
+                let names: Vec<String> = columns.iter().map(|c| quote(c)).collect();
+                let marks: Vec<String> = (1..=columns.len()).map(|i| format!("?{i}")).collect();
+                let updates: Vec<String> = names
+                    .iter()
+                    .map(|name| format!("{name} = excluded.{name}"))
+                    .collect();
+                tx.execute(
+                    &format!(
+                        "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT (id) DO UPDATE SET {}",
+                        quote(table),
+                        names.join(", "),
+                        marks.join(", "),
+                        updates.join(", ")
+                    ),
+                    params_from_iter(row.iter()),
+                )?;
+            }
+            tx.commit()?;
+        }
+        for (_, columns, row) in found {
+            let id = columns.iter().position(|c| c == "id").map(|i| &row[i]);
+            if let Some(Value::Blob(id)) = id {
+                self.base_sources.insert(id.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Have the next apply carry the live vault's attachment staging again: an attachment was
+    /// received since the last time.
+    pub(crate) fn recarry_attachment_staging(&mut self) {
+        self.staging_carried = false;
+    }
+
     /// Carry the live vault's stable class-3 state onto the rebuilt scratch vault, once, after
     /// [`Scratch::rebase_local`]. The whole overlay is one transaction: if any reference does not
     /// hold, nothing is written and the typed [`RebaseError::BlockedLocalState`] names why.

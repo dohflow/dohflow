@@ -106,6 +106,7 @@ pub mod sync_bootstrap_artifacts;
 pub mod sync_chain_refresh;
 pub mod sync_cutover_closure;
 pub mod sync_cutover_source;
+mod sync_delta;
 pub mod sync_enable;
 pub mod sync_epoch_map;
 pub mod sync_genesis;

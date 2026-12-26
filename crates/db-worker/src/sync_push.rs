@@ -3,18 +3,20 @@
 //! counter is reserved at the seal", ADR 0074 Addendum N).
 //!
 //! [`push_pending`] settles the oldest run of outbox entries that share a state and no other, and
-//! sends a run as one push sealed on one base. It has no desktop caller. Not covered yet, each
-//! refused or kept rather than guessed at: more unsealed commands than one push may carry, a
-//! command recorded after older ones were sealed (it is not added to their push; once they are
-//! confirmed it is behind the log head, and [`crate::sync_rebase`] prepares the rebase that
-//! follows, which is not installed), a command that references class-1b artifacts, a command
-//! recorded or sealed under another engine or schema version (C.4 re-seals it after an update;
-//! this refuses it), paged pulls, voids and epoch records.
+//! sends a run as one push sealed on one base. It has no desktop caller. A command that references
+//! class-1b artifacts is sent only by a cycle given an artifact service
+//! ([`crate::sync_loop::step_with`]): every object is published and receipted before the envelope
+//! is sealed. Not covered yet, each refused or kept rather than guessed at: more unsealed commands
+//! than one push may carry, a command recorded after older ones were sealed (it is not added to
+//! their push; once they are confirmed it is behind the log head, and [`crate::sync_rebase`]
+//! prepares the rebase that follows, which is not installed), a command recorded or sealed under
+//! another engine or schema version (C.4 re-seals it after an update; this refuses it), paged
+//! pulls, voids and epoch records.
 
 use platform_traits::{CounterContext, RollbackWitness};
 use rusqlite::params;
 use sync_core::accepted::PushIdentity;
-use sync_core::envelope::{EnvelopePlaintext, IdempotencyKey};
+use sync_core::envelope::{BoundManifest, EnvelopePlaintext, IdempotencyKey};
 use sync_core::header::{
     parse_container, ClearHeader, IdempotencyKeyTag, NonceDomain, ObjectKind, OBJECT_ENVELOPE,
 };
@@ -30,7 +32,8 @@ use vault_crypto::sync_envelope::{
 use vault_crypto::sync_keys::DeviceKeys;
 
 use crate::base_image::{read_base_row, BaseImageError, SyncBaseState};
-use crate::rebase::{command_envelope, LocalCommand, OutboxEntryState};
+use crate::rebase::{command_envelope_with, LocalCommand, OutboxEntryState};
+use crate::sync_delta::{self, ArtifactAccess};
 use crate::sync_live_closure::apply_delta;
 use crate::sync_references::closure_references;
 use crate::sync_register::SqliteRegisterStore;
@@ -137,10 +140,16 @@ pub enum PushError {
     /// Sync has no usable base image to push from.
     #[error("there is no usable base image to push from")]
     NoUsableBase,
-    /// More commands than one push may carry, or a command with artifacts: this push cannot send
-    /// them yet. Nothing was reserved or sent.
+    /// More commands than one push may carry, or a command with artifacts and no artifact
+    /// service: this push cannot send them yet. Nothing was reserved or sent.
     #[error("this outbox cannot be pushed yet")]
     Unsupported,
+    /// The artifact service did not answer. No envelope was sent; a retry puts the same bytes.
+    #[error("the artifact service did not answer")]
+    ArtifactUnavailable,
+    /// An artifact of a command could not be published. No envelope was sent.
+    #[error("an artifact could not be published")]
+    Artifact,
     /// The command was recorded or sealed under another engine or schema version than this
     /// build's. Nothing was reserved or sent.
     #[error("the command is from another version of the app")]
@@ -218,6 +227,17 @@ pub fn push_pending<L: LogService, W: RollbackWitness>(
     device: &PushDevice<'_>,
     witness: &W,
 ) -> Result<Vec<Confirmed>, PushError> {
+    push_run(worker, log, None, device, witness)
+}
+
+/// [`push_pending`], with the artifact service when the cycle has one.
+pub(crate) fn push_run<L: LogService, W: RollbackWitness>(
+    worker: &DbWorker,
+    log: &mut L,
+    artifacts: Option<&ArtifactAccess<'_>>,
+    device: &PushDevice<'_>,
+    witness: &W,
+) -> Result<Vec<Confirmed>, PushError> {
     let local = worker.read_local_commands().map_err(|_| PushError::Vault)?;
     let Some(oldest) = local.first() else {
         return Ok(Vec::new());
@@ -271,6 +291,13 @@ pub fn push_pending<L: LogService, W: RollbackWitness>(
                 )?);
                 command_ids.push(command_id);
             }
+            if let Some(access) = artifacts {
+                let named: Vec<[u8; 32]> = approved
+                    .iter()
+                    .flat_map(|one| one.artifact_manifest().iter().copied())
+                    .collect();
+                sync_delta::restore_missing(worker, access, device.epoch_key, &named)?;
+            }
             send(worker, log, device, &command_ids, &approved, base_seq)
         }
         OutboxEntryState::Pending => {
@@ -279,14 +306,25 @@ pub fn push_pending<L: LogService, W: RollbackWitness>(
                 .take_while(|command| matches!(command.entry, OutboxEntryState::Pending))
                 .collect();
             if pending.len() > log.push_batch_max()
-                || pending
-                    .iter()
-                    .any(|command| !closure_references(&command.cmd).is_empty())
+                || artifacts.is_none()
+                    && pending
+                        .iter()
+                        .any(|command| !closure_references(&command.cmd).is_empty())
             {
                 return Err(PushError::Unsupported);
             }
             same_recorded_versions(worker, &pending)?;
-            let approved = seal_pending(worker, device, witness, &pending, base_seq)?;
+            // Every artifact of the run is published before the first counter is reserved.
+            let deltas = pending
+                .iter()
+                .map(|command| match artifacts {
+                    Some(access) => {
+                        sync_delta::command_delta(worker, access, device.epoch_key, &command.cmd)
+                    }
+                    None => Ok(BoundManifest::empty()),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let approved = seal_pending(worker, device, witness, &pending, deltas, base_seq)?;
             let command_ids: Vec<Uuid> = pending
                 .iter()
                 .map(|command| command.meta.command_id)
@@ -407,6 +445,7 @@ fn seal_pending<W: RollbackWitness>(
     device: &PushDevice<'_>,
     witness: &W,
     pending: &[&LocalCommand],
+    deltas: Vec<BoundManifest>,
     base_seq: u64,
 ) -> Result<Vec<UploadApproved>, PushError> {
     let vault_id = *worker.vault_id()?.as_bytes();
@@ -418,12 +457,15 @@ fn seal_pending<W: RollbackWitness>(
     // Every command's vault, schema, envelope, tag and commitment refusal is settled before the
     // first reservation. The sealer's own header and membership checks come after it.
     let mut prepared = Vec::with_capacity(pending.len());
-    for command in pending {
-        let plaintext = command_envelope(
+    for (command, delta) in pending.iter().zip(deltas) {
+        let manifest = (!delta.is_empty()).then(|| delta.commitment());
+        let binding = (!delta.is_empty()).then(|| delta.binding());
+        let plaintext = command_envelope_with(
             &command.meta,
             command.write_set_hash,
             command.payload.clone(),
             Uuid::from_bytes(device.device_id),
+            delta,
         )
         .ok_or(PushError::Unsealable)?;
         let meta = EnvelopePlaintext::decode(&plaintext)
@@ -437,6 +479,8 @@ fn seal_pending<W: RollbackWitness>(
             tag,
             commitment,
             command.payload_version,
+            manifest,
+            binding,
         ));
     }
 
@@ -456,7 +500,9 @@ fn seal_pending<W: RollbackWitness>(
         fingerprint,
     };
     let mut approved = Vec::with_capacity(prepared.len());
-    for (plaintext, command_id, tag, commitment, payload_schema_version) in prepared {
+    for (plaintext, command_id, tag, commitment, payload_schema_version, manifest, binding) in
+        prepared
+    {
         let reservation = register.reserve(&context)?;
         let header = ClearHeader {
             vault_id,
@@ -464,8 +510,8 @@ fn seal_pending<W: RollbackWitness>(
             object: ObjectKind::Envelope {
                 idempotency_key_tag: tag,
                 immutable_metadata_commitment: commitment,
-                artifact_manifest_commitment: None,
-                artifact_binding_commitment: None,
+                artifact_manifest_commitment: manifest,
+                artifact_binding_commitment: binding,
             },
             object_id: command_id,
             device_id: device.device_id,
@@ -603,7 +649,9 @@ fn confirm<L: LogService>(
             .map_err(sql)?;
         // The transaction that empties the outbox brings the live closure to the accepted head.
         if emptied {
-            apply_delta(tx, device.epoch_key.key_epoch(), &[]).map_err(|_| PushError::Vault)?;
+            let epoch = device.epoch_key.key_epoch();
+            let published = sync_delta::published_since(tx, epoch)?;
+            apply_delta(tx, epoch, &published).map_err(|_| PushError::Vault)?;
         }
         Ok(emptied)
     })?;

@@ -81,13 +81,13 @@ impl<T: Transport> LogService for RemoteLog<T> {
         approved: &[UploadApproved],
     ) -> Result<Vec<Accepted>, LogError> {
         self.stop = None;
-        // The engine refuses a command with artifacts before it seals one, and the client refuses
-        // an envelope whose header commits to a manifest it was not given.
+        // The sidecar is the verified plaintext's own; the client refuses one that is not the
+        // header's. The cycle here has no artifact service, so it seals none itself yet.
         let envelopes: Vec<OutboundEnvelope<'_>> = approved
             .iter()
             .map(|one| OutboundEnvelope {
                 container: one.bytes(),
-                artifact_manifest: &[],
+                artifact_manifest: one.artifact_manifest(),
             })
             .collect();
         match self.client.push(

@@ -372,6 +372,23 @@ pub(crate) fn command_envelope(
     payload: Vec<u8>,
     node: Uuid,
 ) -> Option<Vec<u8>> {
+    command_envelope_with(
+        meta,
+        write_set_hash,
+        payload,
+        node,
+        sync_core::envelope::BoundManifest::empty(),
+    )
+}
+
+/// [`command_envelope`] for a command that names artifacts: `delta_manifest` is what it binds.
+pub(crate) fn command_envelope_with(
+    meta: &CommandMeta,
+    write_set_hash: [u8; 32],
+    payload: Vec<u8>,
+    node: Uuid,
+    delta_manifest: sync_core::envelope::BoundManifest,
+) -> Option<Vec<u8>> {
     let actor_type = match meta.actor_type {
         ActorType::User => 1,
         ActorType::System => 2,
@@ -390,7 +407,7 @@ pub(crate) fn command_envelope(
             device_id: *node.as_bytes(),
         },
         write_set_hash,
-        delta_manifest: sync_core::envelope::BoundManifest::empty(),
+        delta_manifest,
         payload,
     };
     plaintext.encode().ok()

@@ -76,6 +76,7 @@ pub trait EnvelopeOpener {
 #[derive(Clone, PartialEq, Eq)]
 pub struct UploadApproved {
     bytes: Vec<u8>,
+    artifacts: Vec<[u8; 32]>,
     outbox: OutboxEntry,
     push: PushIdentity,
 }
@@ -95,6 +96,13 @@ impl UploadApproved {
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// The ids of the verified plaintext's delta manifest, strictly ascending: the sidecar a push
+    /// sends beside [`Self::bytes`].
+    #[must_use]
+    pub fn artifact_manifest(&self) -> &[[u8; 32]] {
+        &self.artifacts
     }
 
     /// The outbox entry for the verified bytes (their digest is computed from them).
@@ -144,6 +152,7 @@ pub fn verify_before_upload(
     let push = PushIdentity::from_container(&container).map_err(ProducerError::Identity)?;
     Ok(UploadApproved {
         bytes: container_bytes.to_vec(),
+        artifacts: plaintext.delta_manifest.ids(),
         outbox,
         push,
     })
