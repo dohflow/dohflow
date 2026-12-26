@@ -294,6 +294,7 @@ synthetic no-app recovery test before any such public claim.
   door, and that a client MUST run the receiver checks on the exact bytes it uploads), binds the
   receiver-check rule set to `engine_version`, and adds the typed failure
   `AuthenticatedEnvelopeInvalid` to C.11. No wire layout or vector changes.
+- `spec-version = 62` (personal-cfo-d0utf, no schema change; provisional: it settles at merge) binds the receiver-local attachment fields of the base that the genesis-gap arming places to this device's blobs (C.8 "Arming after the export"), and adds the refusal `BlobUnreadable`. A base placed before this change could hold a row that decrypts no file on the device. No wire layout, write-set rule, vector, `engine_version` or schema changes.
 - `spec-version = 61` (personal-cfo-bxsbz.7; provisional, it settles at merge) specifies the rebase
   swap's on-disk surface: the journal and its crash-safe rename sequence, the `sync/rebase-*` working
   files, the `sync/pre-rebase.db` lifecycle, the `Rebasing` record's recovery, and the rule that a
@@ -2312,7 +2313,9 @@ payload this build decodes, and can become an envelope (an `actor_id`, idempoten
 only place a command taken before arming keeps it, because it has no outbox row). It then fetches
 the genesis container (streamed to a file under `max_snapshot_container_bytes`, and equal to the
 recorded digest), opens it with `K_1`, installs it into a throwaway replica and takes that replica's
-base image as the base: **the base is the fetched genesis, whatever the live vault holds.** The gap
+base image as the base: **the base is the fetched genesis, whatever the live vault holds.**
+The replica is built with blobs of its own, so before the base is placed the receiver-local fields of its attachment rows, staging rows and staged mappings (C.9) are bound to this device's blobs. Where the live vault holds the blob (an `attachments` row, a retained `attachment_staging` row or a staged mapping with the same `storage_id`), they take that holder's `wrapped_content_key`, `content_key_nonce`, `content_nonce` and `content_alg`. Where it does not (the attachment was removed in the gap), they keep the replica's and the replica's blob is written into `blobs/` under its `storage_id`. Arming decrypts each such blob first and refuses, writing nothing, if one cannot be read (`BlobUnreadable`). No write set, payload or snapshot carries these fields, so the base's class-1 state is the genesis's either way, and `base_digest` is the digest of the file as placed.
+The gap
 is replayed on a scratch copy of that base, in log order, each command under its recorded ids and
 `issued_at` (the scratch vault carries the live vault's attachment staging first, so a `CreateAttachment`
 of the gap finds its fields, and arming keeps that staging for the producer), and every step is proved: the write-set hash the replay produces is the one the log
