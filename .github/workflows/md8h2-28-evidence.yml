@@ -48,18 +48,21 @@ jobs:
           QUAL_OUT: ${{ runner.temp }}/qual
         run: bash overlay/evidence/md8h2-28/setup.sh
 
-      - name: Generate on S, qualify on P, read back on S
+      - name: Qualify on P, read back on S
         env:
           QUAL_ROOT: ${{ github.workspace }}
           QUAL_OUT: ${{ runner.temp }}/qual
         run: bash overlay/evidence/md8h2-28/qualify.sh
 
-      - name: Keep the logs and synthetic outputs
+      - name: Keep the reports, digests and logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: md8h2-28-qualification
           path: |
-            ${{ runner.temp }}/qual/evidence
-            ${{ runner.temp }}/qual/qualification.tar
-          retention-days: 90
+            ${{ runner.temp }}/qual/SHA256SUMS
+            ${{ runner.temp }}/qual/evidence/*.txt
+            ${{ runner.temp }}/qual/evidence/*.log
+            ${{ runner.temp }}/qual/evidence/*.json
+            ${{ runner.temp }}/qual/evidence/*.sha256
+          retention-days: 7

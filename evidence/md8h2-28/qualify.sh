@@ -41,50 +41,31 @@ for side in capture s p; do
   echo "$amalgamation  $file" > "$E/engine-$side.txt"
 done
 
-# Synthetic baseline, generated on S by the reviewed capture test (its capture.md commands).
+# The frozen corpus is decoded by setup.sh. Its full typed state is not in the fixtures (they drop
+# SQLite's own tables and the schema listing), so S reads it again from the frozen bytes with the
+# reviewed capture_state test. It must then equal the frozen state in everything but the
+# toolchain binding, which describes this runner. capture_corpus is never run.
 cd "$W/src-capture"
 export CARGO_TARGET_DIR=$Q/target-capture
-export V042_CORPUS_DIR=$G/corpus V042_STATE=$G/state.json V042_BINDING=$G/binding.json
+export V042_CORPUS_DIR=$Q/frozen/corpus V042_STATE=$Q/frozen/state.json V042_BINDING=$G/binding.json
 overlay=$(shasum -a 256 < "$G/overlay.txt" | cut -d' ' -f1)
 amalgamation=$(cut -d' ' -f1 "$E/engine-capture.txt")
 grep -F "$amalgamation" docs/architecture/stack.md
 jq -n --arg source "$S" --arg overlay "$overlay" --arg amalgamation "$amalgamation" --rawfile locks "$G/locks.txt" --rawfile features "$G/features.txt" --rawfile toolchain "$G/toolchain.txt" '$ARGS.named' > "$V042_BINDING"
 C=(test --locked --offline -p finance-kernel -p db-worker --test v042_baseline_capture --test v042_baseline_sql -- --ignored --exact)
-cargo "${C[@]}" capture_corpus | tee "$G/capture.log"
-grep -Fx 'test capture_corpus ... ok' "$G/capture.log"
-V042_CORPUS_SHA256=$(shasum -a 256 < "$V042_CORPUS_DIR/corpus.json" | cut -d' ' -f1)
-export V042_CORPUS_SHA256
-cargo "${C[@]}" capture_state | tee "$G/sql.log"
-grep -Fx 'test capture_state ... ok' "$G/sql.log"
+export V042_CORPUS_SHA256=37fcf9a9f98d7b0ac0b4bd81649b08c3db1b89cbefcdf1629ed86ae64d1b0703
+cp "$V042_BINDING" "$E/binding.json"
+cargo "${C[@]}" capture_state | tee "$E/capture_state.log"
+grep -Fx 'test capture_state ... ok' "$E/capture_state.log"
 git diff --exit-code "$S" --
 shasum -a 256 -c "$G/overlay.txt"
-cd "$G"
-shasum -a 256 corpus/corpus.json corpus/vault.db corpus/vault.db.envelope corpus/vault.db-wal corpus/backup-v2.pcfobk corpus/blobs/* *.txt *.json *.log > SHA256SUMS
-shasum -a 256 -c SHA256SUMS
-chmod -R a-w "$G"
-shasum -a 256 < SHA256SUMS | cut -d' ' -f1 > "$E/generated-sums.txt"
-
-# S replays what it just generated, before P sees it.
-cd "$W/src-capture"
-V042_STATE_SHA256=$(shasum -a 256 < "$V042_STATE" | cut -d' ' -f1)
-export V042_STATE_SHA256
-for name in replay_production_paths replay_state replay_refusals; do
-  cargo "${C[@]}" "$name" | tee "$E/$name.log"
-  grep -Fx "test $name ... ok" "$E/$name.log"
-done
-(cd "$G" && shasum -a 256 -c SHA256SUMS)
-
-# Generated S inputs: verify, copy, verify the copy.
-F=$G
-(cd "$F" && shasum -a 256 -c SHA256SUMS)
-cp -R "$F" "$Q/frozen"
-(
-  cd "$Q/frozen"
-  sums=$(shasum -a 256 < SHA256SUMS | cut -d' ' -f1)
-  recorded=$(cat "$E/generated-sums.txt")
-  test "$sums" = "$recorded"
-  shasum -a 256 -c SHA256SUMS
-)
+# Equal to the frozen state.json without its binding, and to the state fixture checked in at P.
+content=$(jq -S 'del(.binding)' "$V042_STATE" | shasum -a 256 | cut -d' ' -f1)
+test "$content" = a19bbe6c5dbdb0521bef6866ceee82a44228b7cae9408f199b830f1393c69f59
+jq -S '.states | with_entries(.value |= {tables: (.tables | with_entries(select(.key | startswith("sqlite_") | not))), user_version: .user_version})' "$V042_STATE" | cmp - "$W/src-p/crates/db-worker/tests/fixtures/sqlcipher-4.14.0-state.json"
+(cd "$Q/frozen" && shasum -a 256 state.json) > "$E/state.sha256"
+(cd "$Q/frozen/corpus" && shasum -a 256 -c "$E/frozen.sha256")
+chmod -R a-w "$Q/frozen"
 
 # Build each side once and record the test executables.
 for side in s p; do
@@ -99,7 +80,7 @@ done
 export V042_FROZEN=$Q/frozen V042_P_DIR=$Q/p V042_S_BASELINE=$E/s-baseline.json
 T=(test --locked --offline -p finance-kernel -p db-worker --test v042_qual --test v042_qual_sql -- --ignored --exact)
 
-# S: format reference from the generated S bytes.
+# S: format reference from the frozen S bytes.
 cd "$W/src-s"
 export CARGO_TARGET_DIR=$Q/target-s
 V042_REPORT=$V042_S_BASELINE cargo "${T[@]}" s_baseline | tee "$E/s_baseline.log"
@@ -144,8 +125,8 @@ grep -Fx 'test s_sql ... ok' "$E/s_sql.log"
 cd "$Q/p"
 find . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 > "$E/p-after.sha256"
 cmp "$E/p.sha256" "$E/p-after.sha256"
-(cd "$F" && shasum -a 256 -c SHA256SUMS)
-(cd "$Q/frozen" && shasum -a 256 -c SHA256SUMS)
+(cd "$Q/frozen/corpus" && shasum -a 256 -c "$E/frozen.sha256")
+(cd "$Q/frozen" && shasum -a 256 -c "$E/state.sha256")
 for side in s p; do
   cd "$W/src-$side"
   git diff --exit-code HEAD --
@@ -154,9 +135,7 @@ for side in s p; do
 done
 
 cd "$Q"
+# Digests of the reports and logs. No database, backup or archive leaves the runner.
 shasum -a 256 evidence/* > SHA256SUMS
 shasum -a 256 -c SHA256SUMS
-test ! -e qualification.tar
-COPYFILE_DISABLE=1 tar -cf qualification.tar SHA256SUMS evidence p generated
-chmod a-w qualification.tar
-shasum -a 256 qualification.tar SHA256SUMS
+cat SHA256SUMS
