@@ -170,6 +170,41 @@ gate --event merge_group --ref "$(ref 30)"; a=$GRC
 gate --event merge_group --ref "$(ref 32)"; b=$GRC
 [ "$a" = 0 ] && [ "$b" = 1 ] && pass "a second entry whose head moved fails while the first passes" || fail "entries: #30=$a #32=$b"
 
+CUT=release-v0.4.2
+cut_gate() { gate --event pull_request --action labeled --pr 40 --base "$CUT" --head "${1-$H1}"; }
+
+case_start "pull_request into the cut: the label plus the newest PASS for the live event head"
+pr 40 "merge-ready" "$H1" "$(marker PASS "$H1")"; cut_gate
+[ "$GRC" = 0 ] && pass "label + matching PASS: pass" || fail "failed: $(cat "$TMP/out")"
+pr 40 "area:ci" "$H1" "$(marker PASS "$H1")"; cut_gate
+[ "$GRC" = 1 ] && pass "no label: fail" || fail "no label passed"
+pr 40 "merge-ready" "$H1"; cut_gate
+[ "$GRC" = 1 ] && pass "no marker: fail" || fail "no marker passed"
+pr 40 "merge-ready" "$H1" "<!-- review-verdict: PASS short -->"; cut_gate
+[ "$GRC" = 1 ] && pass "malformed marker: fail" || fail "malformed marker passed"
+pr 40 "merge-ready" "$H1" "$(marker PASS "$H2")"; cut_gate
+[ "$GRC" = 1 ] && pass "stale marker: fail" || fail "stale marker passed"
+pr 40 "merge-ready" "$H1" "$(marker PASS "$H1")" "$(marker CHANGES_REQUIRED "$H1")"; cut_gate
+[ "$GRC" = 1 ] && pass "later adverse marker: fail" || fail "later adverse marker passed"
+pr 40 "merge-ready" "$H2" "$(marker PASS "$H2")"; cut_gate "$H1"
+[ "$GRC" = 1 ] && pass "live head moved past the event head: fail" || fail "a moved head passed"
+pr 40 "merge-ready" "$H1" "$(marker PASS "$H1")"; cut_gate ""
+[ "$GRC" = 1 ] && pass "no event head: fail" || fail "no event head passed"
+gate --event pull_request --action labeled --pr 999 --base "$CUT" --head "$H1"
+[ "$GRC" = 1 ] && pass "lookup error: fail" || fail "lookup error passed"
+gate --event pull_request --action synchronize --pr 40 --base "$CUT" --head "$H1"
+[ "$GRC" = 1 ] && pass "synchronize: fail" || fail "synchronize passed"
+
+case_start "a pull request now based on the cut gets the cut rules even if the event said main"
+printf '{"labels":[{"name":"merge-ready"}],"headRefOid":"%s","baseRefName":"%s","comments":[]}' "$H1" "$CUT" > "$TMP/prs/41.json"
+gate --event pull_request --pr 41 --base main --head "$H1"
+[ "$GRC" = 1 ] && pass "retargeted, no marker: fail" || fail "retargeted pull request passed on the label alone"
+
+case_start "pull_request into main is still label-only"
+pr 42 "merge-ready" "$H1"
+gate --event pull_request --action labeled --pr 42 --base main --head "$H2"
+[ "$GRC" = 0 ] && pass "main: label alone passes" || fail "main behavior changed: $(cat "$TMP/out")"
+
 case_start "an unknown event, or none, is an error"
 gate --event push --pr 10
 [ "$GRC" = 1 ] && pass "unknown event: fail" || fail "unknown event passed"

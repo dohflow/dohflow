@@ -8,6 +8,7 @@
 # commenter can write a marker, and a pull request can edit this very workflow.
 #
 #   scripts/review-gate.sh --event pull_request --action ACTION --repo OWNER/REPO --pr N
+#                          [--base BRANCH --head SHA]
 #   scripts/review-gate.sh --event merge_group  --repo OWNER/REPO --ref REF
 #
 # pull_request: passes only when the pull request CURRENTLY carries `merge-ready`, and NEVER on a
@@ -15,6 +16,10 @@
 # workflow that removes it uses the Actions token, whose label removal does not trigger this gate
 # again, so reading the label during the push would race the removal and could pass. A reviewer
 # re-applies the label (a `labeled` event) to the exact head they reviewed, and the gate then passes.
+#
+# The release cut `release-v0.4.2` has no merge queue (personal-cfo-md8h2.28), so a pull request
+# whose event base or live base is the cut must also pass the marker check below, and the live head
+# must equal --head, the head this run is for.
 #
 # merge_group: each queue entry runs on its own and is named for its last pull request in the ref
 # `refs/heads/gh-readonly-queue/<base>/pr-<N>-<sha>`; the <sha> there is the entry's BASE, not the
@@ -41,7 +46,8 @@
 
 set -euo pipefail
 
-EVENT="" ACTION="" REPO="${GITHUB_REPOSITORY:-}" PR="" REF=""
+CUT="release-v0.4.2"
+EVENT="" ACTION="" REPO="${GITHUB_REPOSITORY:-}" PR="" REF="" BASE="" EVENT_HEAD=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --event) EVENT="${2:-}"; shift ;;
@@ -49,6 +55,8 @@ while [ $# -gt 0 ]; do
     --repo) REPO="${2:-}"; shift ;;
     --pr) PR="${2:-}"; shift ;;
     --ref) REF="${2:-}"; shift ;;
+    --base) BASE="${2:-}"; shift ;;
+    --head) EVENT_HEAD="${2:-}"; shift ;;
     *) echo "review-gate: unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -59,15 +67,16 @@ ok() { echo "Review gate: PASS — $1"; exit 0; }
 
 [ -n "$REPO" ] || { echo "review-gate: no repository" >&2; exit 2; }
 
-# Sets LABELS (comma-joined), HEAD and MARKERS (one "VERDICT SHA" per line, oldest first) for pull
+# Sets LABELS (comma-joined), HEAD, LIVE_BASE and MARKERS (one "VERDICT SHA" per line, oldest first) for pull
 # request $1, or fails (closed) on any lookup error or malformed marker.
 lookup() {
   local info
-  if ! info="$(gh pr view "$1" --repo "$REPO" --json labels,headRefOid,comments 2>/dev/null)"; then
+  if ! info="$(gh pr view "$1" --repo "$REPO" --json labels,headRefOid,baseRefName,comments 2>/dev/null)"; then
     deny "could not read pull request #$1 (failing closed)"
   fi
   LABELS="$(jq -r '[.labels[].name] | join(",")' <<<"$info" 2>/dev/null)" || deny "unreadable answer for pull request #$1 (failing closed)"
   HEAD="$(jq -r '.headRefOid // empty' <<<"$info" 2>/dev/null)" || deny "unreadable answer for pull request #$1 (failing closed)"
+  LIVE_BASE="$(jq -r '.baseRefName // empty' <<<"$info" 2>/dev/null)" || deny "unreadable answer for pull request #$1 (failing closed)"
   # Every "<!-- review-verdict:" in every comment, oldest comment first, in order within a comment.
   local raw
   raw="$(jq -r '.comments[].body | [match("<!-- review-verdict:(?:(?!-->).)*(?:-->)?"; "g").string] | .[]' <<<"$info" 2>/dev/null)" \
@@ -86,6 +95,19 @@ lookup() {
 
 has_label() { case ",$1," in *,merge-ready,*) return 0 ;; *) return 1 ;; esac; }
 
+# After lookup $1: the newest marker is a PASS for the live head, or deny.
+require_pass_for_head() {
+  local newest verdict reviewed
+  [[ "$HEAD" =~ ^[0-9a-f]{40}$ ]] || deny "pull request #$1 has no readable head (failing closed)"
+  [ -n "$MARKERS" ] || deny "pull request #$1 has no review-verdict marker: the review has to post one (failing closed)"
+  newest="${MARKERS%$'\n'}"
+  newest="${newest##*$'\n'}"
+  verdict="${newest%% *}"
+  reviewed="${newest##* }"
+  [ "$verdict" = PASS ] || deny "the newest review verdict on #$1 is $verdict, not PASS"
+  [ "$reviewed" = "$HEAD" ] || deny "pull request #$1's current head ${HEAD:0:12} is not the head the reviewer passed (${reviewed:0:12})"
+}
+
 case "$EVENT" in
   pull_request)
     [[ "$PR" =~ ^[0-9]+$ ]] || deny "no pull request number (failing closed)"
@@ -94,6 +116,11 @@ case "$EVENT" in
     fi
     lookup "$PR"
     has_label "$LABELS" || deny "pull request #$PR does not carry merge-ready: a reviewer applies it to the exact head they reviewed"
+    if [ "$BASE" = "$CUT" ] || [ "$LIVE_BASE" = "$CUT" ]; then
+      require_pass_for_head "$PR"
+      [ "$HEAD" = "$EVENT_HEAD" ] || deny "pull request #$PR's current head ${HEAD:0:12} is not the head this run is for (failing closed)"
+      ok "pull request #$PR carries merge-ready and its head ${HEAD:0:12} is the newest PASS"
+    fi
     ok "pull request #$PR carries merge-ready"
     ;;
   merge_group)
@@ -102,14 +129,7 @@ case "$EVENT" in
     n="${BASH_REMATCH[1]}"
     lookup "$n"
     has_label "$LABELS" || deny "queued pull request #$n does not carry merge-ready"
-    [[ "$HEAD" =~ ^[0-9a-f]{40}$ ]] || deny "pull request #$n has no readable head (failing closed)"
-    [ -n "$MARKERS" ] || deny "pull request #$n has no review-verdict marker: the review has to post one (failing closed)"
-    newest="${MARKERS%$'\n'}"
-    newest="${newest##*$'\n'}"
-    verdict="${newest%% *}"
-    reviewed="${newest##* }"
-    [ "$verdict" = PASS ] || deny "the newest review verdict on #$n is $verdict, not PASS"
-    [ "$reviewed" = "$HEAD" ] || deny "pull request #$n's current head ${HEAD:0:12} is not the head the reviewer passed (${reviewed:0:12})"
+    require_pass_for_head "$n"
     ok "queued pull request #$n carries merge-ready and its head ${HEAD:0:12} is the newest PASS"
     ;;
   "") echo "review-gate: --event is required" >&2; exit 2 ;;
