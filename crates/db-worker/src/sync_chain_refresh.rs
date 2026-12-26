@@ -12,7 +12,7 @@
 use platform_traits::RollbackWitness;
 use sync_core::membership::{
     extend, verify_chain, ChainError, EpochBody, SignedRecord, VerifiedState, MAX_EPOCH_BODY,
-    MAX_MEMBERSHIP_BODY,
+    MAX_MEMBERSHIP_RECORD_LEN,
 };
 use thiserror::Error;
 
@@ -71,7 +71,7 @@ fn replay(vault_id: [u8; 16], rows: &[EpochMapEntry]) -> Option<VerifiedState> {
 fn fork_in(held: &VerifiedEpochMap, chain: FetchedChain<'_>) -> Option<ChainError> {
     let state = held.state();
     for &record in chain.memberships {
-        let known = id_of(record, MAX_MEMBERSHIP_BODY)
+        let known = id_of(record, MAX_MEMBERSHIP_RECORD_LEN)
             .is_some_and(|id| state.membership_version_of(&id).is_some());
         if !known {
             if let Err(error) = extend(state, &[record], &[]) {
@@ -119,7 +119,7 @@ fn fork_in(held: &VerifiedEpochMap, chain: FetchedChain<'_>) -> Option<ChainErro
         let Some(&membership) = chain
             .memberships
             .iter()
-            .find(|m| id_of(m, MAX_MEMBERSHIP_BODY) == Some(body.membership_head))
+            .find(|m| id_of(m, MAX_MEMBERSHIP_RECORD_LEN) == Some(body.membership_head))
         else {
             continue;
         };
