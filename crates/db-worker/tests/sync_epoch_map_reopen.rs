@@ -1,13 +1,17 @@
 //! The durable epoch map across reopen (personal-cfo-elciw; `vault-format.md` C.6 freshness rule
 //! 5). The vault is real (SQLCipher); the witness is the mock, which outlives the worker.
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use db_worker::sync_chain_refresh::{ChainRefreshError, FetchedChain};
 use db_worker::sync_epoch_map::{EpochMapEntry, EpochMapError, VerifiedEpochMap};
 use db_worker::sync_genesis::{self, GenesisState};
 use db_worker::DbWorker;
 use platform_mock::MockWitness;
 use platform_traits::{CounterContext, RollbackWitness, VerifiedMark, WitnessError};
+use sync_client::{Credential, Request, Response, SyncClient, Transport, TransportError};
 use sync_core::membership::{
-    extend, Action, MembershipBody, Reason, SignedRecord, VerifiedState, KEM_ID, SUITE_ID,
+    extend, Action, MembershipBody, Reason, SignedRecord, VerifiedState, KEM_ID, MAX_EPOCH_BODY,
+    SUITE_ID,
 };
 use vault_crypto::sync::TagSecret;
 use vault_crypto::sync_counter::{verified_mark_of, VerifiedStateError, VerifiedStateGuard};
@@ -814,4 +818,389 @@ fn only_a_published_founder_or_a_joined_root_is_extended() {
         empty.append_epoch_records(&witness, &basis, &vault.chain.entries),
         Err(EpochMapError::NotExtendable)
     );
+}
+
+// ---- chain refresh through `getChain` ----------------------------------------------------------
+
+/// A service that gives one answer.
+struct Service(Vec<u8>);
+
+impl Transport for Service {
+    fn send(&self, _: &Request<'_>) -> Result<Response<'_>, TransportError> {
+        Ok(Response {
+            status: 200,
+            retry_after: None,
+            body: Box::new(self.0.as_slice()),
+        })
+    }
+}
+
+fn record_id(record: &[u8]) -> [u8; 32] {
+    SignedRecord::parse(record, MAX_EPOCH_BODY).unwrap().id()
+}
+
+fn memberships_of(entries: &[EpochMapEntry]) -> Vec<Vec<u8>> {
+    entries
+        .iter()
+        .filter_map(|e| e.membership_record.clone())
+        .collect()
+}
+
+fn epochs_of(entries: &[EpochMapEntry]) -> Vec<(u64, Vec<u8>)> {
+    entries
+        .iter()
+        .map(|e| (e.position, e.epoch_record.clone()))
+        .collect()
+}
+
+/// Fetch these records with the wire client and offer them to the vault.
+fn refresh_with<W: RollbackWitness>(
+    vault: &Vault,
+    worker: &DbWorker,
+    witness: &W,
+    memberships: &[Vec<u8>],
+    epochs: &[(u64, Vec<u8>)],
+) -> Result<VerifiedEpochMap, ChainRefreshError> {
+    let head: String = record_id(memberships.last().unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let answer = serde_json::json!({
+        "membership_head": head,
+        "membership": memberships.iter().zip(1_u64..).map(|(record, version)| serde_json::json!({
+            "version": version.to_string(),
+            "record": URL_SAFE_NO_PAD.encode(record),
+        })).collect::<Vec<_>>(),
+        "epochs": epochs.iter().zip(1_u64..).map(|((position, record), ordinal)| serde_json::json!({
+            "ordinal": ordinal.to_string(),
+            "position": position.to_string(),
+            "key_epoch": "1",
+            "record": URL_SAFE_NO_PAD.encode(record),
+        })).collect::<Vec<_>>(),
+    });
+    let service = Service(serde_json::to_vec(&answer).unwrap());
+    let fetched = SyncClient::new(service)
+        .get_chain(
+            &Credential::new("synthetic".into()),
+            &vault.chain.vault_id,
+            0,
+            0,
+        )
+        .unwrap();
+    let memberships: Vec<&[u8]> = fetched
+        .membership
+        .iter()
+        .map(|m| m.record.as_slice())
+        .collect();
+    let epochs: Vec<(u64, &[u8])> = fetched
+        .epochs
+        .iter()
+        .map(|e| (e.position, e.record.as_slice()))
+        .collect();
+    worker.refresh_chain(
+        witness,
+        FetchedChain {
+            memberships: &memberships,
+            epochs: &epochs,
+        },
+    )
+}
+
+fn refresh(
+    vault: &Vault,
+    worker: &DbWorker,
+    served: &[EpochMapEntry],
+) -> Result<VerifiedEpochMap, ChainRefreshError> {
+    refresh_with(
+        vault,
+        worker,
+        &vault.witness,
+        &memberships_of(served),
+        &epochs_of(served),
+    )
+}
+
+/// The records `change` would have produced had it followed the genesis instead.
+fn rival(chain: &mut Chain, change: fn(&mut Chain)) -> Vec<EpochMapEntry> {
+    let (state, entries) = (chain.state.clone(), chain.entries.clone());
+    let genesis = entries[0].clone();
+    chain.state = extend(
+        &VerifiedState::empty(chain.vault_id),
+        &[genesis.membership_record.as_deref().unwrap()],
+        &[&genesis.epoch_record],
+    )
+    .unwrap();
+    chain.entries = vec![genesis];
+    change(chain);
+    let other = std::mem::replace(&mut chain.entries, entries);
+    chain.state = state;
+    other
+}
+
+/// A published vault that holds `change`, closed.
+fn holding(change: fn(&mut Chain)) -> Vault {
+    let (mut vault, worker) = Vault::published();
+    change(&mut vault.chain);
+    vault.append(&worker, vault.chain.suffix()).unwrap();
+    vault
+}
+
+/// The failed gate released no state (the error carries none), wrote no row and moved no mark.
+fn assert_untouched(vault: &Vault, worker: &DbWorker, held: (i64, Option<VerifiedMark>)) {
+    assert_eq!((rows(worker), vault.witnessed()), held);
+}
+
+#[test]
+fn a_reopened_vault_takes_a_longer_verified_chain_and_marks_it() {
+    let mut vault = holding(|c| c.grant(3));
+    vault.chain.rotation(7);
+    vault.chain.cutover(12);
+
+    let worker = vault.open();
+    let map = refresh(&vault, &worker, &vault.chain.entries).unwrap();
+    assert_eq!(map.entries(), vault.chain.entries.as_slice());
+    assert_eq!(vault.witnessed(), Some(vault.chain.mark()));
+    drop(worker);
+
+    // The same answer again, after another reopen, adds nothing.
+    let worker = vault.open();
+    let again = refresh(&vault, &worker, &vault.chain.entries).unwrap();
+    assert_eq!(again.mark(), Some(vault.chain.mark()));
+    assert_eq!(rows(&worker), 3);
+}
+
+#[test]
+fn a_refresh_releases_nothing_until_the_mark_is_raised_and_recovers_after_a_crash() {
+    for lands in [false, true] {
+        let mut vault = holding(|c| c.grant(3));
+        vault.chain.rotation(7);
+        let worker = vault.open();
+        let failing = FailingWitness {
+            inner: &vault.witness,
+            lands,
+        };
+        assert_eq!(
+            refresh_with(
+                &vault,
+                &worker,
+                &failing,
+                &memberships_of(&vault.chain.entries),
+                &epochs_of(&vault.chain.entries),
+            ),
+            Err(ChainRefreshError::Map(EpochMapError::Verified(
+                VerifiedStateError::Witness(WitnessError::Unavailable)
+            ))),
+        );
+        assert_eq!(rows(&worker), 2, "persisted before the mark");
+        drop(worker);
+
+        let worker = vault.open();
+        let map = refresh(&vault, &worker, &vault.chain.entries).unwrap();
+        assert_eq!(map.mark(), Some(vault.chain.mark()));
+        assert_eq!(vault.witnessed(), Some(vault.chain.mark()));
+    }
+}
+
+#[test]
+fn an_older_view_is_not_used_and_a_later_full_one_is() {
+    let vault = holding(|c| {
+        c.grant(3);
+        c.rotation(7);
+    });
+    let held = (2, Some(vault.chain.mark()));
+    let worker = vault.open();
+    let all = &vault.chain.entries;
+    for end in [1, 2] {
+        assert_eq!(
+            refresh(&vault, &worker, &all[..end]),
+            Err(ChainRefreshError::Older),
+            "{end} epoch records"
+        );
+        assert_untouched(&vault, &worker, held);
+    }
+    // The membership chain has arrived and its epoch record has not.
+    assert_eq!(
+        refresh_with(
+            &vault,
+            &worker,
+            &vault.witness,
+            &memberships_of(all),
+            &epochs_of(&all[..1]),
+        ),
+        Err(ChainRefreshError::Older)
+    );
+    assert_untouched(&vault, &worker, held);
+    assert!(refresh(&vault, &worker, all).is_ok());
+}
+
+#[test]
+fn a_verified_rival_record_is_a_fork() {
+    type Change = fn(&mut Chain);
+    let cases: [(&str, Change, Change); 5] = [
+        ("another rotation", |c| c.rotation(3), |c| c.rotation(3)),
+        (
+            "a longer rival",
+            |c| c.rotation(3),
+            |c| {
+                c.rotation(3);
+                c.rotation(9);
+            },
+        ),
+        (
+            "a shorter rival",
+            |c| {
+                c.rotation(3);
+                c.rotation(9);
+            },
+            |c| c.rotation(3),
+        ),
+        (
+            "a grant where a rotation is held",
+            |c| c.rotation(3),
+            |c| c.grant(3),
+        ),
+        (
+            "a rotation where a grant is held",
+            |c| c.grant(3),
+            |c| c.rotation(3),
+        ),
+    ];
+    for (label, mine, theirs) in cases {
+        let mut vault = holding(mine);
+        let other = rival(&mut vault.chain, theirs);
+        let worker = vault.open();
+        let held = (rows(&worker), vault.witnessed());
+        let result = refresh(&vault, &worker, &other);
+        assert!(
+            matches!(&result, Err(ChainRefreshError::Fork(e)) if e.halts_sync()),
+            "{label}: {result:?}"
+        );
+        assert_untouched(&vault, &worker, held);
+    }
+}
+
+#[test]
+fn a_fork_is_found_past_an_invalid_record_and_in_a_lone_membership_or_genesis() {
+    let mut vault = holding(|c| c.grant(3));
+    let grant = rival(&mut vault.chain, |c| c.grant(3));
+    let rotation = rival(&mut vault.chain, |c| c.rotation(3));
+    let mut torn = rival(&mut vault.chain, |c| c.rotation(3))[1].clone();
+    *torn.epoch_record.last_mut().unwrap() ^= 0x01;
+    let genesis = create_genesis_with(
+        vault.chain.vault_id,
+        [0xa1; 16],
+        &vault.chain.keys,
+        1_700_000_009,
+        &vault.chain.epoch_key,
+        &vault.chain.tag_secret,
+    )
+    .unwrap();
+
+    let worker = vault.open();
+    let held = (1, vault.witnessed());
+    let root = &vault.chain.entries[..1];
+    for (label, memberships, epochs) in [
+        (
+            "after an invalid record",
+            memberships_of(root),
+            epochs_of(&[root[0].clone(), torn, rotation[1].clone()]),
+        ),
+        (
+            "a membership record without its epoch record",
+            memberships_of(&grant),
+            epochs_of(root),
+        ),
+        (
+            "a second genesis by the founder",
+            vec![genesis.membership],
+            vec![(0, genesis.epoch)],
+        ),
+    ] {
+        let result = refresh_with(&vault, &worker, &vault.witness, &memberships, &epochs);
+        assert!(
+            matches!(result, Err(ChainRefreshError::Fork(_))),
+            "{label}: {result:?}"
+        );
+        assert_untouched(&vault, &worker, held);
+    }
+}
+
+#[test]
+fn an_answer_that_is_merely_wrong_is_refused_without_a_halt() {
+    let mut vault = holding(|c| c.rotation(3));
+    let worker = vault.open();
+    let held = (1, vault.witnessed());
+
+    let mut torn = vault.chain.entries.clone();
+    *torn[1].epoch_record.last_mut().unwrap() ^= 0x01;
+    let mut moved = vault.chain.entries.clone();
+    moved[1].position = 4;
+    let foreign = Chain::found(vault.chain.vault_id).entries;
+    vault.chain.rotation(9);
+    let mut moved_under_a_suffix = vault.chain.entries.clone();
+    moved_under_a_suffix[1].position = 4;
+
+    for (label, served) in [
+        ("a bad signature", torn),
+        ("a held record at another position", moved),
+        ("a self-signed chain of someone else", foreign),
+        ("a moved record under a new one", moved_under_a_suffix),
+    ] {
+        assert_eq!(
+            refresh(&vault, &worker, &served),
+            Err(ChainRefreshError::Invalid),
+            "{label}"
+        );
+        assert_untouched(&vault, &worker, held);
+    }
+}
+
+#[test]
+fn a_lost_record_stays_rolled_back_whatever_the_service_holds() {
+    for ordinal in [2_i64, 3] {
+        let vault = holding(|c| {
+            c.rotation(3);
+            c.rotation(9);
+        });
+        let worker = vault.open();
+        sql(
+            &worker,
+            &format!("DELETE FROM sync_epoch_map WHERE ordinal >= {ordinal}"),
+        );
+        drop(worker);
+
+        let worker = vault.open();
+        let held = (ordinal - 2, Some(vault.chain.mark()));
+        assert_eq!(
+            refresh(&vault, &worker, &vault.chain.entries),
+            Err(ChainRefreshError::Map(ROLLED_BACK))
+        );
+        assert_untouched(&vault, &worker, held);
+    }
+}
+
+#[test]
+fn a_refresh_enables_nothing_and_founds_nothing() {
+    let (mut vault, worker) = Vault::persisted();
+    let genesis_mark = vault.chain.mark();
+    vault.chain.rotation(3);
+    drop(worker);
+
+    let worker = vault.open();
+    let not_extendable = Err(ChainRefreshError::Map(EpochMapError::NotExtendable));
+    assert_eq!(
+        refresh(&vault, &worker, &vault.chain.entries),
+        not_extendable
+    );
+    assert_untouched(&vault, &worker, (0, Some(genesis_mark)));
+
+    let dir = tempfile::tempdir().unwrap();
+    let empty = DbWorker::open(dir.path().join("v.db"), KEY).unwrap();
+    vault.chain = Chain::found(*empty.vault_id().unwrap().as_bytes());
+    vault.witness = MockWitness::new();
+    assert_eq!(
+        refresh(&vault, &empty, &vault.chain.entries),
+        not_extendable
+    );
+    assert_untouched(&vault, &empty, (0, None));
 }
