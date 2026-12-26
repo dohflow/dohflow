@@ -31,6 +31,7 @@ pub mod canonical_json;
 pub mod cbe;
 pub mod claim;
 pub mod envelope;
+pub mod epoch_position;
 pub mod header;
 pub mod keys;
 pub mod membership;

@@ -5987,3 +5987,191 @@ mod cutover_source {
             .any(|prefix| name.starts_with(prefix)));
     }
 }
+
+// ---- the cutover's export checks its closure and void list (personal-cfo-1cltt.6) ---------------
+
+mod cutover_export {
+    use super::artifacts::{key_of, opened, publish_attachment, FakeService, Published};
+    use super::*;
+    use crate::logical_export::{export_genesis_plaintext, ExportInput};
+    use crate::sync_cutover_source::{cutover_scratch_path, CutoverExport, CutoverSourceError};
+    use crate::sync_live_closure::LiveEntry;
+    use sync_core::artifact_closure::LogicalRef;
+    use sync_core::envelope::BoundArtifact;
+    use sync_core::snapshot::RecordedVoid;
+
+    const PDF: &[u8] = b"%PDF-1.4 an attachment";
+    const ATT: [u8; 16] = [0x77; 16];
+
+    fn raw_key_vault() -> (TempDir, DbWorker) {
+        let dir = TempDir::new().unwrap();
+        let live = DbWorker::open_with_raw_key(
+            dir.path().join("vault.db"),
+            vault_crypto::generate_dek().unwrap(),
+        )
+        .unwrap();
+        (dir, live)
+    }
+
+    /// An artifact to name in a closure: its address and hash.
+    fn published(service: &FakeService) -> Published {
+        publish_attachment(service, &key_of(1, 0), 0x51, ATT, PDF, "application/pdf")
+    }
+
+    fn entry(published: &Published, attachment: [u8; 16]) -> LiveEntry {
+        LiveEntry {
+            id: published.id,
+            ciphertext_sha256: published.hash,
+            logical: LogicalRef::Attachment(attachment),
+        }
+    }
+
+    /// A base at seq 5 that holds one attachment linked to a transaction; the attachment's id and
+    /// the transaction's.
+    fn base_with_an_attachment() -> (TempDir, DbWorker, AttachmentId, Uuid) {
+        let (dir, live) = raw_key_vault();
+        let account = AccountId::new();
+        live.dispatch(meta(), liquid_account_cmd(account, Currency::Usd, 0))
+            .unwrap();
+        let transaction = TransactionId::new();
+        live.dispatch(
+            meta(),
+            WriteCommand::RecordTransaction {
+                transaction_id: transaction,
+                account_id: account,
+                amount: Money::new(-500, Currency::Usd),
+                occurred_at: chrono::DateTime::from_timestamp(1_760_000_000, 0).unwrap(),
+            },
+        )
+        .unwrap();
+        let attachment = live
+            .attach_document(PDF, None, None, "transaction", transaction.as_uuid())
+            .unwrap();
+        live.initialize_base_image(5).unwrap();
+        (dir, live, attachment, transaction.as_uuid())
+    }
+
+    fn assert_refused(
+        result: Result<CutoverExport, CutoverSourceError>,
+        live: &DbWorker,
+        missing: usize,
+        unexpected: usize,
+    ) {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CutoverSourceError::ClosureNotAtHead { missing: m, unexpected: u }
+                    if (m, u) == (missing, unexpected)
+            ),
+            "{error:?}"
+        );
+        assert!(!cutover_scratch_path(&live.path).exists());
+    }
+
+    #[test]
+    fn a_tail_that_adds_an_attachment_is_refused_while_the_closure_lacks_it() {
+        let (dir, live) = raw_key_vault();
+        live.initialize_base_image(5).unwrap();
+        let service = FakeService::default();
+        let published = published(&service);
+        let artifact = opened(&service, &key_of(1, 0), &published);
+        let device_b = other_device(&live, &dir);
+        device_b
+            .worker()
+            .materialize_attachment(1, &published.hash, &artifact)
+            .unwrap();
+        let sealed = seal(
+            device_b.worker(),
+            &meta(),
+            &WriteCommand::CreateAttachment {
+                attachment_id: AttachmentId::from_uuid(Uuid::from_bytes(ATT)),
+                original_filename: None,
+                mime_type: Some("application/pdf".to_owned()),
+                size_bytes: PDF.len() as u64,
+            },
+        );
+        live.materialize_attachment(1, &published.hash, &artifact)
+            .unwrap();
+
+        let result = live.export_cutover_at_head(6, &[sealed.pulled(6)], &[], &[]);
+
+        assert_refused(result, &live, 1, 0);
+    }
+
+    #[test]
+    fn a_tail_that_removes_an_attachment_is_refused_while_the_closure_still_names_it() {
+        let (dir, live, attachment, transaction) = base_with_an_attachment();
+        let device_b = other_device(&live, &dir);
+        let sealed = seal(
+            device_b.worker(),
+            &meta(),
+            &WriteCommand::UnlinkAttachment {
+                attachment_id: attachment,
+                entity_kind: "transaction".to_owned(),
+                entity_id: transaction,
+            },
+        );
+        let service = FakeService::default();
+        let closure = [entry(
+            &published(&service),
+            *attachment.as_uuid().as_bytes(),
+        )];
+
+        let result = live.export_cutover_at_head(6, &[sealed.pulled(6)], &closure, &[]);
+
+        assert_refused(result, &live, 0, 1);
+    }
+
+    #[test]
+    fn a_tail_that_changes_no_attachment_exports_with_the_closure_given() {
+        let (dir, live, attachment, _transaction) = base_with_an_attachment();
+        let device_b = other_device(&live, &dir);
+        let sealed = seal(
+            device_b.worker(),
+            &meta(),
+            &liquid_account_cmd(AccountId::new(), Currency::Usd, 1_000),
+        );
+        let service = FakeService::default();
+        let published = published(&service);
+        let closure = [entry(&published, *attachment.as_uuid().as_bytes())];
+
+        let exported = live
+            .export_cutover_at_head(6, &[sealed.pulled(6)], &closure, &[])
+            .unwrap();
+
+        let expected = export_genesis_plaintext(
+            &device_b.worker().read_connection().unwrap(),
+            &ExportInput {
+                artifacts: &[BoundArtifact {
+                    id: *published.id.as_bytes(),
+                    ciphertext_sha256: published.hash,
+                }],
+                ..ExportInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!((exported.head, exported.base_seq), (6, 5));
+        assert_eq!(exported.plaintext, expected);
+    }
+
+    #[test]
+    fn a_void_list_that_is_not_the_exported_states_ledger_is_refused() {
+        let (_dir, live, _account, _scratch) = live_with_base();
+        let voids = [RecordedVoid {
+            void_id: [1; 32],
+            first: 2,
+            last: 2,
+        }];
+
+        let error = live
+            .export_cutover_at_head(5, &[], &[], &voids)
+            .unwrap_err();
+
+        assert!(
+            matches!(error, CutoverSourceError::VoidLedgerNotAtHead),
+            "{error:?}"
+        );
+        assert!(!cutover_scratch_path(&live.path).exists());
+    }
+}

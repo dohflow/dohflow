@@ -374,6 +374,14 @@ fn logical_of(binding: &LogicalBinding) -> (MappedKind, [u8; 16]) {
     }
 }
 
+/// The logical reference an attempt row is promoted under.
+fn logical_ref(kind: MappedKind, logical_id: [u8; 16]) -> LogicalRef {
+    match kind {
+        MappedKind::Attachment => LogicalRef::Attachment(logical_id),
+        MappedKind::BatchPart { .. } => LogicalRef::Batch(logical_id),
+    }
+}
+
 fn healthy(worker: &DbWorker) -> Result<(), CutoverClosureError> {
     let state = worker.lock().state;
     if state == WorkerState::Healthy {
@@ -568,10 +576,13 @@ impl DbWorker {
                 .map_err(|_| CutoverClosureError::ArtifactMaterializationFailed(entry.id))?;
         debug_assert_eq!(readdressed.artifact_id, new_id);
         let hash = readdressed.sealed.receipt.ciphertext_sha256;
-        if let Some(row) = &earlier {
+        // The reference returned is the attempt row's, which is what promotion names, never the old
+        // live entry's label: the closure check must judge what will be installed.
+        let logical = if let Some(row) = &earlier {
             if row.ciphertext_sha256 != hash {
                 return Err(CutoverClosureError::Changed(new_id));
             }
+            logical_ref(row.kind, row.logical_id)
         } else {
             // The binding of the plaintext names what the row is: an attachment, or a part and how
             // many parts its batch has. Written before the put.
@@ -595,7 +606,8 @@ impl DbWorker {
                 record_attempt_row(tx, commitment, epoch, &row)?;
                 Ok(())
             })?;
-        }
+            logical_ref(mapped, logical_id)
+        };
         let published = put_sealed(transport, new_key, &new_id, &readdressed.sealed)?;
         debug_assert_eq!(published.receipt.ciphertext_sha256, hash);
         let now = chrono::Utc::now().to_rfc3339();
@@ -606,7 +618,7 @@ impl DbWorker {
         Ok(LiveEntry {
             id: new_id,
             ciphertext_sha256: hash,
-            logical: entry.logical,
+            logical,
         })
     }
 
@@ -619,6 +631,10 @@ impl DbWorker {
     /// The live closure is replaced from the attempt's own rows (the accepted cutover snapshot's
     /// closure), so a pending outbox row does not matter and none is touched.
     ///
+    /// A commitment with no rows writes nothing and returns `0`: the attempt was already promoted,
+    /// or its closure is empty, and in neither case is there anything to write. So a second
+    /// settlement never empties the live closure.
+    ///
     /// # Errors
     /// [`CutoverClosureError`]; on any error nothing is promoted.
     pub fn promote_cutover_attempt(
@@ -628,16 +644,15 @@ impl DbWorker {
     ) -> Result<usize, CutoverClosureError> {
         self.write_sync_state(|tx| -> Result<usize, CutoverClosureError> {
             let rows = attempt_rows(tx, commitment)?;
+            if rows.is_empty() {
+                return Ok(0);
+            }
             let mut entries = Vec::with_capacity(rows.len());
             for row in &rows {
-                let logical = match row.kind {
-                    MappedKind::Attachment => LogicalRef::Attachment(row.logical_id),
-                    MappedKind::BatchPart { .. } => LogicalRef::Batch(row.logical_id),
-                };
                 entries.push(LiveEntry {
                     id: row.artifact_id,
                     ciphertext_sha256: row.ciphertext_sha256,
-                    logical,
+                    logical: logical_ref(row.kind, row.logical_id),
                 });
             }
             entries.dedup_by(|a, b| a.id == b.id);
@@ -665,20 +680,24 @@ impl DbWorker {
         })
     }
 
-    /// Delete every attempt's rows except `keep`'s: the fresh-key retry has started, and every
-    /// earlier attempt is superseded. The caller has already read the chain (an earlier attempt the
-    /// chain shows as installed is promoted first, never discarded here). Returns how many rows went.
+    /// Delete the rows of every attempt **at `key_epoch`** except `keep`'s. The chain carries one
+    /// record per epoch (C.9), so once `keep`'s is installed every other attempt at that epoch has
+    /// lost. An attempt at another epoch is left for the chain to settle. Returns how many rows
+    /// went.
     ///
     /// # Errors
     /// [`CutoverClosureError`].
     pub fn discard_cutover_attempts_except(
         &self,
+        key_epoch: u64,
         keep: &[u8; 32],
     ) -> Result<usize, CutoverClosureError> {
+        let epoch = epoch_i64(key_epoch)?;
         self.write_sync_state(|tx| -> Result<usize, CutoverClosureError> {
             Ok(tx.execute(
-                "DELETE FROM sync_cutover_artifacts WHERE attempt_commitment <> ?1",
-                [keep.as_slice()],
+                "DELETE FROM sync_cutover_artifacts
+                  WHERE key_epoch = ?1 AND attempt_commitment <> ?2",
+                params![epoch, keep.as_slice()],
             )?)
         })
     }

@@ -506,7 +506,7 @@ fn an_abandoned_attempt_and_the_retry_do_not_collide_and_the_retry_discards_the_
     // The retry starts: every earlier attempt is superseded.
     let removed = vault
         .worker
-        .discard_cutover_attempts_except(&retry_key.commitment())
+        .discard_cutover_attempts_except(2, &retry_key.commitment())
         .unwrap();
     assert_eq!(removed, 1);
     let conn = vault.worker.read_connection().unwrap();
@@ -569,6 +569,36 @@ fn promoting_an_attempt_moves_its_rows_and_rebuilds_the_live_closure_in_one_step
         1,
         "the other attempt's rows are not touched by a promotion"
     );
+}
+
+/// A second promotion of a consumed attempt (two settlements that both enumerated it, then both
+/// promote) finds no row and must not rebuild the live closure from nothing.
+#[test]
+fn a_second_promotion_of_a_consumed_attempt_changes_nothing() {
+    let vault = Vault::new();
+    let service = FakeService::default();
+    let (_, entry) = produced_attachment(&vault, &service, PDF);
+    vault.seed(&[entry]);
+    let old = key_of(1, 1);
+    let new = key_of(2, 0x40);
+    let closure = vault
+        .worker
+        .readdress_closure(&service, &old, &new)
+        .unwrap();
+    vault
+        .worker
+        .promote_cutover_attempt(&new.commitment(), 2)
+        .unwrap();
+
+    let moved = vault
+        .worker
+        .promote_cutover_attempt(&new.commitment(), 2)
+        .unwrap();
+
+    assert_eq!(moved, 0);
+    let conn = vault.worker.read_connection().unwrap();
+    assert_eq!(entries(&conn, 2).unwrap(), closure);
+    assert_eq!(vault.mapping_rows(2), 1);
 }
 
 #[test]
