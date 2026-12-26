@@ -1741,15 +1741,16 @@ mod old_backup_settings_tests {
             // row have no result, 73 the genesis snapshot's identity, 74 the artifact descriptor
             // columns (which go with the mapping table), 75 the live closure, 76 the shared-blob
             // index, 77 the import identity tables, 78 the dedupe decisions' new shape, 79 the
-            // cutover attempt's artifacts, 80 the attachment staging).
+            // cutover attempt's artifacts, 80 the attachment staging, 81 the epoch map).
             let conn = kernel.worker.read_connection().unwrap();
             conn.execute_batch(
-                "DROP INDEX idx_attachment_staging_storage;
+                "DROP TABLE sync_epoch_map;
+                 DROP INDEX idx_attachment_staging_storage;
                  DROP TABLE attachment_staging;
                  DROP INDEX sync_cutover_artifacts_logical;
                  DROP TABLE sync_cutover_artifacts;
                  UPDATE settings SET key = substr(key, 6) WHERE key LIKE 'user.%';
-                 DELETE FROM schema_migrations WHERE version IN (64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80);
+                 DELETE FROM schema_migrations WHERE version IN (64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81);
                  DROP INDEX idx_dedupe_decisions_batch;
                  DROP INDEX idx_dedupe_decisions_transaction;
                  DROP INDEX idx_dedupe_decisions_identity;

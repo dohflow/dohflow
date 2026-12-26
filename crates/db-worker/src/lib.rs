@@ -106,6 +106,7 @@ pub mod sync_bootstrap_artifacts;
 pub mod sync_cutover_closure;
 pub mod sync_cutover_source;
 pub mod sync_enable;
+pub mod sync_epoch_map;
 pub mod sync_genesis;
 pub mod sync_genesis_gap;
 pub mod sync_live_closure;
@@ -2031,6 +2032,8 @@ pub struct DbWorker {
     node_id: Uuid,
     /// Schema version stamped on every op-log row (§9.1.2).
     schema_version: i64,
+    /// Names this open of the vault, so that a verified epoch map does not outlive it.
+    session: Uuid,
 }
 
 impl DbWorker {
@@ -2319,6 +2322,7 @@ impl DbWorker {
             _runner_lock: runner_lock,
             node_id,
             schema_version: migrations::CURRENT_VERSION,
+            session: Uuid::new_v4(),
         };
         worker.self_test()?;
         // A base image the vault cannot vouch for is recorded as lost (bxsbz.3). A failure here

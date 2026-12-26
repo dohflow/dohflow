@@ -411,6 +411,15 @@ rebase_preservation = "preserve the row byte for byte across the swap; a rebase 
 reference_validation = "the records must verify as a chain for vault_id before any key is installed from them; a VaultKnown or GenesisResumeLost genesis is never published"
 
 [[table]]
+table = "sync_epoch_map"
+class = "3"
+owner_bead = "personal-cfo-elciw"
+note = "Device-local map of the accepted epoch records after the genesis (vault-format C.6 freshness rule 5): one row per record, keyed by its ordinal in the chain, with the log position of its boundary (not authenticated) and the membership record it brought (NULL for a forced rotation). Sealed key sets only, never a plaintext key. Committed durably before the witness is raised; rows are only added. Never replicated, exported or snapshotted."
+rebase_phase = "stable"
+rebase_preservation = "preserve every row byte for byte across the swap; a map that loses a row the witness counted reads as rolled back"
+reference_validation = "the genesis and the rows must verify as one chain for the vault and agree with the independent witness before Sync uses any of it"
+
+[[table]]
 table = "sync_voids"
 class = "3"
 owner_bead = "personal-cfo-1cltt"

@@ -4038,6 +4038,31 @@ mod overlay {
     }
 
     #[test]
+    fn the_epoch_map_the_live_vault_gained_since_the_base_survives_the_swap() {
+        let w = world_with(|live| {
+            exec(
+                live,
+                "INSERT INTO sync_epoch_map (ordinal, position_be, epoch_record)
+                 VALUES (2, ?1, x'01')",
+                [3_u64.to_be_bytes()],
+            );
+        });
+        drift(&w);
+        exec(
+            &w.live,
+            "INSERT INTO sync_epoch_map (ordinal, position_be, epoch_record)
+             VALUES (3, ?1, x'02')",
+            [9_u64.to_be_bytes()],
+        );
+        let (mut scratch, image, _executed, _local) =
+            rebase(&w, other_account(), &rename(w.account, "From device B"));
+        let rows = |worker: &DbWorker| count(worker, "SELECT COUNT(*) FROM sync_epoch_map");
+        assert_eq!(rows(scratch.worker()), 1, "the base's older copy");
+        scratch.overlay_class3(&image).unwrap();
+        assert_eq!(rows(scratch.worker()), 2);
+    }
+
+    #[test]
     fn the_overlay_runs_once_and_only_after_the_replay() {
         let w = world();
         drift(&w);
@@ -5095,6 +5120,42 @@ mod overlay {
                 )
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn begin_swap_refuses_a_capture_taken_before_the_epoch_map_grew() {
+        let w = world();
+        drift(&w);
+        let image = w.live.capture_preservation().unwrap();
+        exec(
+            &w.live,
+            "INSERT INTO sync_epoch_map (ordinal, position_be, epoch_record)
+             VALUES (2, ?1, x'01')",
+            [3_u64.to_be_bytes()],
+        );
+        assert!(matches!(
+            w.live.begin_swap(&image),
+            Err(RebaseError::LiveMovedOn)
+        ));
+    }
+
+    #[test]
+    fn a_frozen_writer_admits_and_appends_no_epoch_record() {
+        use crate::sync_epoch_map::EpochMapError;
+
+        let w = world();
+        drift(&w);
+        let witness = platform_mock::MockWitness::new();
+        let basis = w.live.admit_sync(&witness).unwrap();
+        let append = || w.live.append_epoch_records(&witness, &basis, &[]);
+        assert_eq!(append(), Err(EpochMapError::NotExtendable));
+
+        let image = w.live.capture_preservation().unwrap();
+        w.live.begin_swap(&image).unwrap();
+        assert_eq!(w.live.admit_sync(&witness), Err(EpochMapError::Unavailable));
+        assert_eq!(append(), Err(EpochMapError::Unavailable));
+        w.live.abort_swap().unwrap();
+        assert_eq!(append(), Err(EpochMapError::NotExtendable));
     }
 
     #[test]
