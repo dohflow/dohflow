@@ -63,7 +63,7 @@ has_line "$IOS" "  cancel-in-progress: \${{ github.event_name != 'push' }}" && p
 decide() {
   local out="$TMP/out"
   : >"$out"
-  run_block "$1" "$STEP" >"$TMP/step.sh"
+  run_block "$1" "$STEP" | sed 's|\${{ github\.repository }}|o/r|g' >"$TMP/step.sh"
   [ -s "$TMP/step.sh" ] || { echo missing-step; return; }
   GITHUB_OUTPUT="$out" EVENT="$2" PRIVATE="$3" BASE_REF="$4" CODE_CHANGED="$5" SIMULATOR_CHANGED="$6" WANT_SIMULATOR="" \
     bash "$TMP/step.sh" >/dev/null 2>&1 || { echo error; return; }
@@ -93,6 +93,41 @@ expect "check=true simulator=true " "cut pull request keeps the simulator trigge
 expect "check=false simulator=false " "main pull request with no matching path does not" "$IOS" pull_request false main false false
 grep -qxF '          BASE_REF: ${{ github.base_ref }}' "$IOS" && pass "iOS passes the base ref" || fail "iOS must pass BASE_REF"
 grep -qxF '          base: ${{ github.base_ref }}' "$IOS" && pass "iOS compares with the pull request's base" || fail "iOS filter base"
+
+echo "[5b] a missing or unknown input fails the gate instead of skipping the builds"
+for STEP in "Decide whether the build runs" "Decide which jobs run"; do
+  if [ "$STEP" = "Decide which jobs run" ]; then file="$IOS"; else file="$CI"; fi
+  expect error "$STEP: missing event" "$file" "" false "$CUT" false false
+  expect error "$STEP: unknown event" "$file" pull_request_target false "$CUT" false false
+  expect error "$STEP: missing visibility on a pull request" "$file" pull_request "" "$CUT" false false
+  expect error "$STEP: missing visibility on a push" "$file" push "" "" "" ""
+  expect error "$STEP: unknown visibility in the merge queue" "$file" merge_group maybe "" "" ""
+  expect error "$STEP: missing base ref on a pull request" "$file" pull_request false "" false false
+done
+STEP="Decide whether the build runs"
+expect "check=true " "desktop: manual dispatch still builds" "$CI" workflow_dispatch "" "" "" ""
+expect "check=true " "desktop: merge group still builds" "$CI" merge_group false "" "" ""
+STEP="Decide which jobs run"
+expect "check=true simulator=true " "iOS: manual dispatch still checks and simulates" "$IOS" workflow_dispatch "" "" "" ""
+expect "check=true simulator=false " "iOS: merge group still checks" "$IOS" merge_group false "" "" ""
+printf '#!/bin/sh\necho false\n' >"$TMP/gh"
+chmod +x "$TMP/gh"
+got="$(PATH="$TMP:$PATH" decide "$IOS" schedule "" "" "" "")"
+[ "$got" = "check=false simulator=true " ] && pass "iOS: schedule still runs the simulator only" || fail "iOS schedule (got '$got')"
+
+echo "[5c] a cut build cannot pass on two skipped pools"
+for pair in "$CI|Decide whether the build runs" "$IOS|Decide which jobs run"; do
+  STEP="${pair#*|}"
+  for event in pull_request push; do
+    base=""
+    [ "$event" = pull_request ] && base="$CUT"
+    got="$(decide "${pair%%|*}" "$event" false "$base" false false)"
+    wanted="${got#check=}"
+    wanted="${wanted%% *}"
+    [ "$wanted" = true ] && ! bash "$REPO_ROOT/scripts/macos-pools-verdict.sh" success "$wanted" skipped skipped >/dev/null 2>&1 \
+      && pass "$STEP, cut $event: two skips fail" || fail "$STEP, cut $event: two skips pass (wanted='$wanted')"
+  done
+done
 
 echo "[6] the advisory scans are forced on for the cut"
 mkdir -p "$TMP/bin" "$TMP/repo/scripts"

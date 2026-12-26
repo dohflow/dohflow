@@ -1521,6 +1521,16 @@ jobs:
           check=false
           # A pull request into the release cut builds whatever it changes.
           if [ "$BASE_REF" = release-v0.4.2 ]; then CODE_CHANGED=true; fi
+          # A missing or unknown input fails this job, so the verdict fails: never a skipped build.
+          invalid() { echo "::error::cannot decide whether to build: $1"; exit 1; }
+          case "$EVENT" in
+            workflow_dispatch) ;;
+            pull_request | push | merge_group)
+              case "$PRIVATE" in true | false) ;; *) invalid "repository visibility is '$PRIVATE'" ;; esac
+              if [ "$EVENT" = pull_request ] && [ -z "$BASE_REF" ]; then invalid "no base ref"; fi
+              ;;
+            *) invalid "unrecognized event '$EVENT'" ;;
+          esac
           case "$EVENT" in
             workflow_dispatch)
               check=true

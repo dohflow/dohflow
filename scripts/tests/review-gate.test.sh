@@ -74,6 +74,18 @@ pr 12 "" "$H1"; gate --event pull_request --pr 12
 pr 13 "not-merge-ready,merge-ready-ish" "$H1"; gate --event pull_request --pr 13
 [ "$GRC" = 1 ] && pass "a similar label name does not count" || fail "a similar label counted"
 
+case_start "only a label named exactly merge-ready counts, even with a comma in another name"
+for name in "hold,merge-ready" "merge-ready,hold" "x,merge-ready,y"; do
+  printf '{"labels":[{"name":"%s"}],"headRefOid":"%s","baseRefName":"release-v0.4.2","comments":[%s]}' \
+    "$name" "$H1" "$(jq -n --arg b "$(marker PASS "$H1")" '{body: $b}')" > "$TMP/prs/16.json"
+  gate --event pull_request --pr 16 --base main --head "$H1"
+  [ "$GRC" = 1 ] && pass "pull_request '$name': fail" || fail "pull_request '$name' counted as merge-ready"
+  gate --event pull_request --action labeled --pr 16 --base release-v0.4.2 --head "$H1"
+  [ "$GRC" = 1 ] && pass "cut '$name': fail" || fail "cut '$name' counted as merge-ready"
+  gate --event merge_group --ref "$(ref 16)"
+  [ "$GRC" = 1 ] && pass "merge_group '$name': fail" || fail "merge_group '$name' counted as merge-ready"
+done
+
 case_start "pull_request: a new commit (synchronize) never passes, even while a stale label is still on"
 pr 14 "merge-ready" "$H1"
 gate --event pull_request --action synchronize --pr 14

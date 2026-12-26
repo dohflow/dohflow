@@ -67,14 +67,15 @@ ok() { echo "Review gate: PASS — $1"; exit 0; }
 
 [ -n "$REPO" ] || { echo "review-gate: no repository" >&2; exit 2; }
 
-# Sets LABELS (comma-joined), HEAD, LIVE_BASE and MARKERS (one "VERDICT SHA" per line, oldest first) for pull
+# Sets HAS_LABEL (true or false), HEAD, LIVE_BASE and MARKERS (one "VERDICT SHA" per line, oldest first) for pull
 # request $1, or fails (closed) on any lookup error or malformed marker.
 lookup() {
   local info
   if ! info="$(gh pr view "$1" --repo "$REPO" --json labels,headRefOid,baseRefName,comments 2>/dev/null)"; then
     deny "could not read pull request #$1 (failing closed)"
   fi
-  LABELS="$(jq -r '[.labels[].name] | join(",")' <<<"$info" 2>/dev/null)" || deny "unreadable answer for pull request #$1 (failing closed)"
+  # Exact array membership: a label name may itself contain a comma.
+  HAS_LABEL="$(jq -r 'any(.labels[].name; . == "merge-ready")' <<<"$info" 2>/dev/null)" || deny "unreadable answer for pull request #$1 (failing closed)"
   HEAD="$(jq -r '.headRefOid // empty' <<<"$info" 2>/dev/null)" || deny "unreadable answer for pull request #$1 (failing closed)"
   LIVE_BASE="$(jq -r '.baseRefName // empty' <<<"$info" 2>/dev/null)" || deny "unreadable answer for pull request #$1 (failing closed)"
   # Every "<!-- review-verdict:" in every comment, oldest comment first, in order within a comment.
@@ -93,7 +94,6 @@ lookup() {
   done <<<"$raw"
 }
 
-has_label() { case ",$1," in *,merge-ready,*) return 0 ;; *) return 1 ;; esac; }
 
 # After lookup $1: the newest marker is a PASS for the live head, or deny.
 require_pass_for_head() {
@@ -115,7 +115,7 @@ case "$EVENT" in
       deny "pull request #$PR has a new commit: a reviewer must re-apply merge-ready to the exact head they reviewed"
     fi
     lookup "$PR"
-    has_label "$LABELS" || deny "pull request #$PR does not carry merge-ready: a reviewer applies it to the exact head they reviewed"
+    [ "$HAS_LABEL" = true ] || deny "pull request #$PR does not carry merge-ready: a reviewer applies it to the exact head they reviewed"
     if [ "$BASE" = "$CUT" ] || [ "$LIVE_BASE" = "$CUT" ]; then
       require_pass_for_head "$PR"
       [ "$HEAD" = "$EVENT_HEAD" ] || deny "pull request #$PR's current head ${HEAD:0:12} is not the head this run is for (failing closed)"
@@ -128,7 +128,7 @@ case "$EVENT" in
     [[ "$REF" =~ $re ]] || deny "cannot read a pull request number from the queue ref (failing closed)"
     n="${BASH_REMATCH[1]}"
     lookup "$n"
-    has_label "$LABELS" || deny "queued pull request #$n does not carry merge-ready"
+    [ "$HAS_LABEL" = true ] || deny "queued pull request #$n does not carry merge-ready"
     require_pass_for_head "$n"
     ok "queued pull request #$n carries merge-ready and its head ${HEAD:0:12} is the newest PASS"
     ;;
