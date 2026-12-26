@@ -69,7 +69,11 @@ name: iOS kernel
 # The same simulator script runs locally: scripts/ios-kernel-sim-tests.sh.
 on:
   pull_request:
-    branches: [main]
+    branches: [main, release-v0.4.2]
+  # The release cut (personal-cfo-md8h2.28): every push builds, and so does every pull request
+  # into it, whatever paths changed.
+  push:
+    branches: [release-v0.4.2]
   # Merge queue (personal-cfo-md8h2.11): the required name must report on the
   # temporary merge commit too, and there it always builds (no path filter).
   merge_group:
@@ -83,8 +87,8 @@ on:
     - cron: '30 7 * * *' # nightly 07:30 UTC, simulator job only
 
 concurrency:
-  group: ios-kernel-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ios-kernel-${{ github.event_name }}-${{ github.ref }}${{ github.event_name == 'push' && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 permissions:
   contents: read
@@ -99,6 +103,8 @@ jobs:
   gate:
     name: iOS gate (visibility and changed paths)
     runs-on: ubuntu-24.04
+    # personal-cfo-56w.6: job timeout. A cheap Linux gate that decides what to run: a few seconds in practice.
+    timeout-minutes: 5
     outputs:
       check: ${{ steps.decide.outputs.check }}
       simulator: ${{ steps.decide.outputs.simulator }}
@@ -111,7 +117,7 @@ jobs:
         if: github.event_name == 'pull_request'
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
-          base: main
+          base: ${{ github.base_ref }}
           filters: |
             code:
               - 'crates/**'
@@ -135,16 +141,29 @@ jobs:
           CODE_CHANGED: ${{ steps.filter.outputs.code }}
           SIMULATOR_CHANGED: ${{ steps.filter.outputs.simulator }}
           WANT_SIMULATOR: ${{ github.event.inputs.simulator }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
           check=false
           simulator=false
+          # A pull request into the release cut checks whatever it changes.
+          if [ "$BASE_REF" = release-v0.4.2 ]; then CODE_CHANGED=true; fi
+          # A missing or unknown input fails this job, so the verdict fails: never a skipped build.
+          invalid() { echo "::error::cannot decide whether to build: $1"; exit 1; }
+          case "$EVENT" in
+            workflow_dispatch | schedule) ;;
+            pull_request | push | merge_group)
+              case "$PRIVATE" in true | false) ;; *) invalid "repository visibility is '$PRIVATE'" ;; esac
+              if [ "$EVENT" = pull_request ] && [ -z "$BASE_REF" ]; then invalid "no base ref"; fi
+              ;;
+            *) invalid "unrecognized event '$EVENT'" ;;
+          esac
           case "$EVENT" in
             workflow_dispatch)
               check=true
               [ "$WANT_SIMULATOR" = "false" ] || simulator=true
               ;;
-            merge_group)
+            push | merge_group)
               if [ "$PRIVATE" = "false" ]; then
                 check=true
               fi

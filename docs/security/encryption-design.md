@@ -171,7 +171,7 @@ is the release-blocking (`cargo test --workspace`) guard for that:
 - `linked_engine_versions_match_the_pin` asserts the *linked* SQLCipher
   (`PRAGMA cipher_version`) and SQLite (`rusqlite::version()`) exactly equal
   the pins recorded in [`docs/architecture/stack.md`](../architecture/stack.md)
-  — **SQLCipher `4.14.0 community`**, **SQLite `3.51.3`** — so a silent
+  — **SQLCipher `4.20.0 community`**, **SQLite `3.54.1`** — so a silent
   `cargo update` that bumps the bundled engine (and could make existing
   vaults unopenable) fails this test instead of shipping.
 - `golden_vault_round_trips_on_the_pinned_engine` builds a real vault
@@ -223,6 +223,39 @@ before the vault is opened, migrated, stamped or written, and a failure is the t
 `KernelError::IntegrityCheckFailed { problems }` (a count only; the check's messages name tables
 and indexes). A key that does not open the file is a wrong key, never corruption. A host sets the
 option when it has reason to doubt the file; the kernel does not know why.
+
+## A mismatched write-ahead log is refused before it is opened (2026-11-10, `personal-cfo-5vto5`)
+
+**What was exposed.** RUSTSEC-2026-0459 (issued 2026-11-09): SQLite before 3.54.0 can return
+uninitialized page-cache memory when it opens a database together with a sibling `-wal` file whose
+page size differs from the database's. The trigger is local: someone has to place that file beside
+the database. The vault ran in WAL mode on `libsqlite3-sys` 0.38.2 through `rusqlite`'s bundled
+SQLCipher, which had no release on a fixed SQLite when the advisory was issued, so the guard below was
+written first, on the main development line. Version 0.4.1 has neither the guard nor the engine fix;
+this release line ships both together (see "What fixes the engine").
+
+**What closes the trigger.** Every SQLCipher open of a vault, a base image, a rebuilt copy or a
+restored backup goes through one helper (`open_vault_connection`, `crates/db-worker/src/lib.rs`), and
+that helper first reads the first twelve bytes of a sibling `-wal` (`crates/db-worker/src/wal_guard.rs`).
+A page size in the header (bytes 8 to 11, big-endian) other than 4096, the page size SQLCipher gives
+every vault here, is a typed refusal that reports the size found. Nothing else is done to the file:
+it is not moved, renamed, truncated or deleted, because a genuine log can hold committed work that has
+not been checkpointed yet, so the person decides. A missing or empty log is fine; a log the app cannot
+read is refused rather than assumed safe. A test scans the sources and fails if any other call opens
+a SQLite file.
+
+**What it does not cover.** A mismatched log placed while the app is running and opened later by SQLite
+itself, between the check and the open, is outside this guard; the threat is a file placed beside a
+closed vault. The engine fix below is what covers that case too, and the guard stays regardless: it
+refuses before the engine sees the file.
+
+**What fixes the engine (2026-12-02, `personal-cfo-5vto5`).** The bundled engine moved to SQLCipher
+4.20.0 on SQLite 3.54.1 (`rusqlite` 0.42.0, `libsqlite3-sys` 0.40.0, `sqlcipher-src` 420.0.0). In the
+packaged source, `sqlite3WalReadFrame()` now zero-fills the part of a page buffer beyond the log's
+page size instead of leaving it as it was; the change is recorded in
+[`stack.md`](../architecture/stack.md) with the amalgamation hash it was checked against. This
+release line carries no advisory exception for it. Existing vaults and backups must open unchanged: the
+compatibility tests require the new engine to open the 4.14.0 engine's frozen corpus.
 
 ## Verification
 

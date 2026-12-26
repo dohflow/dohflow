@@ -2919,6 +2919,20 @@ pub enum KernelError {
         /// How many problems the check reported (capped at 100 by the pragma).
         problems: usize,
     },
+    /// A `-wal` file beside the vault was written with a page size this app never uses
+    /// (personal-cfo-5vto5, RUSTSEC-2026-0459). Nothing was opened and the file was left exactly where
+    /// it is. The two sizes are all that is reported: no path crosses the boundary.
+    #[error(
+        "DohFlow did not open the vault. The write-ahead log reports a page size of \
+         {found_page_size} bytes, but the vault requires {expected_page_size} bytes per page. \
+         Neither file was changed or deleted."
+    )]
+    WalHeaderMismatch {
+        /// The page size the file's header names.
+        found_page_size: u32,
+        /// The page size every vault uses.
+        expected_page_size: u32,
+    },
     /// A vault state transition not permitted by the §6.2.1 state machine
     /// (`personal-cfo-tg5`).
     #[error("illegal vault transition from {from:?} to {to:?}")]
@@ -2975,6 +2989,13 @@ impl From<DbError> for KernelError {
             DbError::CipherUnavailable => KernelError::Persistence(
                 "the encryption library did not finish starting up".to_owned(),
             ),
+            DbError::WalHeaderMismatch {
+                found_page_size,
+                expected_page_size,
+            } => KernelError::WalHeaderMismatch {
+                found_page_size,
+                expected_page_size,
+            },
             DbError::CheckpointBusy => KernelError::Persistence(
                 "the write-ahead log could not be fully checkpointed".to_owned(),
             ),
@@ -3914,7 +3935,7 @@ impl Kernel {
     }
 
     /// The linked SQLCipher version (`PRAGMA cipher_version`), e.g.
-    /// `"4.14.0 community"`. Pair with [`sqlite_version`] for the full engine
+    /// `"4.20.0 community"`. Pair with [`sqlite_version`] for the full engine
     /// fingerprint. See [`db_worker::DbWorker::cipher_version`].
     ///
     /// # Errors

@@ -44,11 +44,14 @@ name: CI
 # Manual dispatch still works exactly as before, for a pre-flip hosted check:
 #   - the Actions tab → "CI" → "Run workflow", or
 #   - gh workflow run ci.yml --ref <branch>
+# The release cut `release-v0.4.2` (personal-cfo-md8h2.28) is gated like a push to main: a pull
+# request into it or a push to it runs every job's full gates whatever paths changed (the path
+# filters run only when the base is main), with the advisory scans forced on.
 on:
   pull_request:
-    branches: [main]
+    branches: [main, release-v0.4.2]
   push:
-    branches: [main]
+    branches: [main, release-v0.4.2]
   # The merge queue (personal-cfo-md8h2.11): GitHub builds a temporary merge of
   # the queued PR onto main and waits for the required checks on THAT commit.
   # Every required job below runs its full gates on this event.
@@ -66,8 +69,8 @@ on:
 # commit SHA), so no push to main is ever cancelled or replaced in a "pending"
 # slot by a later one; every commit on main gets a complete verdict.
 concurrency:
-  group: ci-${{ github.ref == 'refs/heads/main' && format('main-{0}', github.sha) || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ (github.ref == 'refs/heads/main' && format('main-{0}', github.sha)) || (github.ref == 'refs/heads/release-v0.4.2' && format('release-v0.4.2-{0}', github.sha)) || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/release-v0.4.2' }}
 
 permissions:
   contents: read
@@ -80,6 +83,9 @@ jobs:
   rust:
     name: Rust (workspace)
     runs-on: ubuntu-24.04
+    # personal-cfo-56w.6: job timeout. Measured over 40 successful CI runs: Rust (workspace): p95 31.6 min, max 32.6 over 40 successful runs
+    # (one run since took 32m14s). 65 is about 2x p95: a false red on a required check stalls the merge queue like a hang does.
+    timeout-minutes: 65
     if: github.event_name == 'workflow_dispatch' || (github.event.repository.private == false && github.event_name != 'schedule')
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -94,7 +100,7 @@ jobs:
       # and not a workflow-level `paths-ignore`.
       - name: Detect changed files
         id: filter
-        if: github.event_name == 'pull_request'
+        if: github.base_ref == 'main'
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           base: main
@@ -110,7 +116,7 @@ jobs:
       # The pinned toolchain (channel + rustfmt/clippy) comes from
       # rust-toolchain.toml, which rustup honors automatically.
       - name: Show toolchain
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: rustup show
 
       # personal-cfo-56w.7: the free hosted runner has a limited disk and a build of the
@@ -118,11 +124,11 @@ jobs:
       # (scripts/ci-disk.sh lists it; it refuses to run anywhere but a hosted Linux runner),
       # and record how much room the job had in the run summary.
       - name: Free runner disk and report it
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: bash scripts/ci-disk.sh free
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
 
       # During the bootstrap phase the root workspace has zero member crates,
       # and cargo cannot build/test/clippy/fmt a virtual manifest with no
@@ -130,7 +136,7 @@ jobs:
       # first crate lands (core-money, personal-cfo-klr.1), at which point the
       # full gates activate automatically — no workflow edit required.
       - name: Rust gates (auto-activate with first crate)
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: |
           set -euo pipefail
           members=$(cargo metadata --format-version 1 --no-deps | jq '.packages | length')
@@ -145,7 +151,7 @@ jobs:
           fi
 
       - name: Disk after the Rust gates
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: bash scripts/ci-disk.sh report "rust - after fmt, clippy and test"
 
       # Declared MSRV (ADR 0001 addendum 2026-09-28, personal-cfo-g3m.5): the
@@ -153,7 +159,7 @@ jobs:
       # just with the pinned 1.99 above. A 1.99 pass proves nothing about the
       # floor, so this checks the complete locked graph with the floor itself.
       - name: Declared MSRV builds (root workspace)
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: |
           set -euo pipefail
           msrv=$(cargo metadata --format-version 1 --no-deps --locked | jq -r '[.packages[].rust_version] | unique | join(" ")')
@@ -210,7 +216,7 @@ jobs:
       #      confirmed to catch a synthetic `pub fn ... -> f64` planted in
       #      this exact file, not just in an unrelated one.
       - name: Forbid floating-point in money-critical crates
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: |
           set -euo pipefail
           files=$(find crates/core-* crates/forecast-engine -name '*.rs' \
@@ -246,7 +252,7 @@ jobs:
       # table) are left alone. Comment-stripped the same way as the check
       # above, for the same reason (a doc comment naming "f64" isn't code).
       - name: layer2.rs public API boundaries stay integer-cent
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: |
           set -euo pipefail
           f=crates/forecast-engine/src/layer2.rs
@@ -270,7 +276,7 @@ jobs:
       # so a Sync server can parse envelopes and manifests without SQLCipher).
       # Checks the resolved dependency tree, so transitive leaks are caught too.
       - name: Enforce pure-types crate boundaries
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: |
           set -euo pipefail
           for crate in core-ids core-money core-ledger vault-crypto pay-schedule forecast-engine sync-core; do
@@ -287,7 +293,7 @@ jobs:
       # may write it. Command code (lib.rs) must never INSERT/UPDATE/DELETE it
       # (plan beads personal-cfo-9x4 + lxj).
       - name: Read model is written only by the projection module
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: |
           set -euo pipefail
           if [ -f crates/db-worker/src/lib.rs ]; then
@@ -301,7 +307,7 @@ jobs:
       # db-worker is the single owner of the SQLCipher connection: it must be the
       # only crate that declares a dependency on rusqlite (plan §2.6, klr.3).
       - name: Only db-worker may depend on rusqlite
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: |
           set -euo pipefail
           offenders=$(grep -rl '^rusqlite' crates/*/Cargo.toml 2>/dev/null \
@@ -318,7 +324,7 @@ jobs:
       # The plain assignment makes a cargo-tree failure fail the step (set -e)
       # instead of an empty grep input silently passing.
       - name: Enforce connector-core compile barrier
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: |
           set -euo pipefail
           tree=$(cargo tree -e normal -p connector-core)
@@ -345,7 +351,7 @@ jobs:
       # no cargo-deny); it scans each manifest's [dependencies] section for a
       # connector-core entry enabling the feature.
       - name: Forbid the connector mock in production dependencies
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: |
           set -euo pipefail
           offenders=""
@@ -372,7 +378,7 @@ jobs:
       # annotation, never a failure — it asks a human to re-check the
       # provider's pages without blocking unrelated releases.
       - name: Connector registry review cadence (warning only)
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: cargo run --quiet -p connector-core --example registry_review
 
       # Importer plugins register at COMPILE TIME (personal-cfo-eay) and parse
@@ -380,7 +386,7 @@ jobs:
       # dynamic loading, and no database / async runtime / Tauri shell in the
       # parsing crates (a plugin holds no keys, DB, network, or IPC).
       - name: Enforce importer isolation boundaries
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: |
           set -euo pipefail
           if [ -d crates/importers ]; then
@@ -410,7 +416,7 @@ jobs:
           echo "Importer isolation boundaries OK."
 
       - name: Disk at the end of the job
-        if: always() && (steps.filter.outputs.code == 'true' || github.event_name != 'pull_request')
+        if: always() && (steps.filter.outputs.code == 'true' || github.base_ref != 'main')
         run: bash scripts/ci-disk.sh report "rust - end of job"
 
   # The ABSOLUTE write-set capture budget (under 3 ms added per command), as a job that is NOT a
@@ -423,6 +429,8 @@ jobs:
   perf-budget:
     name: Perf budget (absolute, not required)
     runs-on: ubuntu-24.04
+    # personal-cfo-56w.6: job timeout. Measured over 40 successful CI runs: p95 4.5 min, max 5.5.
+    timeout-minutes: 20
     if: github.event_name == 'workflow_dispatch' || (github.event.repository.private == false && github.event_name != 'schedule')
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -431,7 +439,7 @@ jobs:
 
       - name: Detect changed files
         id: filter
-        if: github.event_name == 'pull_request'
+        if: github.base_ref == 'main'
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           base: main
@@ -448,14 +456,14 @@ jobs:
       # (scripts/ci-disk.sh lists it; it refuses to run anywhere but a hosted Linux runner),
       # and record how much room the job had in the run summary.
       - name: Free runner disk and report it
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: bash scripts/ci-disk.sh free
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
 
       - name: Absolute perf budgets and the timed slowdown proof (every #[ignore]d test)
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/perf.txt"
@@ -496,12 +504,14 @@ jobs:
           exit "$status"
 
       - name: Disk at the end of the job
-        if: always() && (steps.filter.outputs.code == 'true' || github.event_name != 'pull_request')
+        if: always() && (steps.filter.outputs.code == 'true' || github.base_ref != 'main')
         run: bash scripts/ci-disk.sh report "perf-budget - end of job"
 
   frontend:
     name: Frontend (apps/desktop)
     runs-on: ubuntu-24.04
+    # personal-cfo-56w.6: job timeout. Measured over 40 successful CI runs: p95 3.2 min, max 3.2.
+    timeout-minutes: 20
     if: github.event_name == 'workflow_dispatch' || (github.event.repository.private == false && github.event_name != 'schedule')
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -510,7 +520,7 @@ jobs:
 
       - name: Detect changed files
         id: filter
-        if: github.event_name == 'pull_request'
+        if: github.base_ref == 'main'
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           base: main
@@ -525,32 +535,32 @@ jobs:
               - '.github/workflows/ci.yml'
 
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         with:
           node-version: 22
           cache: pnpm
 
       - name: Install
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: pnpm install --frozen-lockfile
 
       - name: Typecheck
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: pnpm typecheck
 
       - name: Lint
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: pnpm lint
 
       - name: Test
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: pnpm test
 
       - name: Build
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: pnpm -r build
 
       # personal-cfo-0hp6, ADR 0010: the built HTML must not contain anything that
@@ -558,7 +568,7 @@ jobs:
       # nonce, which disables the accepted 'unsafe-inline'), an inline script, or a
       # remote script/stylesheet.
       - name: Built HTML keeps the CSP effective (ADR 0010)
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: node scripts/check-dist-csp.mjs apps/desktop/dist
 
   # The IPC command surface (personal-cfo-40t): compile the standalone desktop
@@ -568,6 +578,8 @@ jobs:
   ipc-codegen:
     name: IPC codegen (apps/desktop/src-tauri)
     runs-on: ubuntu-24.04
+    # personal-cfo-56w.6: job timeout. Measured over 40 successful CI runs: p95 19.1 min; the one 66-minute run was the hung apt step.
+    timeout-minutes: 40
     if: github.event_name == 'workflow_dispatch' || (github.event.repository.private == false && github.event_name != 'schedule')
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -590,7 +602,7 @@ jobs:
       # as well, not just a source-side regeneration.
       - name: Detect changed files
         id: filter
-        if: github.event_name == 'pull_request'
+        if: github.base_ref == 'main'
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           base: main
@@ -610,7 +622,7 @@ jobs:
       # ADR 0010: the WebView must always have a Content Security Policy. Fail
       # fast if app.security.csp regresses to null (the gap this ADR closed).
       - name: Content Security Policy is configured (ADR 0010)
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -626,10 +638,12 @@ jobs:
       # OpenSSL are compiled from vendored sources by rusqlite, so no database
       # system libraries are required.
       - name: Install Tauri system dependencies
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
+        # personal-cfo-56w.6: bounded and retried, with a fallback to the canonical mirrors
+        # (scripts/ci-apt-install.sh). A hung mirror used to stall this job for about an hour.
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          scripts/ci-apt-install.sh \
             libwebkit2gtk-4.1-dev \
             libgtk-3-dev \
             libayatana-appindicator3-dev \
@@ -640,7 +654,7 @@ jobs:
 
       # The pinned toolchain comes from rust-toolchain.toml (rustup honors it).
       - name: Show toolchain
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: rustup show
 
       # personal-cfo-56w.7: the free hosted runner has a limited disk and a build of the
@@ -648,11 +662,11 @@ jobs:
       # (scripts/ci-disk.sh lists it; it refuses to run anywhere but a hosted Linux runner),
       # and record how much room the job had in the run summary.
       - name: Free runner disk and report it
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: bash scripts/ci-disk.sh free
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         with:
           workspaces: apps/desktop/src-tauri
 
@@ -660,13 +674,13 @@ jobs:
       # the frontend, so a placeholder `dist/` is all `tauri-build` needs. The
       # real bundle is built by the frontend job (and, later, personal-cfo-rhci).
       - name: Placeholder frontend dist
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: |
           mkdir -p apps/desktop/dist
           echo '<!doctype html><title>codegen</title>' > apps/desktop/dist/index.html
 
       - name: Rust gates (desktop crate)
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         working-directory: apps/desktop/src-tauri
         run: |
           set -euo pipefail
@@ -675,14 +689,14 @@ jobs:
           cargo test
 
       - name: Disk after the desktop Rust gates
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: bash scripts/ci-disk.sh report "ipc-codegen - after fmt, clippy and test"
 
       # Declared MSRV for the standalone desktop graph (ADR 0001 addendum
       # 2026-09-28, personal-cfo-g3m.5): it must equal the root workspace's and
       # build with that exact compiler, including the bindings-export feature.
       - name: Declared MSRV builds (desktop crate)
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         working-directory: apps/desktop/src-tauri
         run: |
           set -euo pipefail
@@ -698,13 +712,13 @@ jobs:
           cargo +"$desktop" check --locked --features export-bindings,tauri/custom-protocol
 
       - name: Disk after the desktop MSRV builds
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: bash scripts/ci-disk.sh report "ipc-codegen - after the MSRV builds"
 
       # Regenerate the bindings and fail if the committed file is stale. This is
       # the enforced Rust↔TS schema-sync gate (personal-cfo-40t / rs1v).
       - name: TypeScript bindings are in sync
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         working-directory: apps/desktop/src-tauri
         run: |
           set -euo pipefail
@@ -715,7 +729,7 @@ jobs:
           fi
 
       - name: Disk after the bindings export
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         run: bash scripts/ci-disk.sh report "ipc-codegen - after the bindings export"
 
       # personal-cfo-0hp6, ADR 0010: prove isolation in a REAL WebView, not just in
@@ -731,7 +745,7 @@ jobs:
       # in the reserved .invalid domain, and every check requires positive
       # evidence of a refusal, so none depends on the network.
       - name: Runtime isolation probe (real WebView, ADR 0010)
-        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        if: steps.filter.outputs.code == 'true' || github.base_ref != 'main'
         working-directory: apps/desktop/src-tauri
         run: |
           set -euo pipefail
@@ -745,7 +759,7 @@ jobs:
           echo "Isolation probe passed; report: $report"
 
       - name: Disk at the end of the job
-        if: always() && (steps.filter.outputs.code == 'true' || github.event_name != 'pull_request')
+        if: always() && (steps.filter.outputs.code == 'true' || github.base_ref != 'main')
         run: bash scripts/ci-disk.sh report "ipc-codegen - end of job"
 
   # personal-cfo-xcrsk (LIN-1): exploratory Linux AppImage proof. This is
@@ -756,6 +770,8 @@ jobs:
   linux-appimage-spike:
     name: Linux AppImage spike (manual)
     runs-on: ubuntu-24.04
+    # personal-cfo-56w.6: job timeout. Measured over 40 successful CI runs: manual only; the same apt step and a full AppImage build.
+    timeout-minutes: 60
     if: github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -768,6 +784,8 @@ jobs:
         run: bash scripts/ci-disk.sh free
 
       - name: Install Linux build and GUI-smoke dependencies
+        # personal-cfo-56w.6: bounded and retried (scripts/ci-apt-install.sh).
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           artifact_dir="$RUNNER_TEMP/linux-appimage-spike"
@@ -785,8 +803,7 @@ jobs:
             xdotool
             imagemagick
           )
-          sudo apt-get update
-          sudo apt-get install -y "${packages[@]}"
+          scripts/ci-apt-install.sh "${packages[@]}"
           printf '%s\n' "${packages[@]}" > "$artifact_dir/linux-spike-apt-packages.txt"
 
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
@@ -1022,6 +1039,8 @@ jobs:
   intel-smoke:
     name: Intel build + launch smoke (macos-15-intel)
     runs-on: macos-15-intel
+    # personal-cfo-56w.6: job timeout. Measured over 40 successful CI runs: p95 15.3 min, max 15.3 (8 runs).
+    timeout-minutes: 40
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.event.repository.private == false)
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -1119,6 +1138,8 @@ jobs:
   security-scan:
     name: Security scanning (secrets + dependencies)
     runs-on: ubuntu-24.04
+    # personal-cfo-56w.6: job timeout. Measured over 40 successful CI runs: p95 0.8 min, max 1.0.
+    timeout-minutes: 15
     # `schedule` is deliberately let PAST the job-level guard here (unlike
     # every other job, which excludes it outright) and re-checked for real by
     # this job's own first step below — see that step's comment for why the
@@ -1188,8 +1209,19 @@ jobs:
           EVENT: ${{ github.event_name }}
           MG_BASE: ${{ github.event.merge_group.base_sha }}
           MG_HEAD: ${{ github.event.merge_group.head_sha }}
+          BASE_REF: ${{ github.base_ref }}
+          MG_BASE_REF: ${{ github.event.merge_group.base_ref }}
+          REF: ${{ github.ref }}
         run: |
           set -euo pipefail
+          # The release cut always runs the advisory scans, before any diff shortcut.
+          for target in "$BASE_REF" "${MG_BASE_REF#refs/heads/}" "${REF#refs/heads/}"; do
+            if [ "$target" = release-v0.4.2 ]; then
+              echo "advisory=true" >> "$GITHUB_OUTPUT"
+              echo "Release cut: the advisory scans run in full."
+              exit 0
+            fi
+          done
           case "$EVENT" in
             pull_request) changed=$(git diff --name-only HEAD^1 HEAD) ;;
             merge_group) changed=$(git diff --name-only "$MG_BASE" "$MG_HEAD") ;;
@@ -1345,6 +1377,8 @@ jobs:
   shell-scripts:
     name: Shell scripts
     runs-on: ubuntu-24.04
+    # personal-cfo-56w.6: job timeout. Measured over 40 successful CI runs: p95 1.2 min, max 1.3.
+    timeout-minutes: 10
     if: github.event_name == 'workflow_dispatch' || (github.event.repository.private == false && github.event_name != 'schedule')
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -1356,6 +1390,11 @@ jobs:
             bash -n "$f"
           done
           echo "All scripts/*.sh and scripts/tests/*.test.sh pass bash -n."
+
+      # personal-cfo-56w.6: every job has a timeout, and an apt step goes through scripts/ci-apt-install.sh.
+      # (scripts/tests/check-workflow-timeouts.test.sh proves the guard fails on a job without one.)
+      - name: Every job has a timeout
+        run: bash scripts/check-workflow-timeouts.sh
 
       - name: Run shell tests
         run: |
@@ -1375,6 +1414,8 @@ jobs:
   runner-canary:
     name: Runner image canary (ubuntu-latest, not required)
     runs-on: ubuntu-latest
+    # personal-cfo-56w.6: job timeout. Measured over 40 successful CI runs: p95 1.4 min, max 1.4.
+    timeout-minutes: 10
     if: github.event_name == 'workflow_dispatch' || (github.event.repository.private == false && github.event_name != 'schedule')
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -1444,6 +1485,8 @@ jobs:
     name: Desktop crate gate (visibility and changed paths)
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
+    # personal-cfo-56w.6: job timeout. Measured over 40 successful CI runs: p95 0.1 min.
+    timeout-minutes: 5
     outputs:
       check: ${{ steps.decide.outputs.check }}
     steps:
@@ -1453,7 +1496,7 @@ jobs:
       # The desktop crate depends on crates/** by path, so a change there runs the check too.
       - name: Detect changed files
         id: filter
-        if: github.event_name == 'pull_request'
+        if: github.base_ref == 'main'
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           base: main
@@ -1472,9 +1515,22 @@ jobs:
           EVENT: ${{ github.event_name }}
           PRIVATE: ${{ github.event.repository.private }}
           CODE_CHANGED: ${{ steps.filter.outputs.code }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
           check=false
+          # A pull request into the release cut builds whatever it changes.
+          if [ "$BASE_REF" = release-v0.4.2 ]; then CODE_CHANGED=true; fi
+          # A missing or unknown input fails this job, so the verdict fails: never a skipped build.
+          invalid() { echo "::error::cannot decide whether to build: $1"; exit 1; }
+          case "$EVENT" in
+            workflow_dispatch) ;;
+            pull_request | push | merge_group)
+              case "$PRIVATE" in true | false) ;; *) invalid "repository visibility is '$PRIVATE'" ;; esac
+              if [ "$EVENT" = pull_request ] && [ -z "$BASE_REF" ]; then invalid "no base ref"; fi
+              ;;
+            *) invalid "unrecognized event '$EVENT'" ;;
+          esac
           case "$EVENT" in
             workflow_dispatch)
               check=true
@@ -1592,6 +1648,8 @@ jobs:
   main-red-alert:
     name: Alert if main is red
     runs-on: ubuntu-24.04
+    # personal-cfo-56w.6: job timeout. Measured over 40 successful CI runs: skipped unless main is red; a few API calls.
+    timeout-minutes: 5
     needs: [rust, frontend, ipc-codegen, security-scan, shell-scripts, desktop-nondesktop-check, desktop-nondesktop-build-arm64, desktop-nondesktop-build-intel]
     if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.private == false && contains(needs.*.result, 'failure') }}
     permissions:
@@ -1647,6 +1705,8 @@ jobs:
   main-red-resolve:
     name: Close the main-red alert when main is green
     runs-on: ubuntu-24.04
+    # personal-cfo-56w.6: job timeout. Measured over 40 successful CI runs: p95 0.2 min.
+    timeout-minutes: 5
     needs: [rust, frontend, ipc-codegen, security-scan, shell-scripts, desktop-nondesktop-check]
     if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.private == false && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     permissions:

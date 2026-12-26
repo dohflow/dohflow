@@ -10,46 +10,86 @@ use sha2::{Digest, Sha256};
 use std::{fs, io::Write, path::Path};
 use vault_crypto::{derive_kek, unwrap_dek, VaultEnvelope};
 
-/// The linked engine's `sqlite_source_id()` — SQLite 3.51.3 as packaged in
-/// SQLCipher 4.14.0 community (`libsqlite3-sys` 0.38.2; amalgamation SHA-256
-/// `ea0bf0b08f688ca5d9312b2e33e7f81b3f4ae54b5016fb062ae1f2632a30a1b9`). Must
+/// The linked engine's `sqlite_source_id()` — SQLite 3.54.1 as packaged in
+/// SQLCipher 4.20.0 community (`libsqlite3-sys` 0.40.0, `sqlcipher-src` 420.0.0; amalgamation
+/// `sqlcipher/sqlcipher.c` SHA-256
+/// `8cd2347d18886fee4651153fabeeeffb7cec008700987dab1c00261febc4220f`). Must
 /// match `docs/architecture/stack.md`.
 const SOURCE_ID: &str =
-    "2026-03-13 10:38:09 737ae4a34738ffa0c3ff7f9bb18df914dd1cad163f28fd6b6e114a344fe6alt1";
-const FIXTURE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../finance-kernel/tests/fixtures/sqlcipher-4.5.7.json"
-);
-const STATE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/sqlcipher-4.5.7-state.json"
-);
+    "2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6alt1";
+
+/// One shipped engine generation: its frozen corpus (in `finance-kernel`) and the complete logical
+/// state read from that corpus on that engine (in this crate). Oldest first; appended when the
+/// engine moves, never edited or removed.
+struct Generation {
+    /// `rusqlite::version()` and `sqlite_source_id()` of the engine the state was captured on.
+    sqlite: &'static str,
+    source_id: &'static str,
+    /// The frozen corpus, relative to `finance-kernel/tests/fixtures`.
+    fixture: &'static str,
+    /// The frozen logical state, relative to this crate's `tests/fixtures`.
+    state: &'static str,
+    /// The synthetic password the corpus vault was created with.
+    password: &'static [u8],
+}
+
+const GENERATIONS: [Generation; 2] = [
+    Generation {
+        sqlite: "3.45.3",
+        source_id:
+            "2024-04-15 13:34:05 8653b758870e6ef0c98d46b3ace27849054af85da891eb121e9aaa537f1ealt1",
+        fixture: "sqlcipher-4.5.7.json",
+        state: "sqlcipher-4.5.7-state.json",
+        password: b"synthetic outgoing engine compatibility password",
+    },
+    // Mechanically packaged from the synthetic v0.4.1 schema-68 test-overlay capture taken
+    // before the move to SQLCipher 4.20.0 / SQLite 3.54.1 (see tests/fixtures/README.md).
+    Generation {
+        sqlite: "3.51.3",
+        source_id:
+            "2026-03-13 10:38:09 737ae4a34738ffa0c3ff7f9bb18df914dd1cad163f28fd6b6e114a344fe6alt1",
+        fixture: "sqlcipher-4.14.0.json",
+        state: "sqlcipher-4.14.0-state.json",
+        password: b"synthetic v042 baseline password",
+    },
+];
+
+fn fixture_path(generation: &Generation) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../finance-kernel/tests/fixtures")
+        .join(generation.fixture)
+}
+
+fn state_path(generation: &Generation) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(generation.state)
+}
 
 fn decode(artifact: &Value) -> Vec<u8> {
     let bytes = STANDARD
         .decode(artifact["base64"].as_str().unwrap())
         .unwrap();
     assert_eq!(
-        format!("{:x}", Sha256::digest(&bytes)),
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
         artifact["sha256"].as_str().unwrap()
     );
     bytes
 }
 
-fn fixture_connection(root: &Path, with_wal: bool) -> Connection {
-    let corpus: Value = serde_json::from_slice(&fs::read(FIXTURE).unwrap()).unwrap();
+fn fixture_connection(generation: &Generation, root: &Path, with_wal: bool) -> Connection {
+    let corpus: Value =
+        serde_json::from_slice(&fs::read(fixture_path(generation)).unwrap()).unwrap();
     let files = corpus["files"].as_object().unwrap();
     fs::write(root.join("vault.db"), decode(&files["vault.db"])).unwrap();
     if with_wal {
         fs::write(root.join("vault.db-wal"), decode(&files["vault.db-wal"])).unwrap();
     }
     let envelope = VaultEnvelope::from_bytes(&decode(&files["vault.db.envelope"])).unwrap();
-    let kek = derive_kek(
-        b"synthetic outgoing engine compatibility password",
-        &envelope.salt,
-        &envelope.kdf,
-    )
-    .unwrap();
+    let kek = derive_kek(generation.password, &envelope.salt, &envelope.kdf).unwrap();
     let dek = unwrap_dek(&kek, &envelope.wrapped).unwrap();
     let key: String = dek
         .expose_bytes()
@@ -72,8 +112,7 @@ fn sql_state(conn: &Connection) -> Value {
         let mut stmt = conn.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
         let columns = stmt
             .column_names()
-            .iter()
-            .map(|name| (*name).to_owned())
+            .map(|name| name.to_owned())
             .collect::<Vec<_>>();
         let mut records: Vec<Value> = stmt
             .query_map([], |row| {
@@ -118,19 +157,19 @@ fn linked_sqlcipher_source_and_provider_match_the_pin() {
     );
 }
 
-#[test]
-#[ignore = "manual outgoing SQL-state capture; requires G3M5_STATE_PATH; never overwrites"]
-fn capture_outgoing_sql_state() {
-    assert_eq!(rusqlite::version(), "3.45.3");
+/// Read the generation's corpus on the linked engine, which must be the generation's, and write
+/// the complete logical state to a NEW file (never replacing one).
+fn capture_state(generation: &Generation) {
+    assert_eq!(rusqlite::version(), generation.sqlite);
     let mut state = serde_json::Map::new();
     for (name, wal) in [("settled", false), ("committed_wal", true)] {
         let dir = tempfile::tempdir().unwrap();
-        let conn = fixture_connection(dir.path(), wal);
+        let conn = fixture_connection(generation, dir.path(), wal);
         assert_eq!(
             conn.query_row("SELECT sqlite_source_id()", [], |row| row
                 .get::<_, String>(0))
                 .unwrap(),
-            SOURCE_ID
+            generation.source_id
         );
         state.insert(name.into(), sql_state(&conn));
     }
@@ -146,21 +185,44 @@ fn capture_outgoing_sql_state() {
 }
 
 #[test]
+#[ignore = "manual outgoing SQL-state capture; requires G3M5_STATE_PATH; never overwrites"]
+fn capture_outgoing_sql_state() {
+    capture_state(&GENERATIONS[0]);
+}
+
+/// Manual 4.14.0 / 3.51.3 state helper inherited from #371 (personal-cfo-5vto5). It did not
+/// generate the checked-in state. Run only on a commit BEFORE the engine moved, after the 4.14.0
+/// corpus is checked in.
+#[test]
+#[ignore = "manual outgoing SQL-state capture; requires G3M5_STATE_PATH; never overwrites"]
+fn capture_outgoing_sql_state_4_14_0() {
+    capture_state(&GENERATIONS[1]);
+}
+
+#[test]
 fn frozen_canonical_tables_audit_and_migration_history_are_identical() {
-    let expected: Value = serde_json::from_slice(&fs::read(STATE).unwrap()).unwrap();
-    for (name, wal) in [("settled", false), ("committed_wal", true)] {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = fixture_connection(dir.path(), wal);
-        assert_eq!(sql_state(&conn), expected[name]);
-        let integrity: String = conn
-            .pragma_query_value(None, "integrity_check", |row| row.get(0))
-            .unwrap();
-        assert_eq!(integrity, "ok");
-        assert!(!conn
-            .prepare("PRAGMA foreign_key_check")
-            .unwrap()
-            .exists([])
-            .unwrap());
+    for generation in &GENERATIONS {
+        let expected: Value =
+            serde_json::from_slice(&fs::read(state_path(generation)).unwrap()).unwrap();
+        for (name, wal) in [("settled", false), ("committed_wal", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let conn = fixture_connection(generation, dir.path(), wal);
+            assert_eq!(
+                sql_state(&conn),
+                expected[name],
+                "{} {name}",
+                generation.fixture
+            );
+            let integrity: String = conn
+                .pragma_query_value(None, "integrity_check", |row| row.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok");
+            assert!(!conn
+                .prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap());
+        }
     }
 }
 
