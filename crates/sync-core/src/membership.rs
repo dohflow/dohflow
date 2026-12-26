@@ -52,6 +52,10 @@ const MAX_MEMBERSHIP_BODY: usize = 2560;
 /// The longest epoch body: a header and at most 1024 recipients of at most 2,364 bytes each.
 pub const MAX_EPOCH_BODY: usize = 512 + MAX_RECIPIENTS * 2364;
 const SIGNATURE_LEN: usize = 64;
+/// Largest encoded signed membership record, including the u32 length and signature.
+pub const MAX_MEMBERSHIP_RECORD_LEN: usize = 4 + MAX_MEMBERSHIP_BODY + SIGNATURE_LEN;
+/// Largest encoded signed epoch record, including the u32 length and signature.
+pub const MAX_EPOCH_RECORD_LEN: usize = 4 + MAX_EPOCH_BODY + SIGNATURE_LEN;
 
 /// A fingerprint of a device's keys (C.3): `SHA-256(label "dohflow/device-fpr/v1" ‖ u16 suite_id ‖
 /// u16 kem_id ‖ key32 ed25519_pk ‖ bytes(2048) kem_public_key)`.

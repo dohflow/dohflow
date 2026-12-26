@@ -17,7 +17,10 @@
 
 use platform_traits::{RollbackWitness, VerifiedMark};
 use rusqlite::{params, Connection};
-use sync_core::membership::{extend, SignedRecord, VerifiedState, MAX_CHAIN_LEN, MAX_EPOCH_BODY};
+use sync_core::membership::{
+    extend, SignedRecord, VerifiedState, MAX_CHAIN_LEN, MAX_EPOCH_BODY, MAX_EPOCH_RECORD_LEN,
+    MAX_MEMBERSHIP_RECORD_LEN,
+};
 use thiserror::Error;
 use uuid::Uuid;
 use vault_crypto::sync_counter::{verified_mark_of, VerifiedStateError, VerifiedStateGuard};
@@ -25,8 +28,12 @@ use vault_crypto::sync_counter::{verified_mark_of, VerifiedStateError, VerifiedS
 use crate::sync_genesis::{self, GenesisState, GenesisStoreError, PersistedGenesis};
 use crate::{DbError, DbWorker, WorkerState};
 
-/// The longest stored record: a 4-byte length, the body and a 64-byte signature.
-const MAX_RECORD_LEN: usize = 4 + MAX_EPOCH_BODY + 64;
+// Keep an oversized optional record distinct from a rotation's genuine NULL.
+const SELECT_ROWS: &str = "SELECT ordinal, position_be,
+    CASE WHEN typeof(epoch_record) = 'blob' AND length(epoch_record) BETWEEN 1 AND ?1 THEN epoch_record END,
+    CASE WHEN typeof(membership_record) = 'blob' AND length(membership_record) BETWEEN 1 AND ?2 THEN membership_record END,
+    membership_record IS NOT NULL
+    FROM sync_epoch_map ORDER BY ordinal";
 
 /// One row of the map.
 #[derive(Clone, PartialEq, Eq)]
@@ -39,6 +46,32 @@ pub struct EpochMapEntry {
     pub epoch_record: Vec<u8>,
     /// The signed membership record this epoch record brought; `None` for a forced rotation.
     pub membership_record: Option<Vec<u8>>,
+}
+
+impl EpochMapEntry {
+    fn within_bounds(&self) -> bool {
+        (1..=MAX_EPOCH_RECORD_LEN).contains(&self.epoch_record.len())
+            && self
+                .membership_record
+                .as_ref()
+                .is_none_or(|m| (1..=MAX_MEMBERSHIP_RECORD_LEN).contains(&m.len()))
+    }
+}
+
+fn bounded_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<EpochMapEntry>> {
+    let Some(epoch_record) = row.get(2)? else {
+        return Ok(None);
+    };
+    let membership_record: Option<Vec<u8>> = row.get(3)?;
+    if membership_record.is_none() && row.get::<_, bool>(4)? {
+        return Ok(None);
+    }
+    Ok(Some(EpochMapEntry {
+        ordinal: row.get(0)?,
+        position: u64::from_be_bytes(row.get(1)?),
+        epoch_record,
+        membership_record,
+    }))
 }
 
 impl core::fmt::Debug for EpochMapEntry {
@@ -150,75 +183,72 @@ const ROLLED_BACK: EpochMapError = EpochMapError::Verified(VerifiedStateError::S
 struct Stored {
     genesis: Option<PersistedGenesis>,
     entries: Vec<EpochMapEntry>,
+    state: VerifiedState,
     damaged: bool,
+}
+
+impl Stored {
+    // Stop on the first bad row, rather than retaining an unverified suffix.
+    fn accept(&mut self, entry: EpochMapEntry) -> bool {
+        if follows(&self.entries, &entry) {
+            if let Some(next) = step(&self.state, &entry) {
+                self.state = next;
+                self.entries.push(entry);
+                return true;
+            }
+        }
+        self.damaged = true;
+        false
+    }
 }
 
 /// Read the logical map of `vault_id`. The caller holds one snapshot.
 fn read(conn: &Connection, vault_id: &[u8; 16]) -> Result<Stored, EpochMapError> {
-    let genesis = sync_genesis::load(conn)?;
-    let mut entries = Vec::new();
-    if let Some(genesis) = &genesis {
+    let mut stored = Stored {
+        genesis: None,
+        entries: Vec::new(),
+        state: VerifiedState::empty(*vault_id),
+        damaged: false,
+    };
+    let genesis = match sync_genesis::load(conn) {
+        Err(GenesisStoreError::Corrupt) => {
+            stored.damaged = true;
+            return Ok(stored);
+        }
+        result => result?,
+    };
+    if let Some(genesis) = genesis {
         if genesis.vault_id != *vault_id {
             return Err(EpochMapError::Corrupt);
         }
-        entries.push(EpochMapEntry {
+        if !stored.accept(EpochMapEntry {
             ordinal: 1,
             position: 0,
             epoch_record: genesis.epoch_record.clone(),
             membership_record: Some(genesis.membership_record.clone()),
-        });
+        }) {
+            return Ok(stored);
+        }
+        stored.genesis = Some(genesis);
     }
-    // A record past its bound is never read out, and rows past the chain bound are never read.
-    let bound = i64::try_from(MAX_RECORD_LEN).map_err(|_| EpochMapError::Corrupt)?;
-    let mut statement = conn
-        .prepare(
-            "SELECT ordinal, position_be,
-                    CASE WHEN length(epoch_record) <= ?1 THEN epoch_record END,
-                    CASE WHEN length(membership_record) <= ?1 THEN membership_record END,
-                    COALESCE(length(membership_record) > ?1, 0)
-             FROM sync_epoch_map ORDER BY ordinal",
-        )
+    let mut statement = conn.prepare(SELECT_ROWS).map_err(unavailable)?;
+    let mut rows = statement
+        .query(params![MAX_EPOCH_RECORD_LEN, MAX_MEMBERSHIP_RECORD_LEN])
         .map_err(unavailable)?;
-    let rows = statement
-        .query_map([bound], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, [u8; 8]>(1)?,
-                r.get::<_, Option<Vec<u8>>>(2)?,
-                r.get::<_, Option<Vec<u8>>>(3)?,
-                r.get::<_, bool>(4)?,
-            ))
-        })
-        .map_err(unavailable)?;
-    let mut damaged = false;
-    for row in rows {
-        let (ordinal, position, epoch_record, membership_record, long_membership) =
-            row.map_err(unavailable)?;
-        let Some(epoch_record) =
-            epoch_record.filter(|_| !long_membership && entries.len() < MAX_CHAIN_LEN)
-        else {
-            damaged = true;
-            break;
-        };
-        let entry = EpochMapEntry {
-            ordinal: u64::try_from(ordinal).map_err(|_| EpochMapError::Corrupt)?,
-            position: u64::from_be_bytes(position),
-            epoch_record,
-            membership_record,
-        };
-        // A gap, a second root or a position that goes back ends what may be read: the rows
-        // above it are never promoted.
-        if !follows(&entries, &entry) {
-            damaged = true;
+    while let Some(row) = rows.next().map_err(unavailable)? {
+        if stored.entries.len() >= MAX_CHAIN_LEN {
+            stored.damaged = true;
             break;
         }
-        entries.push(entry);
+        let Some(entry) = bounded_entry(row).map_err(unavailable)? else {
+            stored.damaged = true;
+            break;
+        };
+        if !stored.accept(entry) {
+            break;
+        }
     }
-    Ok(Stored {
-        genesis,
-        entries,
-        damaged,
-    })
+    Ok(stored)
 }
 
 /// Whether `entry` is the row that may come after `entries`.
@@ -229,47 +259,24 @@ fn follows(entries: &[EpochMapEntry], entry: &EpochMapEntry) -> bool {
             .map_or(entry.position == 0, |last| entry.position >= last.position)
 }
 
-/// The chain the leading rows verify to. `complete` says every row did.
-struct Replayed {
-    state: VerifiedState,
-    /// The mark of the first `prefix` rows, if they all verified.
-    prefix_mark: Option<VerifiedMark>,
-    complete: bool,
-}
-
 /// The chain after one more row, which brings exactly one new epoch record and at most the one
 /// membership record it names.
 fn step(state: &VerifiedState, entry: &EpochMapEntry) -> Option<VerifiedState> {
-    let memberships: Vec<&[u8]> = entry.membership_record.iter().map(Vec::as_slice).collect();
-    let next = extend(state, &memberships, &[entry.epoch_record.as_slice()]).ok()?;
+    let membership = entry.membership_record.as_deref();
+    let next = extend(
+        state,
+        membership.as_slice(),
+        &[entry.epoch_record.as_slice()],
+    )
+    .ok()?;
     let id = SignedRecord::parse(&entry.epoch_record, MAX_EPOCH_BODY)
         .ok()?
         .id();
     // `extend` accepts a repeat of a held record; a row never is one.
     (next.epoch_head_id() == Some(id)
         && state.epoch_head_id() != Some(id)
-        && next.head_version() == state.head_version() + memberships.len() as u64)
-        .then_some(next)
-}
-
-/// Verify the rows one at a time, up to the first that does not.
-fn replay(vault_id: &[u8; 16], entries: &[EpochMapEntry], prefix: Option<u64>) -> Replayed {
-    let mut replayed = Replayed {
-        state: VerifiedState::empty(*vault_id),
-        prefix_mark: None,
-        complete: false,
-    };
-    for entry in entries {
-        let Some(next) = step(&replayed.state, entry) else {
-            return replayed;
-        };
-        replayed.state = next;
-        if prefix == Some(entry.ordinal) {
-            replayed.prefix_mark = verified_mark_of(&replayed.state, entry.ordinal);
-        }
-    }
-    replayed.complete = true;
-    replayed
+        && next.head_version() == state.head_version() + u64::from(membership.is_some()))
+    .then_some(next)
 }
 
 /// Judge the stored map against what the witness holds. Changes nothing. Loss or divergence the
@@ -283,23 +290,30 @@ fn judge(
     let Stored {
         genesis,
         entries,
+        state,
         damaged,
     } = stored;
     let real = witnessed.filter(|mark| !mark.is_birth());
     if witnessed.is_none() && (damaged || !entries.is_empty()) {
         return Err(ROLLED_BACK);
     }
-    let replayed = replay(vault_id, &entries, real.map(|mark| mark.positioned_records));
+    let mark = verified_mark_of(&state, entries.len() as u64);
     // The witnessed prefix first, whatever is above it. All five fields: progress alone would
     // accept a longer chain that replaced a record.
-    if real.is_some() && replayed.prefix_mark != real {
-        return Err(ROLLED_BACK);
+    if let Some(prior) = real.filter(|prior| Some(*prior) != mark) {
+        let count = usize::try_from(prior.positioned_records).map_err(|_| ROLLED_BACK)?;
+        let prefix = entries.get(..count).ok_or(ROLLED_BACK)?;
+        let prefix_state = prefix
+            .iter()
+            .try_fold(VerifiedState::empty(*vault_id), |s, e| step(&s, e))
+            .ok_or(ROLLED_BACK)?;
+        if verified_mark_of(&prefix_state, prior.positioned_records) != Some(prior) {
+            return Err(ROLLED_BACK);
+        }
     }
-    if damaged || !replayed.complete {
+    if damaged {
         return Err(EpochMapError::Corrupt);
     }
-    let state = replayed.state;
-    let mark = verified_mark_of(&state, entries.len() as u64);
     Ok(VerifiedEpochMap {
         genesis,
         entries,
@@ -332,14 +346,10 @@ pub(crate) fn loaded_mark(conn: &Connection) -> Result<Option<VerifiedMark>, Epo
         None => vault_id_of(conn)?,
     };
     let stored = read(conn, &vault_id)?;
-    let replayed = replay(&vault_id, &stored.entries, None);
-    if stored.damaged || !replayed.complete {
+    if stored.damaged {
         return Err(EpochMapError::Corrupt);
     }
-    Ok(verified_mark_of(
-        &replayed.state,
-        stored.entries.len() as u64,
-    ))
+    Ok(verified_mark_of(&stored.state, stored.entries.len() as u64))
 }
 
 fn read_snapshot(conn: &Connection, vault_id: &[u8; 16]) -> Result<Stored, EpochMapError> {
@@ -449,25 +459,29 @@ impl DbWorker {
         let Some(prior) = held.mark.filter(|_| published) else {
             return Err(EpochMapError::NotExtendable);
         };
-        let mut all = held.entries.clone();
+        let mut all = held.entries;
+        let held_len = all.len();
+        let mut state = held.state;
         for record in records {
             let at = usize::try_from(record.ordinal).map_err(|_| EpochMapError::Invalid)?;
             if (1..=all.len()).contains(&at) {
                 if all[at - 1] != *record {
                     return Err(EpochMapError::Invalid);
                 }
-            } else if follows(&all, record) && all.len() < MAX_CHAIN_LEN {
+            } else if follows(&all, record) && all.len() < MAX_CHAIN_LEN && record.within_bounds() {
+                state = step(&state, record).ok_or(EpochMapError::Invalid)?;
                 all.push(record.clone());
             } else {
                 return Err(EpochMapError::Invalid);
             }
         }
-        let fresh = &all[held.entries.len()..];
+        let fresh = &all[held_len..];
         if fresh.is_empty() {
-            return Ok(held);
-        }
-        if !replay(&vault_id, &all, None).complete {
-            return Err(EpochMapError::Invalid);
+            return Ok(VerifiedEpochMap {
+                entries: all,
+                state,
+                ..held
+            });
         }
 
         commit_durably(&guard.conn, |tx| {
@@ -502,5 +516,47 @@ impl DbWorker {
         let mark = committed.mark.ok_or(EpochMapError::Corrupt)?;
         VerifiedStateGuard::new(witness).advance_from(&vault_id, &prior, &mark)?;
         Ok(committed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_and_append_limits_apply_before_parsing() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE sync_epoch_map (ordinal INTEGER PRIMARY KEY, position_be BLOB, epoch_record BLOB, membership_record BLOB)").unwrap();
+        for (epoch, membership, accepted) in [
+            (MAX_EPOCH_RECORD_LEN, Some(MAX_MEMBERSHIP_RECORD_LEN), true),
+            (MAX_EPOCH_RECORD_LEN, None, true),
+            (MAX_EPOCH_RECORD_LEN + 1, None, false),
+            (1, Some(MAX_MEMBERSHIP_RECORD_LEN + 1), false),
+        ] {
+            let entry = EpochMapEntry {
+                ordinal: 2,
+                position: 1,
+                epoch_record: vec![0; epoch],
+                membership_record: membership.map(|n| vec![0; n]),
+            };
+            assert_eq!(entry.within_bounds(), accepted);
+            conn.execute(
+                "INSERT OR REPLACE INTO sync_epoch_map VALUES (2, ?1, ?2, ?3)",
+                params![
+                    1_u64.to_be_bytes(),
+                    entry.epoch_record,
+                    entry.membership_record
+                ],
+            )
+            .unwrap();
+            let mut stmt = conn.prepare(SELECT_ROWS).unwrap();
+            let loaded = stmt
+                .query_row(
+                    params![MAX_EPOCH_RECORD_LEN, MAX_MEMBERSHIP_RECORD_LEN],
+                    bounded_entry,
+                )
+                .unwrap();
+            assert_eq!(loaded, accepted.then_some(entry));
+        }
     }
 }

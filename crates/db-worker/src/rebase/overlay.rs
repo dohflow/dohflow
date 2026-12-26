@@ -1575,6 +1575,17 @@ fn pk_columns(conn: &Connection, table: &str) -> Result<Vec<String>, rusqlite::E
 }
 
 fn read_table(conn: &Connection, spec: &Spec) -> Result<TableImage, rusqlite::Error> {
+    // Check the logical count (including a founder) before allocating the image.
+    if spec.table == "sync_epoch_map" {
+        let count: usize = conn.query_row(
+            "SELECT (SELECT count(*) FROM sync_epoch_map) + (SELECT count(*) FROM sync_genesis)",
+            [],
+            |r| r.get(0),
+        )?;
+        if count > sync_core::membership::MAX_CHAIN_LEN {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
     let columns = columns_of(conn, spec.table)?;
     let pk_names = pk_columns(conn, spec.table)?;
     let pk = pk_names
@@ -1593,13 +1604,8 @@ fn read_table(conn: &Connection, spec: &Spec) -> Result<TableImage, rusqlite::Er
         "SELECT {select} FROM {}{filter}",
         quote(spec.table)
     ))?;
-    let width = columns.len();
     let mut rows = stmt
-        .query_map([], |r| {
-            (0..width)
-                .map(|i| r.get::<_, Value>(i))
-                .collect::<Result<Vec<_>, _>>()
-        })?
+        .query_map([], |r| image_row(r, spec.table, &columns))?
         .collect::<Result<Vec<_>, _>>()?;
     rows.sort_by_key(|row| key_bytes(row));
     Ok(TableImage {
@@ -1608,6 +1614,35 @@ fn read_table(conn: &Connection, spec: &Spec) -> Result<TableImage, rusqlite::Er
         pk,
         rows,
     })
+}
+
+// Preservation copies opaque records without replaying them. Check borrowed values before
+// converting them to owned Values, both on capture and on scratch comparisons.
+fn image_row(
+    row: &rusqlite::Row<'_>,
+    table: &str,
+    columns: &[String],
+) -> rusqlite::Result<Vec<Value>> {
+    use sync_core::membership::{MAX_EPOCH_RECORD_LEN, MAX_MEMBERSHIP_RECORD_LEN};
+    if matches!(table, "sync_genesis" | "sync_epoch_map") {
+        for (i, column) in columns.iter().enumerate() {
+            let limit = match column.as_str() {
+                "membership_record" => MAX_MEMBERSHIP_RECORD_LEN,
+                "epoch_record" => MAX_EPOCH_RECORD_LEN,
+                _ => continue,
+            };
+            match row.get_ref(i)? {
+                rusqlite::types::ValueRef::Blob(bytes) if (1..=limit).contains(&bytes.len()) => (),
+                rusqlite::types::ValueRef::Null
+                    if table == "sync_epoch_map" && column == "membership_record" =>
+                {
+                    ()
+                }
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            }
+        }
+    }
+    (0..columns.len()).map(|i| row.get(i)).collect()
 }
 
 /// The row of `table` with primary key `key`, in the scratch vault.
@@ -1632,18 +1667,13 @@ fn row_by_key(
         .map(|(i, &column)| format!("{} = ?{}", quote(&table.columns[column]), i + 1))
         .collect::<Vec<_>>()
         .join(" AND ");
-    let width = table.columns.len();
     let mut stmt = conn.prepare(&format!(
         "SELECT {select} FROM {} WHERE {predicate}",
         quote(table.table)
     ))?;
     let mut rows = stmt.query(params_from_iter(key.iter()))?;
     match rows.next()? {
-        Some(r) => Ok(Some(
-            (0..width)
-                .map(|i| r.get::<_, Value>(i))
-                .collect::<Result<_, _>>()?,
-        )),
+        Some(r) => image_row(r, table.table, &table.columns).map(Some),
         None => Ok(None),
     }
 }

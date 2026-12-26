@@ -28,7 +28,7 @@
 //! bootstrap on its own, because the vault holds changes the service's snapshot lacks.
 
 use rusqlite::{params, Connection, OptionalExtension};
-use sync_core::membership::verify_chain;
+use sync_core::membership::{verify_chain, MAX_EPOCH_RECORD_LEN, MAX_MEMBERSHIP_RECORD_LEN};
 use thiserror::Error;
 
 use crate::DbError;
@@ -168,13 +168,13 @@ fn unavailable(_: rusqlite::Error) -> GenesisStoreError {
 /// `vault_id`, `membership_record`, `epoch_record`, `state`, `export_high_water`,
 /// `genesis_snapshot_id` and `genesis_container_sha256` as the table stores them.
 type GenesisRow = (
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    String,
+    [u8; 16],
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<GenesisState>,
     Option<i64>,
-    Option<Vec<u8>>,
-    Option<Vec<u8>>,
+    Option<[u8; 16]>,
+    Option<[u8; 32]>,
 );
 
 /// The persisted genesis, if any.
@@ -184,16 +184,19 @@ type GenesisRow = (
 pub fn load(conn: &Connection) -> Result<Option<PersistedGenesis>, GenesisStoreError> {
     let row: Option<GenesisRow> = conn
         .query_row(
-            "SELECT vault_id, membership_record, epoch_record, state, export_high_water,
+            "SELECT vault_id,
+                    CASE WHEN typeof(membership_record) = 'blob' AND length(membership_record) BETWEEN 1 AND ?1 THEN membership_record END,
+                    CASE WHEN typeof(epoch_record) = 'blob' AND length(epoch_record) BETWEEN 1 AND ?2 THEN epoch_record END,
+                    state, export_high_water,
                     genesis_snapshot_id, genesis_container_sha256
              FROM sync_genesis WHERE singleton = 1",
-            [],
+            params![MAX_MEMBERSHIP_RECORD_LEN, MAX_EPOCH_RECORD_LEN],
             |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
                     r.get(2)?,
-                    r.get(3)?,
+                    r.get_ref(3)?.as_str().ok().and_then(GenesisState::parse),
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
@@ -205,21 +208,15 @@ pub fn load(conn: &Connection) -> Result<Option<PersistedGenesis>, GenesisStoreE
     row.map(
         |(vault_id, membership_record, epoch_record, state, high_water, snapshot_id, digest)| {
             Ok(PersistedGenesis {
-                vault_id: vault_id
-                    .try_into()
-                    .map_err(|_| GenesisStoreError::Corrupt)?,
-                membership_record,
-                epoch_record,
-                state: GenesisState::parse(&state).ok_or(GenesisStoreError::Corrupt)?,
+                vault_id,
+                membership_record: membership_record.ok_or(GenesisStoreError::Corrupt)?,
+                epoch_record: epoch_record.ok_or(GenesisStoreError::Corrupt)?,
+                state: state.ok_or(GenesisStoreError::Corrupt)?,
                 export_high_water: high_water
                     .map(|mark| u64::try_from(mark).map_err(|_| GenesisStoreError::Corrupt))
                     .transpose()?,
-                genesis_snapshot_id: snapshot_id
-                    .map(|id| id.try_into().map_err(|_| GenesisStoreError::Corrupt))
-                    .transpose()?,
-                genesis_container_sha256: digest
-                    .map(|d| d.try_into().map_err(|_| GenesisStoreError::Corrupt))
-                    .transpose()?,
+                genesis_snapshot_id: snapshot_id,
+                genesis_container_sha256: digest,
             })
         },
     )

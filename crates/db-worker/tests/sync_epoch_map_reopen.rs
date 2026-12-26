@@ -526,6 +526,50 @@ fn a_bad_row_above_the_witnessed_prefix_is_corrupt_and_raises_nothing() {
 }
 
 #[test]
+fn oversized_records_are_not_loaded_preserved_or_appended() {
+    use sync_core::membership::{MAX_EPOCH_RECORD_LEN, MAX_MEMBERSHIP_RECORD_LEN};
+    for membership in [true, false] {
+        let (mut vault, worker) = Vault::published();
+        let root = vault.chain.mark();
+        vault.chain.rotation(3);
+        let mut offered = vault.chain.entries[1].clone();
+        let statement = if membership {
+            offered.membership_record = Some(vec![0; MAX_MEMBERSHIP_RECORD_LEN + 1]);
+            "UPDATE sync_genesis SET membership_record = zeroblob(?1)"
+        } else {
+            offered.epoch_record = vec![0; MAX_EPOCH_RECORD_LEN + 1];
+            "UPDATE sync_genesis SET epoch_record = zeroblob(?1)"
+        };
+        assert_eq!(
+            vault.append(&worker, std::slice::from_ref(&offered)),
+            Err(EpochMapError::Invalid)
+        );
+        assert_eq!(rows(&worker), 0);
+        insert_row(&worker, &offered);
+        assert_eq!(vault.admit(&worker), Err(EpochMapError::Corrupt));
+        assert!(worker.capture_preservation().is_err());
+        assert_eq!(rows(&worker), 1);
+        assert_eq!(vault.witnessed(), Some(root));
+
+        let (vault, worker) = Vault::published();
+        let len = offered
+            .membership_record
+            .as_ref()
+            .unwrap_or(&offered.epoch_record)
+            .len();
+        let conn = worker.read_connection().unwrap();
+        conn.execute(statement, [len]).unwrap();
+        assert_eq!(
+            sync_genesis::load(&conn),
+            Err(sync_genesis::GenesisStoreError::Corrupt)
+        );
+        assert_eq!(vault.admit(&worker), Err(ROLLED_BACK));
+        assert!(worker.capture_preservation().is_err());
+        assert_eq!(vault.witnessed(), Some(vault.chain.mark()));
+    }
+}
+
+#[test]
 fn a_map_of_the_wrong_shape_is_corrupt_and_no_prefix_of_it_is_used() {
     // A second root beside the genesis.
     let (vault, worker) = Vault::published();
