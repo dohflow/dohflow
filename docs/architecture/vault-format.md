@@ -294,6 +294,7 @@ synthetic no-app recovery test before any such public claim.
   door, and that a client MUST run the receiver checks on the exact bytes it uploads), binds the
   receiver-check rule set to `engine_version`, and adds the typed failure
   `AuthenticatedEnvelopeInvalid` to C.11. No wire layout or vector changes.
+- `spec-version = 63` (personal-cfo-elciw, no schema change; provisional: it settles at merge, in merge order with 55 to 62) amends C.6 freshness rule 5: a device may fetch the membership chain and the epoch chain again in every Sync cycle instead of persisting them, on four conditions. (a) It verifies both chains again in full, from the genesis it has accepted and with every check of C.6, before it seals, opens or installs anything in that cycle. (b) Rule 4 is applied first to every record it is shown, whether or not the fetch completes: a second genesis record signed by the accepted founding device, or a different record in the place of one the device holds or its witness mark names in a chain that verifies up to that place, is the fork of rule 4. (c) A fetched chain is used only if it holds every epoch record of the device's per-position record map and the two records the mark names, and the mark is raised before a newly verified state is used; a chain that only ends earlier is the older view of the "Residual" and is fetched again. (d) The per-position record map stays persisted under the witness and is judged by rule 5's table as before, by what the device holds and whatever the service shows: a lost or older map is still `StateRolledBack`. Unchanged: every check of C.6, rules 1 to 4, the witness and its birth mark, `StateRolledBack` for restored state, and every sentence rule 5 held before. No wire layout, vector, write-set rule, schema or `engine_version` change.
 - `spec-version = 62` (personal-cfo-d0utf, no schema change; provisional: it settles at merge) binds the receiver-local attachment fields of the base that the genesis-gap arming places to this device's blobs (C.8 "Arming after the export"), and adds the refusal `BlobUnreadable`. A base placed before this change could hold a row that decrypts no file on the device. No wire layout, write-set rule, vector, `engine_version` or schema changes.
 - `spec-version = 61` (personal-cfo-bxsbz.7; provisional, it settles at merge) specifies the rebase
   swap's on-disk surface: the journal and its crash-safe rename sequence, the `sync/rebase-*` working
@@ -1995,6 +1996,43 @@ requires all of the following. The checks above are evaluated for each record
 
    A crash between the birth mark and the first persist, and one between the first
    persist and recording its mark, both resume without re-enrollment.
+
+   **A device may fetch the chain again instead of persisting it.** As an exception to the first
+   sentence of this rule, a device need not persist the whole membership chain and epoch chain,
+   provided that it meets conditions (a) to (d) below; nothing else in this section changes for
+   such a device.
+   - (a) At the start of every Sync cycle (one run of its exchange with the service), and before
+     it seals, opens or installs anything in that cycle, it fetches both chains in full and
+     verifies them again from the genesis it has accepted, with every check of this section. No
+     check is waived, shortened or answered from an earlier cycle, and in a cycle in which the
+     fetch or the verification does not complete the device seals, opens and installs nothing.
+   - (b) It applies rule 4 first, to every record it is shown, whether or not the fetch completes
+     and wherever a fetched chain ends. A second genesis record signed by the accepted founding
+     device is the fork of that rule, and so is a different record in the place of one the device
+     holds or its witness's mark names, in a fetched chain that verifies up to that place from the
+     genesis the device has accepted: a record's id commits to its predecessor (`prev_id`,
+     `prev_epoch_id`), so such a chain departs from the chain the device verified with a record
+     that is valid where it departs. The device halts as rule 4 says, and retains the records it
+     was shown and, of the chain it verified earlier, the records it still holds and the
+     identifiers in the mark, because it holds no more of that chain.
+   - (c) It uses a verified fetched chain, in whole or in part, only if the chain holds, each at
+     its place, every epoch record in its per-position record map and the two records a real mark
+     names with their places: the newest membership record and the newest epoch record the device
+     has verified. The mark is raised to a newly verified state's mark **before** that state is
+     used. A chain that fails this test without a fork under (b) only ends before one of those
+     records: it is the older view of the "Residual" below, not restored state and not
+     `StateRolledBack`, and the device uses nothing from it and fetches again in a later cycle.
+   - (d) It keeps the per-position record map persisted under the witness, and this rule and its
+     table judge that map as written, by what the device holds and never by what the service
+     shows, on each start and in any case before the mark is raised or a record is added to the
+     map. Against a real mark, a map that is missing, or that does not hold at its place the
+     newest epoch record the mark names, is `StateRolledBack`, even when the fetched chains hold
+     both records the mark names; no answer of the service replaces a record in the map or
+     supplies one the map has lost. Only for the two chains, where this rule and its table speak
+     of persisted verified state, does the device read the state it has just verified: the birth
+     mark is recorded before it first verifies a chain, the rows for the birth mark and for a
+     witness that holds no mark apply as written, and the rows for a real mark are replaced, for
+     those two chains alone, by (b) and (c).
 
 ### Detection and recovery
 
