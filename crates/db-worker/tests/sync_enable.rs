@@ -22,7 +22,7 @@ use db_worker::DbWorker;
 use platform_mock::{MockSecretStore, MockWitness};
 use platform_traits::{CounterContext, RollbackWitness};
 use snapshot_service::{Credential, FakeSnapshotService, Fault};
-use sync_core::membership::verify_chain;
+use sync_core::membership::{verify_chain, VerifiedState};
 use sync_core::snapshot_service::ServiceError;
 use sync_core::status::{HaltEvidence, SyncStatus};
 use vault_crypto::sync_counter::{
@@ -30,7 +30,7 @@ use vault_crypto::sync_counter::{
 };
 use vault_crypto::sync_custody::SyncKeyCustody;
 use vault_crypto::sync_keys::DeviceKeys;
-use vault_crypto::sync_records::{create_genesis, create_key_changing, fresh_tag_secret};
+use vault_crypto::sync_records::{accept_records, create_genesis, create_key_changing};
 use vault_crypto::sync_snapshot::SnapshotError;
 use vault_crypto::sync_snapshot_flow::{genesis_snapshot_id, PublishError};
 
@@ -646,18 +646,21 @@ fn a_suffix_on_an_unpublished_founder_stops_enabling_before_any_effect() {
     persist(&device, &records);
     device.worker.admit_sync(&device.witness).unwrap();
     let marked = device.witness.verified_mark(&device.vault_id());
-    let chain = verify_chain(
-        &device.vault_id(),
+    // The genesis's own `S`, unsealed here and not installed: a rotation must repeat it.
+    let keys = device.custody().load_device_keys().unwrap();
+    let accepted = accept_records(
+        &VerifiedState::empty(device.vault_id()),
         &[records.membership.as_slice()],
         &[records.epoch.as_slice()],
+        &keys,
     )
     .unwrap();
     // A valid record 2: nothing but the unfinished enable makes it impossible.
     let rotation = create_key_changing(
-        &chain,
-        &device.custody().load_device_keys().unwrap(),
+        &accepted.state,
+        &keys,
         None,
-        &fresh_tag_secret().unwrap(),
+        &accepted.tag_secret.unwrap(),
         1_700_000_001,
     )
     .unwrap();
