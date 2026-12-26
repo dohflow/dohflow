@@ -7,17 +7,44 @@ record until the first tagged release.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-26
+
+A security patch for 0.4.1. It adds no features, and it changes no vault, backup or key
+format.
+
+**Before you update, make a backup with 0.4.1.** Going back is not promised: an older
+DohFlow build has not been tested against a vault that 0.4.2 has written, and is not
+supported for it. To return to an older build, restore a backup made by that build;
+changes made after that backup are not in it.
+
 ### Security
 
-- The bundled database engine is updated to SQLCipher 4.20.0 / SQLite 3.54.1, which fixes
-  a flaw where SQLite could return uninitialized memory when it opened a database
-  beside a write-ahead log whose page size differs from the database's
-  (RUSTSEC-2026-0459, `personal-cfo-5vto5`). DohFlow now also refuses such a log before
-  opening a vault; version 0.4.1 did not have this check. Existing vaults and backups open
-  unchanged: no vault, backup or key format changes, and the new engine opens every vault and
-  backup the previous engine (SQLCipher 4.14.0) wrote. Once a vault has been opened by
-  this version, an older DohFlow build is not supported for it; to go back, restore a
-  backup made by that build.
+- **The bundled database engine is updated** from SQLCipher 4.14.0 / SQLite 3.51.3 to
+  SQLCipher 4.20.0 / SQLite 3.54.1. This fixes a flaw where SQLite could return
+  uninitialized memory when it opened a database beside a write-ahead log whose page
+  size differs from the database's (RUSTSEC-2026-0459, `personal-cfo-5vto5`). DohFlow
+  now also refuses such a log before opening a vault, leaving the files as they are;
+  version 0.4.1 did not have this check. In automated tests with synthetic data, the new
+  engine opens the vaults and backups written by the previous ones.
+- **The encryption libraries are updated**, including `curve25519-dalek`
+  (RUSTSEC-2026-0620, `personal-cfo-7ie.22`).
+- **Other dependency advisories are resolved** by updating `url` and `cookie`
+  (RUSTSEC-2026-0592 and -0594, `personal-cfo-7ie.21`) and `serde_json`
+  (RUSTSEC-2026-0649, -0650 and -0659, `personal-cfo-md8h2.27`).
+
+### Fixed
+
+- **A lock that reports an error is now checked** (`personal-cfo-7ie.24`). If a fresh
+  status check confirms the vault is locked, DohFlow shows the lock screen and clears
+  cached figures. Before, the unlocked screen could stay up. It can still stay up if that
+  check fails.
+
+### macOS support
+
+- This release keeps the **macOS 14.0** minimum. That is an exception for this one
+  release and does not carry over to later ones (ADR 0065, `personal-cfo-wd7ep`).
+  Apple's September 2026 security releases did not include macOS 14, so update macOS if
+  your Mac can.
 
 ## [0.4.1] - 2026-11-07
 
