@@ -420,7 +420,8 @@ fn assert_debit_rows(base: &Value, now: &Value, what: &str) {
     let command = blob_cell(&[20; 16]);
     let transaction = blob_cell(&[21; 16]);
     let account = blob_cell(&[1; 16]);
-    let key = "14141414-1414-4414-8414-141414141414";
+    // The key `meta(20)` sends: `uuid::Builder` sets the version and variant bits of [20; 16].
+    let key = "14141414-1414-4414-9414-141414141414";
 
     // S's own last debit supplies the values a debit does not choose.
     let previous = only(
