@@ -404,8 +404,7 @@ fn outgoing_v2_package_restores_with_original_key_and_state() {
         ));
         assert!(!destination.exists());
         fs::create_dir_all(destination.parent().unwrap()).unwrap();
-        let restored =
-            Kernel::restore_backup(&package, generation.password, &destination).unwrap();
+        let restored = Kernel::restore_backup(&package, generation.password, &destination).unwrap();
         assert_eq!(
             canonical(&restored),
             at_current_schema(generation, &corpus.settled),
