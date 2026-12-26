@@ -314,6 +314,7 @@ pub(crate) use execute::command_envelope;
 pub use execute::{Executed, LocalCommand, OutboxEntryState, Replayed};
 #[cfg(test)]
 pub(crate) use overlay::class_three_tables_handled;
+pub(crate) use overlay::REPLAY_OWNED_AUDIT;
 pub use overlay::{
     BlockCause, Offending, OverlayReport, OverlayTable, Preservation, RebaseBlockedLocalState,
 };

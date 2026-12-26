@@ -121,6 +121,9 @@ simplefin-adapter = { path = "../../../crates/connectors/simplefin-adapter" }
 # `src/ipc/account_commands.rs`); no unlock path may name it (scripts/check-unlock-path-independence.py).
 # Its ureq/rustls stack is the one the connector adapters above already bring.
 platform-client = { path = "../../../crates/platform-client" }
+# The Sync service wire client (personal-cfo-elciw). It names no host and opens no connection;
+# `src/account/sync_transport.rs` gives it the platform client's transport.
+sync-client = { path = "../../../crates/sync-client" }
 # Redacting tracing subscriber (personal-cfo-2vs): scrubs logs before any sink.
 observability = { path = "../../../crates/observability" }
 # App-layer log events (e.g. the best-effort daily forecast persist on open,

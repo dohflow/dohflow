@@ -295,6 +295,43 @@ fn a_gap_is_replayed_proved_and_armed_in_log_order_on_the_fetched_genesis() {
         db_worker::base_image::BaseImageStatus::Ready { base_seq: 0 }
     ));
     assert!(!device.leftovers(), "the work directory is gone");
+
+    // The base's device-local rows are the origin's: its cursor, and the memos of the commands
+    // the genesis holds. The gap's memos are the replay's to write.
+    let base = db_worker::base_image::base_image_path(device.worker.db_path());
+    let inspected = device
+        .worker
+        .scratch_from_image(&base, 0, &device.dir.path().join("inspect.db"))
+        .unwrap();
+    let image = inspected.worker().read_connection().unwrap();
+    assert_eq!(
+        db_worker::sync_genesis_gap::armed_position(&image).unwrap(),
+        Some((None, 1))
+    );
+    let mut stmt = image
+        .prepare("SELECT command_id FROM command_idempotency_keys ORDER BY op_seq")
+        .unwrap();
+    let memos: Vec<Vec<u8>> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let held: Vec<Vec<u8>> = before[..before.len() - commands.len()]
+        .iter()
+        .map(|(_, id)| id.clone())
+        .collect();
+    assert!(!held.is_empty());
+    assert_eq!(memos, held);
+    // The base's log is the history before Sync and nothing of the gap, so a replay adds it once.
+    let mut stmt = image
+        .prepare("SELECT op_seq, command_id FROM operation_log ORDER BY op_seq")
+        .unwrap();
+    let log: Vec<(i64, Vec<u8>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(log, before[..held.len()]);
     let _: PathBuf = device.dir.path().to_path_buf();
 }
 

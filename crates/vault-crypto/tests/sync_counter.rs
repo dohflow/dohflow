@@ -663,6 +663,91 @@ fn no_production_code_implements_the_witness_except_the_mock() {
     assert!(found >= 1, "the guard found no implementations at all");
 }
 
+/// Every non-test source file under a crate's `src`, as `(path under `crates/`, text)`.
+fn crate_sources() -> Vec<(String, String)> {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut stack: Vec<_> = std::fs::read_dir(&crates)
+        .expect("the crates directory")
+        .flatten()
+        .map(|entry| entry.path().join("src"))
+        .filter(|src| src.is_dir())
+        .collect();
+    let mut sources = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)
+            .expect("a source directory")
+            .flatten()
+        {
+            let path = entry.path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if name != "tests" {
+                    stack.push(path);
+                }
+            } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
+                let shown = path
+                    .strip_prefix(&crates)
+                    .expect("under crates")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                sources.push((
+                    shown,
+                    std::fs::read_to_string(&path).expect("a source file"),
+                ));
+            }
+        }
+    }
+    sources
+}
+
+/// vault-format.md C.4 "The counter is reserved at the seal": the two seals are the only places
+/// that reserve. The third file is the store conformance suite.
+#[test]
+fn only_the_two_seals_build_a_counter_register() {
+    let mut found: Vec<String> = crate_sources()
+        .into_iter()
+        .filter(|(_, text)| text.contains("CounterRegister::new("))
+        .map(|(path, _)| path)
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "db-worker/src/sync_enable.rs",
+            "db-worker/src/sync_push.rs",
+            "vault-crypto/src/sync_counter.rs",
+        ],
+        "vault-format.md C.4: a counter is reserved at a seal and nowhere else"
+    );
+}
+
+/// The other door: the free `commit_advance` of `sync_register` takes a caller's transaction, so
+/// only `SqliteRegisterStore`, which gives it one of its own, may call it (C.4).
+#[test]
+fn only_the_register_store_calls_the_free_commit_advance() {
+    let calls: Vec<String> = crate_sources()
+        .into_iter()
+        .filter(|(path, _)| path.starts_with("db-worker/src/"))
+        .flat_map(|(path, text)| {
+            text.lines()
+                .filter(|line| {
+                    let line = line.trim_start();
+                    !line.starts_with("//")
+                        && line.contains("commit_advance(")
+                        && !line.contains(".commit_advance(")
+                        && !line.contains("fn commit_advance(")
+                })
+                .map(|_| path.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        ["db-worker/src/sync_register.rs"],
+        "vault-format.md C.4: a register advance is a transaction of its own"
+    );
+}
+
 /// No type that implements `SecretStore` implements the witness, and the witness trait is not
 /// named in a keychain implementation.
 #[test]

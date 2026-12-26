@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use zeroize::Zeroizing;
 
-/// The largest response body read; a longer one is refused. Account answers are tiny, so the
-/// limit is small on purpose.
+/// The default cap on a response body; a longer one is refused. Account answers are tiny, so the
+/// limit is small on purpose, and a caller that expects more says so on that one request.
 pub const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,13 +22,17 @@ pub enum Method {
     Post,
 }
 
-/// One request. The URL is complete and has no query; `bearer` is the session token, sent only
-/// in `Authorization`; `json_body` is the whole body, when there is one.
+/// One request. The URL is complete and may carry a query, which never holds a secret; `bearer`
+/// is the session token, sent only in `Authorization`; `json_body` is the whole body, when there
+/// is one. `headers` are sent in addition to the transport's own and never carry a credential.
+/// `response_cap` gives the largest body accepted for a response of a given status.
 pub struct Request<'a> {
     pub method: Method,
     pub url: &'a str,
     pub bearer: Option<&'a str>,
     pub json_body: Option<&'a [u8]>,
+    pub headers: &'a [(&'a str, &'a str)],
+    pub response_cap: fn(u16) -> u64,
 }
 
 /// A completed HTTP exchange. Error statuses are returned as ordinary responses: the service puts
@@ -55,6 +59,12 @@ impl std::fmt::Debug for Response {
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("transport failure: {0}")]
 pub struct TransportError(pub &'static str);
+
+impl TransportError {
+    /// The peer answered, but its body is longer than the request's `response_cap`. Unlike
+    /// the other failures this one repeats on a resend, so a caller can tell it apart.
+    pub const RESPONSE_TOO_LARGE: Self = Self("response body too large");
+}
 
 /// The crate's whole network surface.
 pub trait Transport {
@@ -130,25 +140,34 @@ fn failure_class(error: &ureq::Error) -> &'static str {
     }
 }
 
-fn read_response(response: ureq::http::Response<ureq::Body>) -> Result<Response, TransportError> {
+/// Reads at most one byte past `max_bytes`, so an over-long body is refused without reading it out.
+fn read_capped(reader: impl std::io::Read, max_bytes: u64) -> Result<Vec<u8>, TransportError> {
     use std::io::Read as _;
-    let unreadable = || TransportError("unreadable response body");
+    let mut bytes = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| TransportError("unreadable response body"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(TransportError::RESPONSE_TOO_LARGE);
+    }
+    Ok(bytes)
+}
+
+fn read_response(
+    response: ureq::http::Response<ureq::Body>,
+    response_cap: fn(u16) -> u64,
+) -> Result<Response, TransportError> {
     let (parts, mut body) = response.into_parts();
     let retry_after_secs = parts
         .headers
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
-    let mut bytes = Vec::new();
-    body.as_reader()
-        .take(MAX_RESPONSE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| unreadable())?;
-    if bytes.len() as u64 > MAX_RESPONSE_BYTES {
-        return Err(unreadable());
-    }
+    let status = parts.status.as_u16();
+    let bytes = read_capped(body.as_reader(), response_cap(status))?;
     Ok(Response {
-        status: parts.status.as_u16(),
+        status,
         retry_after_secs,
         body: bytes,
     })
@@ -168,12 +187,18 @@ impl Transport for UreqTransport {
                 if let Some(value) = &authorization {
                     call = call.header("Authorization", value.as_str());
                 }
+                for (name, value) in request.headers {
+                    call = call.header(*name, *value);
+                }
                 call.call()
             }
             Method::Post => {
                 let mut call = agent.post(request.url).header("Accept", "application/json");
                 if let Some(value) = &authorization {
                     call = call.header("Authorization", value.as_str());
+                }
+                for (name, value) in request.headers {
+                    call = call.header(*name, *value);
                 }
                 match request.json_body {
                     Some(body) => call.header("Content-Type", "application/json").send(body),
@@ -182,7 +207,7 @@ impl Transport for UreqTransport {
             }
         };
         match result {
-            Ok(response) => read_response(response),
+            Ok(response) => read_response(response, request.response_cap),
             Err(error) => Err(TransportError(failure_class(&error))),
         }
     }
@@ -216,6 +241,8 @@ mod tests {
             url,
             bearer: Some("tok-should-not-leave"),
             json_body: None,
+            headers: &[],
+            response_cap: |_| MAX_RESPONSE_BYTES,
         });
         assert_eq!(result.unwrap_err(), TransportError("Invalid URL"));
     }
@@ -320,6 +347,8 @@ mod tests {
             url: &url,
             bearer: Some("tok-abc"),
             json_body: None,
+            headers: &[],
+            response_cap: |_| MAX_RESPONSE_BYTES,
         });
         for name in [
             "HTTP_PROXY",
@@ -347,6 +376,8 @@ mod tests {
                 url: &url,
                 bearer: Some("tok-abc"),
                 json_body: Some(b"{}"),
+                headers: &[],
+                response_cap: |_| MAX_RESPONSE_BYTES,
             })
             .unwrap();
         assert_eq!(response.status, 302);
@@ -367,6 +398,8 @@ mod tests {
                 url: &url,
                 bearer: None,
                 json_body: None,
+                headers: &[],
+                response_cap: |_| MAX_RESPONSE_BYTES,
             })
             .unwrap();
         assert_eq!(
@@ -377,24 +410,114 @@ mod tests {
         handle.join().unwrap();
     }
 
-    #[test]
-    fn a_body_over_the_cap_is_refused() {
-        let big = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
-            MAX_RESPONSE_BYTES + 1,
-            "x".repeat(usize::try_from(MAX_RESPONSE_BYTES).unwrap() + 1)
+    /// A 200 whose body is `length` bytes.
+    fn sized(length: usize) -> &'static str {
+        let text = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{}",
+            "x".repeat(length)
         );
-        let (url, handle) = one_shot(Box::leak(big.into_boxed_str()));
-        let result = plain_http_transport().send(&Request {
+        Box::leak(text.into_boxed_str())
+    }
+
+    fn get_capped(url: &str, response_cap: fn(u16) -> u64) -> Result<Response, TransportError> {
+        plain_http_transport().send(&Request {
             method: Method::Get,
-            url: &url,
+            url,
             bearer: None,
             json_body: None,
-        });
+            headers: &[],
+            response_cap,
+        })
+    }
+
+    #[test]
+    fn a_body_over_the_cap_is_refused() {
+        let over = usize::try_from(MAX_RESPONSE_BYTES).unwrap() + 1;
+        let (url, handle) = one_shot(sized(over));
+        let result = get_capped(&url, |_| MAX_RESPONSE_BYTES);
+        assert_eq!(result.unwrap_err(), TransportError::RESPONSE_TOO_LARGE);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn the_cap_is_the_requests_own_and_is_inclusive() {
+        // Above ureq's 10 MiB default for its own buffered readers, so a hidden limit would show.
+        const LENGTH: usize = 11 * 1024 * 1024;
+        let (url, handle) = one_shot(sized(LENGTH));
+        let response = get_capped(&url, |_| LENGTH as u64).unwrap();
+        assert_eq!(response.body.len(), LENGTH);
+        let _ = handle.join();
+
+        let (url, handle) = one_shot(sized(17));
         assert_eq!(
-            result.unwrap_err(),
-            TransportError("unreadable response body")
+            get_capped(&url, |_| 16).unwrap_err(),
+            TransportError::RESPONSE_TOO_LARGE
         );
         let _ = handle.join();
+    }
+
+    #[test]
+    fn the_cap_is_chosen_by_the_status_received() {
+        let (url, handle) = one_shot(sized(17));
+        let result = get_capped(&url, |status| if status == 200 { 17 } else { 0 });
+        assert_eq!(result.unwrap().body.len(), 17);
+        let _ = handle.join();
+
+        let (url, handle) = one_shot(sized(17));
+        let result = get_capped(&url, |status| if status == 200 { 16 } else { 17 });
+        assert_eq!(result.unwrap_err(), TransportError::RESPONSE_TOO_LARGE);
+        let _ = handle.join();
+    }
+
+    /// A body of `left` bytes that counts what has been taken from it.
+    struct Counting {
+        left: usize,
+        taken: usize,
+    }
+
+    impl Read for Counting {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let count = buf.len().min(self.left);
+            buf[..count].fill(b'x');
+            self.left -= count;
+            self.taken += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn an_over_long_body_is_read_one_byte_past_the_cap_and_no_further() {
+        let mut body = Counting {
+            left: 4 * 1024 * 1024,
+            taken: 0,
+        };
+        assert_eq!(
+            read_capped(&mut body, 1024).unwrap_err(),
+            TransportError::RESPONSE_TOO_LARGE
+        );
+        assert_eq!(body.taken, 1025);
+    }
+
+    #[test]
+    fn extra_headers_and_a_query_reach_the_wire_on_get_and_post() {
+        for method in [Method::Get, Method::Post] {
+            let (url, handle) = one_shot("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+            let url = format!("{url}?after=41");
+            plain_http_transport()
+                .send(&Request {
+                    method,
+                    url: &url,
+                    bearer: None,
+                    json_body: None,
+                    headers: &[("X-Example-Version", "1"), ("X-Example-Other", "two")],
+                    response_cap: |_| MAX_RESPONSE_BYTES,
+                })
+                .unwrap();
+            let seen = handle.join().unwrap();
+            let lower = seen.to_ascii_lowercase();
+            assert!(seen.contains("/v1/auth/poll?after=41 HTTP/1.1"), "{seen}");
+            assert!(lower.contains("\r\nx-example-version: 1\r\n"), "{seen}");
+            assert!(lower.contains("\r\nx-example-other: two\r\n"), "{seen}");
+        }
     }
 }

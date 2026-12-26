@@ -7,7 +7,9 @@ use zeroize::Zeroizing;
 
 use crate::endpoint::{PlatformHouseholdId, Route};
 use crate::secret::Secret;
-use crate::transport::{Method, Request, Response, Transport, TransportError, UreqTransport};
+use crate::transport::{
+    Method, Request, Response, Transport, TransportError, UreqTransport, MAX_RESPONSE_BYTES,
+};
 use crate::wire::{
     Account, AccountWire, Begin, DeviceList, Entitlement, ErrorEnvelope, HouseholdLink,
     PollOutcome, PollWire, WaitlistState, WaitlistWire,
@@ -123,6 +125,8 @@ impl<T: Transport> PlatformClient<T> {
             url: &url,
             bearer: bearer.map(Secret::expose),
             json_body,
+            headers: &[],
+            response_cap: |_| MAX_RESPONSE_BYTES,
         })?)
     }
 
@@ -264,5 +268,33 @@ impl<T: Transport> PlatformClient<T> {
         } else {
             Err(failure(&response))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct Checking(Cell<bool>);
+
+    impl Transport for Checking {
+        fn send(&self, request: &Request<'_>) -> Result<Response, TransportError> {
+            assert!(request.headers.is_empty());
+            for status in [200, 401, 409, 500] {
+                assert_eq!((request.response_cap)(status), MAX_RESPONSE_BYTES);
+            }
+            self.0.set(true);
+            Err(TransportError("stop"))
+        }
+    }
+
+    #[test]
+    fn an_account_call_adds_no_header_and_keeps_the_default_cap() {
+        let fake = Checking(Cell::new(false));
+        let session = Secret::new("tok".to_owned());
+        let result = PlatformClient::with_transport(&fake).account(&session);
+        assert_eq!(result.unwrap_err(), CallError::Network);
+        assert!(fake.0.get());
     }
 }

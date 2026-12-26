@@ -48,6 +48,7 @@
 //!   one (AC8's "never 'you're on the list' when unknown").
 
 mod keychain;
+mod sync_transport;
 #[cfg(test)]
 mod tests;
 

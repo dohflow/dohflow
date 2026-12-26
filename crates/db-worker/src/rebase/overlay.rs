@@ -353,7 +353,8 @@ const POSITION: Spec = Spec {
 /// under its own plan, so the live row is withheld (ADR 0073 Addendum D). Every other event type is
 /// a stable security or capability acknowledgement, or a token-removal record, and is never
 /// dropped.
-const REPLAY_OWNED_AUDIT: &[&str] = &[crate::apply::household::HOUSEHOLD_TIMEZONE_CHANGED];
+pub(crate) const REPLAY_OWNED_AUDIT: &[&str] =
+    &[crate::apply::household::HOUSEHOLD_TIMEZONE_CHANGED];
 
 /// Every class-3 table the rebase accounts for, with the rule that carries it: overlaid, or
 /// withheld/validated/rebuilt (`sync_outbox`, `projection_cursors`, and the three read by their
@@ -952,7 +953,22 @@ impl Scratch<'_> {
                 local: &local,
                 pulled: &pulled,
             };
-            overlay_in(&guard.conn, image, &self.inherited, &carry, &self.path)?
+            // The device's own commands the tail applied here, whether still in the outbox or
+            // already confirmed and removed from it: the scratch vault holds its own memo of each.
+            let own: BTreeSet<Vec<u8>> = self
+                .pulled_commands
+                .iter()
+                .filter(|p| p.own)
+                .map(|p| p.meta.command_id.as_bytes().to_vec())
+                .collect();
+            overlay_in(
+                &guard.conn,
+                image,
+                &self.inherited,
+                &carry,
+                &own,
+                &self.path,
+            )?
         };
         self.overlaid = true;
         Ok(report)
@@ -974,6 +990,7 @@ fn overlay_in(
     image: &Preservation,
     inherited: &Inherited,
     carry: &Carry<'_>,
+    own: &BTreeSet<Vec<u8>>,
     scratch: &Path,
 ) -> Result<OverlayReport, RebaseError> {
     let blocked = |table: &'static str, cause: BlockCause| {
@@ -1033,7 +1050,7 @@ fn overlay_in(
         table: MEMOS.table,
         ..OverlayTable::default()
     };
-    check_memos(&tx, image, &mut memos, &blocked)?;
+    check_memos(&tx, image, own, &mut memos, &blocked)?;
     report.tables.push(memos);
 
     let mut voids = OverlayTable {
@@ -1443,10 +1460,12 @@ fn overlay_audit(
 }
 
 /// A live memo is withheld when its command is planned or queued (the replay rebuilt it or
-/// queued it without one), and otherwise must already be in the scratch vault, unchanged.
+/// queued it without one) or is one of the device's `own` commands the tail applied (that apply
+/// wrote its memo), and otherwise must already be in the scratch vault, unchanged.
 fn check_memos(
     tx: &Connection,
     image: &Preservation,
+    own: &BTreeSet<Vec<u8>>,
     entry: &mut OverlayTable,
     blocked: &dyn Fn(&'static str, BlockCause) -> RebaseError,
 ) -> Result<(), RebaseError> {
@@ -1457,7 +1476,7 @@ fn check_memos(
     let planned = image.planned_ids();
     let mut unplanned = Vec::new();
     for row in &table.rows {
-        if matches!(&row[command], Value::Blob(id) if planned.contains(id)) {
+        if matches!(&row[command], Value::Blob(id) if planned.contains(id) || own.contains(id)) {
             entry.withheld += 1;
             continue;
         }
