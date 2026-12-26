@@ -16,17 +16,23 @@
 //!    streamed to a temporary file under a size bound and checked against the digest recorded when
 //!    this device sent it, opened with the epoch key, installed into a throwaway replica
 //!    ([`crate::sync_bootstrap`]) whose captured base image is the base this device is armed on.
+//!    The replica keys its attachments afresh, so before the image is placed the receiver-local
+//!    fields of its attachment rows and stagings are bound to this device's blobs (step 4).
 //! 3. **The gap is replayed on a scratch copy of that base**, in log order, each command under its
 //!    recorded ids and issue time (C3), and **every step is proved** (C2): the write-set hash the
 //!    replay produces is the one the log recorded, and at the end the scratch vault's class-1 state
 //!    is the live vault's, table by table. Any difference refuses arming and names the command, so a
 //!    gap that cannot be reproduced is never sent.
 //! 4. **Arming is one transaction** (C4): it re-reads the log's high-water mark (a command taken
-//!    meanwhile aborts it), writes the replayed commands into the outbox in log order, puts the
-//!    genesis base in place, and records the `sync_base` and `sync_position` rows. A crash leaves
-//!    the device unarmed, with its scratch files to discard.
+//!    meanwhile aborts it), binds the base to this device's blobs (a blob the live vault holds is
+//!    read under the holder's key; one the gap removed is written from the replica's; one that
+//!    cannot be read refuses arming), writes the replayed commands into the outbox in log order,
+//!    puts the genesis base in place, and records the `sync_base` and `sync_position` rows. A crash
+//!    leaves the device unarmed, with its scratch files to discard.
 //!
-//! The live vault is only read until step 4.
+//! No row of the live vault is written until step 4, and a refusal writes none. A failed arming can
+//! leave one thing behind: a blob file it placed and could not remove, which nothing names and the
+//! unlock sweep removes.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -34,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use sync_core::header::parse_container;
 use sync_core::membership::VerifiedState;
 use sync_core::snapshot::{verify, SnapshotError, Verified};
@@ -46,19 +52,24 @@ use thiserror::Error;
 use uuid::Uuid;
 use vault_crypto::sync_envelope::EpochKey;
 use vault_crypto::sync_snapshot::{SnapshotOpenFailure, SnapshotOpener};
+use vault_crypto::{Dek, StorageId, VaultCryptoError, WrappedContentKey};
 
 use crate::base_image::{
-    base_image_path, base_image_temp_path, copy_file_synced, fsync_dir, sha256_file, sync_dir,
+    base_image_path, base_image_temp_path, copy_file_synced, fsync_dir, remove_image_files,
+    sha256_file, sync_dir,
 };
 use crate::logical_export::{
     export_genesis_plaintext, export_genesis_with_mark, ExportError, ExportInput,
 };
 use crate::payload::decode_payload;
 use crate::rebase::{command_envelope, RebaseError, StepContext};
+use crate::sync_artifacts::StagedAttachment;
 use crate::sync_bootstrap::{bootstrap_replica, BootstrapError, ReplicaSource};
 use crate::sync_genesis::{self, GenesisState, GenesisStoreError};
+use crate::sync_materialize::{self, MaterializeError};
 use crate::{
-    ActorType, CommandMeta, DbError, DbWorker, IssuedAt, Outcome, WorkerState, WriteCommand,
+    attachments, ActorType, CommandMeta, DbError, DbWorker, IssuedAt, Outcome, WorkerState,
+    WriteCommand,
 };
 
 /// The largest genesis container this client will accept: `max_snapshot_container_bytes` (protocol
@@ -110,8 +121,8 @@ pub struct Armed {
     pub base_seq: i64,
 }
 
-/// Why the device was not armed. Every refusal leaves the live vault as it was: nothing is written
-/// to it until the last transaction commits.
+/// Why the device was not armed. A refusal writes no row of the live vault; a failed arming can
+/// leave only a blob file that nothing names, which the unlock sweep removes.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum GapError {
@@ -193,6 +204,11 @@ pub enum GapError {
     /// The vault is not in a state to be armed (an outbox row, or a worker that is not healthy).
     #[error("the vault is not ready to be armed")]
     NotReady,
+    /// A blob the genesis names is missing on this device, or does not decrypt to the bytes its
+    /// name is the hash of. A re-run meets it again until the blob is repaired or the attachment
+    /// removed.
+    #[error("an attachment the genesis holds cannot be read on this device")]
+    BlobUnreadable,
     /// The recorded genesis could not be read.
     #[error(transparent)]
     Genesis(#[from] GenesisStoreError),
@@ -522,16 +538,181 @@ fn class_one_entries(conn: &Connection) -> Result<Vec<sync_core::snapshot::Table
     Ok(verify(&plaintext)?.manifest.tables)
 }
 
-/// Arm the vault in one transaction (C4): re-read the log's high-water mark, write the replayed
-/// commands into the outbox in log order, put the genesis base image in place, and record the
-/// `sync_base` and `sync_position` rows.
+/// What [`bind_image_to_live_blobs`] did to the copy of the image, and what is left to place.
+#[derive(Default)]
+struct Binding {
+    /// Rows of the copy were written: its digest is no longer the one taken before.
+    rewrote_copy: bool,
+    /// The blobs only the image's own directory holds.
+    place: Vec<StorageId>,
+}
+
+/// Bind `copy`, the base image about to be placed, to this device's blobs: the image was built in a
+/// replica with blobs of its own (`image_blobs`), under content keys of its own.
+///
+/// A blob the live vault holds (`live_conn` is the live vault, under the writer lock) keeps its live
+/// file, and the copy's rows and stagings take the holder's fields. A blob it does not hold is
+/// returned to be placed. Every blob is decrypted and checked against its name before the copy is
+/// written, and nothing here writes the live vault or a blob.
+fn bind_image_to_live_blobs(
+    live: &DbWorker,
+    live_conn: &Connection,
+    copy: &Path,
+    image_blobs: &Path,
+) -> Result<Binding, GapError> {
+    // A lookup that fails is a database fault, not a verdict on a blob.
+    let lookup_failed = |error: MaterializeError| match error {
+        MaterializeError::Local(error) => GapError::Db(error),
+        _ => GapError::Db(DbError::SelfTestFailed(
+            "the holder of a blob could not be read".to_owned(),
+        )),
+    };
+    let image = live
+        .key
+        .open_image(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut names: Vec<String> = attachments::names_in_image(&image)?.into_iter().collect();
+    if names.is_empty() {
+        return Ok(Binding::default());
+    }
+    names.sort();
+    let dek = live.raw_dek()?;
+    let live_blobs = attachments::blobs_dir(live.db_path());
+    let mut adopted = Vec::new();
+    let mut place = Vec::new();
+    for name in names {
+        match sync_materialize::holder_of(live_conn, &name, 0, &[0; 32]).map_err(lookup_failed)? {
+            Some(holder) => {
+                let fields = holder.staged_copy(&name, 0, None);
+                verify_blob(&dek, &live_blobs, &fields)?;
+                adopted.push(fields);
+            }
+            None => {
+                let holder = sync_materialize::image_holder_of(&image, &name)
+                    .map_err(lookup_failed)?
+                    .ok_or_else(|| {
+                        DbError::SelfTestFailed(
+                            "the image does not hold a blob it names".to_owned(),
+                        )
+                    })?;
+                let fields = holder.staged_copy(&name, 0, None);
+                place.push(verify_blob(&dek, image_blobs, &fields)?);
+            }
+        }
+    }
+    drop(image);
+    if !adopted.is_empty() {
+        adopt_into_copy(live, copy, &adopted)?;
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut side = copy.as_os_str().to_owned();
+        side.push(suffix);
+        if Path::new(&side).exists() {
+            return Err(GapError::Db(DbError::SelfTestFailed(format!(
+                "the base image copy left a {suffix} side file"
+            ))));
+        }
+    }
+    File::open(copy)?.sync_all()?;
+    Ok(Binding {
+        rewrote_copy: !adopted.is_empty(),
+        place,
+    })
+}
+
+/// Decrypt the file in `dir` that `fields` name and check it holds the bytes its name is the keyed
+/// hash of. Returns that name.
+fn verify_blob(dek: &Dek, dir: &Path, fields: &StagedAttachment) -> Result<StorageId, GapError> {
+    let (Ok(key_nonce), Ok(content_nonce)) = (
+        attachments::to_nonce(&fields.content_key_nonce),
+        attachments::to_nonce(&fields.content_nonce),
+    ) else {
+        return Err(GapError::BlobUnreadable);
+    };
+    let blob = match attachments::read_blob(dir, &fields.storage_id, content_nonce) {
+        Ok(blob) => blob,
+        Err(DbError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(GapError::BlobUnreadable)
+        }
+        Err(DbError::Io(error)) => return Err(GapError::Io(error)),
+        Err(error) => return Err(GapError::Db(error)),
+    };
+    let wrapped = WrappedContentKey {
+        nonce: key_nonce,
+        ciphertext: fields.wrapped_content_key.clone(),
+    };
+    let plaintext = vault_crypto::unwrap_content_key(dek, &wrapped)
+        .and_then(|key| vault_crypto::decrypt_blob(&key, &blob))
+        .map_err(|error| match error {
+            VaultCryptoError::KeyUnwrap => GapError::BlobUnreadable,
+            other => GapError::Db(other.into()),
+        })?;
+    let name = vault_crypto::storage_id(dek, &plaintext);
+    if name.as_str() == fields.storage_id {
+        Ok(name)
+    } else {
+        Err(GapError::BlobUnreadable)
+    }
+}
+
+/// Write the adopted holders' receiver-local fields into every row, staging row and staged mapping
+/// of the image copy that names their blob, in one transaction on the copy.
+fn adopt_into_copy(
+    live: &DbWorker,
+    copy: &Path,
+    adopted: &[StagedAttachment],
+) -> Result<(), GapError> {
+    let conn = live
+        .key
+        .open_image(copy, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.pragma_update(None, "journal_mode", "DELETE")?;
+    let tx = conn.unchecked_transaction()?;
+    for fields in adopted {
+        for statement in [
+            "UPDATE attachments
+                SET wrapped_content_key = ?2, content_key_nonce = ?3, content_nonce = ?4,
+                    content_alg = ?5
+              WHERE storage_id = ?1",
+            "UPDATE attachment_staging
+                SET wrapped_content_key = ?2, content_key_nonce = ?3, content_nonce = ?4,
+                    content_alg = ?5
+              WHERE storage_id = ?1",
+            "UPDATE sync_artifacts
+                SET staged_wrapped_content_key = ?2, staged_content_key_nonce = ?3,
+                    staged_content_nonce = ?4, staged_content_alg = ?5
+              WHERE staged_storage_id = ?1",
+        ] {
+            tx.execute(
+                statement,
+                params![
+                    fields.storage_id,
+                    fields.wrapped_content_key,
+                    fields.content_key_nonce,
+                    fields.content_nonce,
+                    fields.content_alg
+                ],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Arm the vault in one transaction (C4): re-read the log's high-water mark, bind the genesis base
+/// image to this device's blobs, write the replayed commands into the outbox in log order, put the
+/// image in place, and record the `sync_base` and `sync_position` rows.
+///
+/// `image_blobs` is the directory that holds the blobs the rows of `image` decrypt. Neither is
+/// written. It is passed, not derived from `image`'s path, which can name the live `blobs/`.
 ///
 /// # Errors
-/// [`GapError::LogMoved`], [`GapError::AlreadyArmed`], [`GapError::NotReady`] or a database or
-/// filesystem failure; on any of them nothing is written to the live vault.
+/// [`GapError::LogMoved`], [`GapError::AlreadyArmed`], [`GapError::NotReady`],
+/// [`GapError::BlobUnreadable`] or a database or filesystem failure; on any of them no row of the
+/// live vault is written. A blob this call placed is removed again; one it could not remove is
+/// named by nothing, and the unlock sweep removes it.
 pub fn arm(
     live: &DbWorker,
     image: &Path,
+    image_blobs: &Path,
     expected_high_water: u64,
     gap: &[GapCommand],
     write_set_keys: &[Vec<u8>],
@@ -548,13 +729,12 @@ pub fn arm(
     let final_path = base_image_path(live.db_path());
     let temp = base_image_temp_path(live.db_path());
     fs::create_dir_all(&dir)?;
-    match fs::remove_file(&temp) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-        _ => {}
-    }
+    remove_image_files(&temp)?;
     // The image is copied before the writer is taken: it can be a large file.
     copy_file_synced(image, &temp)?;
     let digest = sha256_file(&temp)?;
+    let live_blobs = attachments::blobs_dir(live.db_path());
+    let mut placed: Vec<String> = Vec::new();
 
     let result = (|| -> Result<Armed, GapError> {
         let guard = live.lock();
@@ -583,6 +763,14 @@ pub fn arm(
         if armed > 0 {
             return Err(GapError::AlreadyArmed);
         }
+        // The base's attachment rows must read this device's blobs before it is recorded.
+        let binding = bind_image_to_live_blobs(live, &tx, &temp, image_blobs)?;
+        // `sync_base` vouches for the file as placed.
+        let digest = if binding.rewrote_copy {
+            sha256_file(&temp)?
+        } else {
+            digest
+        };
         let now = Utc::now().to_rfc3339();
         for (command, keys) in gap.iter().zip(write_set_keys) {
             tx.execute(
@@ -608,6 +796,17 @@ pub fn arm(
              VALUES (1, NULL, 1)",
             [],
         )?;
+        // Under the same lock hold as the holder lookup, so a file at one of these names has no
+        // holder: it is replaced.
+        for name in &binding.place {
+            let ciphertext = fs::read(image_blobs.join(name.as_str()))?;
+            attachments::write_blob(&live_blobs, name, &ciphertext)?;
+            placed.push(name.as_str().to_owned());
+        }
+        if !binding.place.is_empty() {
+            // The name of a blob the base needs is durable before the commit is.
+            fsync_dir(&live_blobs)?;
+        }
         fs::rename(&temp, &final_path)?;
         fsync_dir(&dir)?;
         tx.commit()?;
@@ -617,20 +816,27 @@ pub fn arm(
         })
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&temp);
+        // The copy goes first: while it exists, nothing removes a blob.
+        let _ = remove_image_files(&temp);
+        if !placed.is_empty() {
+            let guard = live.lock();
+            for name in &placed {
+                live.discard_unnamed_blob(&live_blobs, &guard.conn, name);
+            }
+        }
     }
     result
 }
 
 /// Arm a founding device whose vault changed after its genesis was exported, or confirm it has no
-/// gap and arm it on its genesis. See the module comment for the order; nothing is written to the
-/// live vault until the last transaction.
+/// gap and arm it on its genesis. See the module comment for the order; no row of the live vault is
+/// written until the last transaction.
 ///
 /// The scratch vaults are keyed like the live one, so the vault must have been opened with its raw
 /// key (a passphrase-keyed vault is [`DbError::KeyUnavailable`]).
 ///
 /// # Errors
-/// A [`GapError`]; every one leaves the live vault as it was.
+/// A [`GapError`]; none leaves a row written to the live vault (see [`arm`] for a placed blob).
 pub fn reconcile_genesis_gap<S: SnapshotService>(
     worker: &DbWorker,
     service: &S,
@@ -733,7 +939,8 @@ pub fn reconcile_genesis_gap_with<S: SnapshotService>(
             between,
         )?;
         // 4. Arm.
-        arm(worker, &image, high_water, &gap, &keys)
+        let image_blobs = attachments::blobs_dir(&work.join("genesis.db"));
+        arm(worker, &image, &image_blobs, high_water, &gap, &keys)
     })();
     // The work directory held copies only; it goes whether or not arming happened.
     let _ = fs::remove_dir_all(&work);

@@ -528,6 +528,21 @@ holds at least one log object (an envelope, an epoch entry or a void, section
 `TailTruncated` (HTTP 410) with `details.latest_snapshot` as in `getStatus`; the
 client bootstraps from that snapshot.
 
+**Epoch entries and pages.** An epoch entry takes no `seq` (section 3). It does
+not count toward the page bounds of section 7.2 and never changes the next
+`after_seq`. A page that holds the envelope or void at a position holds,
+immediately after it, every epoch entry at that position, in `ordinal` order: a
+page never ends between an envelope or void and the epoch entries at its
+position. A page also begins with every epoch entry whose `position` equals
+`after_seq`, because an epoch can be installed at the head after a client has
+pulled that far. A client can therefore receive the same epoch entry more than
+once, and treats one it already holds (the same `ordinal`, `position` and
+`epoch_record_id`) as no change. `has_more` is `true` exactly when `head_seq` is
+greater than the highest envelope `seq` or void `position` in the page, or than
+`after_seq` when the page holds neither; a page that holds neither is the last.
+The `entries` of a `HeadMismatch` (section 4.6) follow the same rule with the
+request's `base_seq` as `after_seq`, unless `snapshot_required` is `true`.
+
 A page can also carry the optional member `voids`: the void records that sit in
 the same log (section 4.11). A log without a void has the response shown above
 and no `voids`. **A version-1 client MUST process `voids`, and `void_claims` on
@@ -748,7 +763,8 @@ optional member `voids`, in log order, present only when the page holds a void:
   object (an envelope, an epoch entry or a void) whenever any exists past
   `after_seq`, and `has_more` is `true` exactly when log objects remain past the
   last one in the page. The next `after_seq` is the highest envelope `seq` or void
-  `position` in the page.
+  `position` in the page. A page that holds neither leaves `after_seq` unchanged
+  (section 4.7).
 - An `epoch` entry whose `position` is the `seq` of a void sits after that void,
   as it does after an envelope.
 - A client that receives `voids` MUST verify each record under
@@ -1496,6 +1512,7 @@ production deploy).
 | 2026-11-11 | `personal-cfo-v98vd` (AC31) | addition | The error `ArtifactBindingMismatch` (409, section 8.1) and its place in the error lists of `pushEnvelopes`, `publishSnapshot` and `installEpoch`. |
 | 2026-11-11 | `personal-cfo-v98vd` (AC31) | pre-release amendment | A refusal added inside three steps that existed: where every receipt is already required (`pushEnvelopes` step 7 after the receipt check, `installEpoch` step 8 after `ArtifactMissing`, the closure step of `publishSnapshot`), the binding commitment of the receipts' `ciphertext_sha256` values in the ids' order must equal the object's header field 18 (`vault-format.md` C.3, C.11): otherwise `ArtifactBindingMismatch`. Each of those steps gains a refusal, which changes the decision order of sections 5 and 6 and adds a refusal to `publishSnapshot`. |
 | 2026-11-13 | `personal-cfo-v98vd` | pre-release amendment | Section 4.12 names all seven operations the halt gate refuses in one sentence: `stageSnapshot`, `stageSnapshotClosure`, `beginSnapshotUpload`, `putSnapshotPart`, `completeSnapshotUpload`, `publishSnapshot` and `installEpoch`. It named four there and the three of 4.13 in a later sentence, and the changelog named them by degrees: the row of 2026-11-02 names three, that of 2026-11-03 adds the three of 4.13, and that of 2026-11-06 adds `stageSnapshotClosure`. The operations table and the error lists already had all seven (the contract test counts them), and `abortSnapshotUpload` stays ungated. No request, response, status or code changed. |
+| 2026-12-25 | `personal-cfo-elciw` | clarification | Sections 4.7 and 4.11 state how epoch entries page: an epoch entry is never separated from the envelope or void at its position, counts toward no page bound, never changes the next `after_seq`, is sent again at the start of a page whose `after_seq` is its position, and never alone makes `has_more` true. A clarification states what this document left unstated; it is neither an addition nor a pre-release amendment. It changes no request, no member of any response, no status code, no decision order and no number of 7.1, and `sync-service-protocol.json` is unchanged. |
 
 **Why `voids` is a pre-release amendment and not an addition.** A response member
 that a client may ignore is an addition. `voids` cannot be ignored: a void takes a
