@@ -112,7 +112,9 @@ differs from the database's. The previous bundle (SQLCipher 4.14.0 / SQLite 3.51
 release that depends on it. The WAL header guard (`crates/db-worker/src/wal_guard.rs`) stays: it
 refuses a mismatched log before the engine sees it.
 
-**Fix provenance (checked in the packaged source, not inferred from the version number).** In the
+**Fix provenance (checked in the packaged source, not inferred from the version number).** This
+check and the function comparison below were done upstream, on the main development line, for the
+same `sqlcipher-src` 420.0.0 crate; they were not repeated for this release line. In the
 bundled amalgamation above, `sqlite3WalReadFrame()` zero-fills the part of the caller's buffer
 beyond the log's page size (`if( nOut>sz ){ memset(pOut+sz, 0, nOut-sz); nOut = sz; }`) and then
 reads `nOut` bytes. The 3.51.3 amalgamation it replaces (`libsqlite3-sys` 0.38.2, SHA-256
@@ -130,12 +132,14 @@ one that differs.
 dependencies of its own). The resolver also moved `thiserror` and `thiserror-impl` 2.0.18 → 2.0.21
 (`thiserror-impl` brings `syn` 3.0.10 into the root lock, as a proc-macro), `uuid` 1.23.2 → 1.29.3,
 and `rsqlite-vfs` 0.1.1 → 0.2.0 and `sqlite-wasm-rs` 0.5.5 → 0.6.3 (both are in the lockfiles for
-non-native targets only; `cargo tree` shows neither in a native build); `hashbrown` 0.16.1 drops
-out. The vendored OpenSSL, Tauri and all other packages are unchanged, and the SQLCipher provider is
-still OpenSSL (`engine_contract.rs` asserts `cipher_provider`). One `rusqlite` API change reached
-this repository, in a test only: `Statement::column_names()` returns an iterator since 0.41. No
-production code changed. `tests/engine_pins.txt` passes unchanged, so what `apply` writes is the
-same and `ENGINE_VERSION` stays. No vault, envelope, backup, KDF or schema format change.
+non-native targets only; upstream's `cargo tree` showed neither in a native build); `hashbrown`
+0.16.1 drops out. The engine change leaves the vendored OpenSSL and Tauri as they were (this release
+line's RustCrypto and `serde_json` updates are separate changes), and the SQLCipher provider must
+still be OpenSSL (`engine_contract.rs` asserts `cipher_provider`). One `rusqlite` API change reached
+this repository, in a test only: `Statement::column_names()` returns an iterator since 0.41. The
+engine change needs no production code change. `tests/engine_pins.txt` is unchanged and must still
+pass, so that what `apply` writes is the same and `ENGINE_VERSION` stays. No vault, envelope,
+backup, KDF or schema format change.
 `sqlcipher-src` declares `MIT AND BSD-3-Clause AND blessing AND WTFPL`; the two licenses that were
 not allowed before are allowed for that crate only (owner decision 2026-12-02, recorded in
 `docs/security/release-review-v0.1.md`).
@@ -147,13 +151,14 @@ committed-but-uncheckpointed WAL (no SHM), its envelope, an encrypted attachment
 package and the full 82-table logical state
 (`crates/finance-kernel/tests/fixtures/sqlcipher-4.14.0.json`,
 `crates/db-worker/tests/fixtures/sqlcipher-4.14.0-state.json`). `engine_compatibility.rs` and
-`engine_contract.rs` now run every shipped generation (4.5.7 and 4.14.0) on every build; the new
-engine opens all of it with identical canonical state.
+`engine_contract.rs` now run every shipped generation (4.5.7 and 4.14.0) on every build and require
+the new engine to open all of it with identical canonical state. The capture was replayed only with
+the old engine, before this change; the new-engine result comes from CI on this change.
 
 **Synthetic smoke (never on real data).** With the pinned toolchain:
 `cargo test -p finance-kernel --test engine_compatibility --test cross_version_vault`,
 `cargo test -p db-worker --test engine_contract --test engine_pin --test wal_guard`. Together they
-prove the linked versions, source ID and provider, open both frozen corpora (settled vault,
+must prove the linked versions, source ID and provider, open both frozen corpora (settled vault,
 committed WAL without SHM, attachment, v2 backup) with identical state, recover a WAL-only commit
 after an abrupt process exit, preserve commits across a reader-bounded checkpoint, and refuse a
 mismatched log. For the app itself: create a throwaway vault in a dev build, add an account and a
@@ -167,8 +172,9 @@ made by that build. Never test rollback on real vaults.
 
 The declared MSRV is **1.95**, the lowest version in the owner-approved range
 1.95–1.96 (ADR 0001 addendum, 2026-09-28): `rusqlite` 0.40 uses `cfg_select!`,
-stabilized in Rust 1.95 (`personal-cfo-5vto5` moved the pin to `rusqlite` 0.42.0; both graphs were
-rechecked with the 1.95 compiler and the declared MSRV is unchanged). The floor was verified with the actual 1.95 compiler
+stabilized in Rust 1.95 (`personal-cfo-5vto5` moved the pin to `rusqlite` 0.42.0; upstream, on the
+main development line, both graphs were rechecked with the 1.95 compiler and the declared MSRV is
+unchanged, and CI checks this release line's graphs). The floor was verified with the actual 1.95 compiler
 against the complete locked root workspace and the standalone desktop graph
 (`--all-targets`, plus the desktop's `export-bindings` and
 `tauri/custom-protocol` features). CI rechecks both graphs with the declared

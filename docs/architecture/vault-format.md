@@ -279,8 +279,8 @@ synthetic no-app recovery test before any such public claim.
   database's no longer leaves uninitialized page-cache memory in a page read). No vault, envelope,
   backup, wire layout, write-set rule, vector, `engine_version` or schema change (schema stays 68):
   the frozen synthetic 4.14.0 corpus in
-  `crates/finance-kernel/tests/fixtures/sqlcipher-4.14.0.json` is opened on the new engine by the
-  compatibility tests.
+  `crates/finance-kernel/tests/fixtures/sqlcipher-4.14.0.json` must open on the new engine, as the
+  compatibility tests require.
 - `spec-version = 36` (personal-cfo-1cltt.4, part C) states how the genesis snapshot is named and
   resumed (C.8 "The genesis snapshot's id and a resume": a derived id, the saved container is what
   a resume sends, a fresh container is sent only when the service does not hold the id, the persisted

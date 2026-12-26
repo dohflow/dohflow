@@ -12,9 +12,9 @@ record until the first tagged release.
 - The bundled database engine is updated to SQLCipher 4.20.0 / SQLite 3.54.1, which fixes
   a flaw where SQLite could return uninitialized memory when it opened a database
   beside a write-ahead log whose page size differs from the database's
-  (RUSTSEC-2026-0459, `personal-cfo-5vto5`). DohFlow already refused such a log before
-  opening a vault, and that refusal stays. Existing vaults and backups open unchanged:
-  no vault, backup or key format changes, and the new engine opens every vault and
+  (RUSTSEC-2026-0459, `personal-cfo-5vto5`). DohFlow now also refuses such a log before
+  opening a vault; version 0.4.1 did not have this check. Existing vaults and backups open
+  unchanged: no vault, backup or key format changes, and the new engine opens every vault and
   backup the previous engine (SQLCipher 4.14.0) wrote. Once a vault has been opened by
   this version, an older DohFlow build is not supported for it; to go back, restore a
   backup made by that build.

@@ -2,9 +2,10 @@
 //!
 //! SQLite before 3.54.0 can return uninitialized page-cache memory when it opens a database together
 //! with a sibling `-wal` file whose page size differs from the database's. The trigger is local: someone
-//! has to place the file beside the database. SQLCipher has no build on a fixed SQLite yet, so every
-//! SQLCipher open of a vault, a base image, a rebuilt copy or a restored backup first reads the first
-//! twelve bytes of a sibling `-wal` and refuses when its page size is not the one every vault here uses.
+//! has to place the file beside the database. The guard was first written when SQLCipher had no build
+//! on a fixed SQLite; it stays now that the bundled engine has the fix. Every SQLCipher open of a
+//! vault, a base image, a rebuilt copy or a restored backup first reads the first twelve bytes of a
+//! sibling `-wal` and refuses when its page size is not the one every vault here uses.
 //!
 //! The guard only READS. A refused file is left exactly where it is: not moved, renamed, truncated or
 //! deleted, because a genuine WAL can hold committed transactions that have not been checkpointed yet.

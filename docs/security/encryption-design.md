@@ -230,8 +230,9 @@ option when it has reason to doubt the file; the kernel does not know why.
 uninitialized page-cache memory when it opens a database together with a sibling `-wal` file whose
 page size differs from the database's. The trigger is local: someone has to place that file beside
 the database. The vault ran in WAL mode on `libsqlite3-sys` 0.38.2 through `rusqlite`'s bundled
-SQLCipher, which had no release on a fixed SQLite at the time, so the first response was the guard
-below. The engine fix followed (see "What fixes the engine").
+SQLCipher, which had no release on a fixed SQLite when the advisory was issued, so the guard below was
+written first, on the main development line. Version 0.4.1 has neither the guard nor the engine fix;
+this release line ships both together (see "What fixes the engine").
 
 **What closes the trigger.** Every SQLCipher open of a vault, a base image, a rebuilt copy or a
 restored backup goes through one helper (`open_vault_connection`, `crates/db-worker/src/lib.rs`), and
@@ -253,8 +254,8 @@ refuses before the engine sees the file.
 packaged source, `sqlite3WalReadFrame()` now zero-fills the part of a page buffer beyond the log's
 page size instead of leaving it as it was; the change is recorded in
 [`stack.md`](../architecture/stack.md) with the amalgamation hash it was checked against. This
-release line carries no advisory exception for it. Existing vaults and backups open unchanged: the 4.14.0 engine's
-frozen corpus is opened on the new engine by the compatibility tests.
+release line carries no advisory exception for it. Existing vaults and backups must open unchanged: the
+compatibility tests require the new engine to open the 4.14.0 engine's frozen corpus.
 
 ## Verification
 
