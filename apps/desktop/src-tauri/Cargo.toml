@@ -51,6 +51,23 @@ required-features = ["export-bindings"]
 [features]
 export-bindings = []
 
+# personal-cfo-56w.11: the backup export's AEAD seal is one call that cannot be interrupted, and
+# unoptimized it takes most of the 500 ms cancellation budget in tests. Optimize only the code that
+# call runs: the AES-256-GCM crates, and vault-crypto because it instantiates their generic code.
+# This applies to dev and test builds of this workspace; the release profile is unaffected.
+[profile.dev.package.vault-crypto]
+opt-level = 3
+[profile.dev.package.aes-gcm]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.ctr]
+opt-level = 3
+[profile.dev.package.ghash]
+opt-level = 3
+[profile.dev.package.polyval]
+opt-level = 3
+
 [build-dependencies]
 tauri-build = { version = "~2.7.3", features = [] }
 
