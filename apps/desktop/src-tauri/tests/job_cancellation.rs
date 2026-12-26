@@ -292,8 +292,23 @@ struct RaceOutcome {
 /// `offset` after the runner started. Everything that must hold at every offset is asserted here;
 /// what a caller wants beyond that comes back in the outcome.
 fn race_one_backup(offset: Duration, window: &str) -> RaceOutcome {
+    race_one_backup_traced(offset, window, None)
+}
+
+fn race_one_backup_traced(
+    offset: Duration,
+    window: &str,
+    traced: Option<&TracedBackup>,
+) -> RaceOutcome {
     let fixture = backup_fixture();
-    let dispatcher = fixture.state.job_dispatcher();
+    let dispatcher = match traced {
+        None => fixture.state.job_dispatcher(),
+        Some(handler) => {
+            let dispatcher = JobDispatcher::<Kernel>::new();
+            dispatcher.register(Arc::new(handler.clone())).unwrap();
+            Arc::new(dispatcher)
+        }
+    };
     let (call, to_terminal, report) = {
         let guard = fixture.state.lock_controller().unwrap();
         let kernel = guard.kernel().unwrap();
@@ -305,12 +320,24 @@ fn race_one_backup(offset: Duration, window: &str) -> RaceOutcome {
                 let _ = done_tx.send(Instant::now());
                 report
             });
-            thread::sleep(offset);
+            match traced.and_then(|handler| handler.gate.as_ref()) {
+                // 56w.11: request when the export reaches the chosen checkpoint, not after a sleep.
+                Some(gate) => gate
+                    .reached
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("the export never reached the chosen checkpoint"),
+                None => thread::sleep(offset),
+            }
             let requested_at = Instant::now();
             kernel.cancel_job(BACKUP_JOB_ID).expect("cancel request");
             let call = requested_at.elapsed();
             let report = runner.join().expect("runner joins");
             let finished_at = done_rx.recv().expect("runner reported");
+            if let Some(handler) = traced {
+                handler.print(window, requested_at, call, finished_at, &report);
+            }
             (
                 call,
                 finished_at.saturating_duration_since(requested_at),
@@ -811,6 +838,167 @@ fn a_backup_cancelled_mid_export_stops_within_the_sla_and_commits_nothing() {
             );
         }
     }
+}
+
+// ---- personal-cfo-56w.11: PRIVATE DIAGNOSTIC, not for merge --------------------------------
+//
+// Where does a cancelled backup's time go? A copy of the production handler
+// (`src/backup_job.rs`) that stamps one monotonic clock at its entry and exit, at every read of
+// the token by the export, and when an observer thread first sees the token raised. It records
+// only times, labels and counts. The tests above still run the production handler.
+
+/// Tells the main thread to cancel when the export makes its `poll`th read of the token.
+struct Gate {
+    poll: usize,
+    signal: Mutex<std::sync::mpsc::Sender<()>>,
+    reached: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[derive(Clone, Default)]
+struct TracedBackup {
+    marks: Arc<Mutex<Vec<(Instant, String)>>>,
+    gate: Option<Arc<Gate>>,
+}
+
+impl TracedBackup {
+    fn gated_at(poll: usize) -> Self {
+        let (signal, reached) = std::sync::mpsc::channel();
+        Self {
+            marks: Arc::default(),
+            gate: Some(Arc::new(Gate {
+                poll,
+                signal: Mutex::new(signal),
+                reached: Mutex::new(reached),
+            })),
+        }
+    }
+
+    fn mark(&self, label: impl Into<String>) {
+        self.marks
+            .lock()
+            .unwrap()
+            .push((Instant::now(), label.into()));
+    }
+
+    fn saw_cancel_at_a_poll(&self) -> bool {
+        let marks = self.marks.lock().unwrap();
+        marks.iter().any(|(_, label)| label.ends_with("=true"))
+    }
+
+    /// One line per race. Times are microseconds from just before `cancel_job` (negative: before
+    /// the request).
+    fn print(
+        &self,
+        window: &str,
+        requested_at: Instant,
+        call: Duration,
+        returned_at: Instant,
+        report: &finance_kernel::JobRunReport,
+    ) {
+        let since = |at: Instant| {
+            if at >= requested_at {
+                (at - requested_at).as_micros() as i128
+            } else {
+                -((requested_at - at).as_micros() as i128)
+            }
+        };
+        let mut marks = self.marks.lock().unwrap().clone();
+        marks.push((requested_at + call, "cancel_call_returned".to_owned()));
+        marks.push((returned_at, "runner_returned".to_owned()));
+        marks.sort_by_key(|(at, _)| *at);
+        let timeline: Vec<String> = marks
+            .iter()
+            .map(|(at, label)| format!("{label}@{}", since(*at)))
+            .collect();
+        // The handle, not `eprintln!`, so a passing run shows it too.
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr().lock(),
+            format_args!(
+                "[56w.11] {window} succeeded={} cancelled={} us: {}\n",
+                report.succeeded,
+                report.cancelled,
+                timeline.join(" ")
+            ),
+        );
+    }
+}
+
+impl JobHandler<Kernel> for TracedBackup {
+    fn kind(&self) -> &'static str {
+        BACKUP_JOB_KIND
+    }
+
+    fn should_run(&self, job: &JobRecord, context: &Kernel) -> bool {
+        job.id == BACKUP_JOB_ID
+            && context.backup_schedule_settings().is_ok_and(|settings| {
+                settings.cadence != BackupCadence::Off && settings.destination.is_some()
+            })
+    }
+
+    fn execute(
+        &self,
+        _job: &JobRecord,
+        cancellation: &CancellationToken,
+        context: &Kernel,
+    ) -> JobExecution {
+        self.mark("handler_entry");
+        if cancellation.is_cancelled() {
+            self.mark("handler_exit");
+            return JobExecution::Cancelled;
+        }
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    if cancellation.is_cancelled() {
+                        self.mark("token_raised");
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let polls = std::sync::atomic::AtomicUsize::new(0);
+            let result =
+                context.run_scheduled_backup_cancellable(env!("CARGO_PKG_VERSION"), &|| {
+                    let poll = polls.fetch_add(1, Ordering::SeqCst);
+                    let seen = cancellation.is_cancelled();
+                    self.mark(format!("poll{poll}={seen}"));
+                    if let Some(gate) = self.gate.as_ref().filter(|gate| gate.poll == poll) {
+                        let _ = gate.signal.lock().unwrap().send(());
+                    }
+                    seen
+                });
+            self.mark("handler_exit");
+            done.store(true, Ordering::SeqCst);
+            match result {
+                Ok(finance_kernel::BackupRun::Cancelled) => JobExecution::Cancelled,
+                Ok(finance_kernel::BackupRun::Done(_)) => JobExecution::Committed,
+                Err(_) => JobExecution::Failed(finance_kernel::JobFailure::retryable(
+                    finance_kernel::SCHEDULED_BACKUP_FAILURE_REASON,
+                )),
+            }
+        })
+    }
+}
+
+#[test]
+fn diag_56w11_backup_cancel_timeline() {
+    for (index, offset) in RACE_OFFSETS_MS.iter().enumerate() {
+        let traced = TracedBackup::default();
+        race_one_backup_traced(
+            Duration::from_millis(*offset),
+            &format!("diag-{index}-offset-{offset}ms"),
+            Some(&traced),
+        );
+    }
+    // With no attachments, poll 5 is the last read before the seal. A request there is inside
+    // the export by construction.
+    let traced = TracedBackup::gated_at(5);
+    let outcome = race_one_backup_traced(Duration::ZERO, "diag-at-seal", Some(&traced));
+    assert!(
+        outcome.recorded_cancelled_run && traced.saw_cancel_at_a_poll(),
+        "no in-export cancellation was sampled"
+    );
 }
 
 // ---- connector_refresh: the lock-releasing kind ---------------------------------------------
