@@ -96,6 +96,8 @@ pub mod backup;
 mod backup_jobs;
 pub mod backup_sink;
 pub mod connector_currency_guard;
+pub mod sync_remote;
+pub mod sync_session;
 pub use backup_jobs::{
     BackupCadence, BackupRun, BackupScheduleSettings, BACKUP_JOB_ID, BACKUP_JOB_KIND,
     SCHEDULED_BACKUP_FAILURE_REASON,
@@ -5508,6 +5510,8 @@ impl Kernel {
 
 #[cfg(test)]
 mod restore_question_tests;
+#[cfg(test)]
+mod sync_live_tests;
 
 #[cfg(test)]
 mod tests {

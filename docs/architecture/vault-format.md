@@ -2364,7 +2364,11 @@ refused, or reproduced differently, refuses arming by name. Arming itself is one
 live vault: it re-reads the log's high-water mark (a command taken since aborts it), writes the
 replayed commands into the outbox as `Pending` in log order with their recorded issue times, places
 the genesis base image, and writes `sync_base` (`Ready`, position `0`) and `sync_position`
-(`snapshot_root` NULL, `next_to_apply` 1). A head that has moved past the genesis is refused; how a
+(`snapshot_root` NULL, `next_to_apply` 1). The placed base holds that same cursor and, byte for byte
+and under their own `op_seq`s, the live vault's history up to the genesis: `operation_log`,
+`provenance_links`, the replay-owned `audit_events` rows and the idempotency memos (none of the
+replayed gap, which the outbox holds), so a rebuild on it keeps the founder's trail on this device.
+None of it is in a genesis or is sent. A head that has moved past the genesis is refused; how a
 device recovers from that is not this section's.
 
 **Where the plaintext is read from.** Only a genesis is read from the live vault, at sync-enable,

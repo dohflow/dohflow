@@ -198,7 +198,7 @@ impl Stored {
     // Stop on the first bad row, rather than retaining an unverified suffix.
     fn accept(&mut self, entry: EpochMapEntry) -> bool {
         if follows(&self.entries, &entry) {
-            if let Some(next) = step(&self.state, &entry) {
+            if let Some(next) = extend_chain(&self.state, &entry) {
                 self.state = next;
                 self.entries.push(entry);
                 return true;
@@ -281,7 +281,7 @@ fn follows(entries: &[EpochMapEntry], entry: &EpochMapEntry) -> bool {
 
 /// The chain after one more row, which brings exactly one new epoch record and at most the one
 /// membership record it names.
-fn step(state: &VerifiedState, entry: &EpochMapEntry) -> Option<VerifiedState> {
+fn extend_chain(state: &VerifiedState, entry: &EpochMapEntry) -> Option<VerifiedState> {
     let membership = entry.membership_record.as_deref();
     let next = extend(
         state,
@@ -327,7 +327,7 @@ fn judge(
         let prefix = entries.get(..count).ok_or(ROLLED_BACK)?;
         let prefix_state = prefix
             .iter()
-            .try_fold(VerifiedState::empty(*vault_id), |s, e| step(&s, e))
+            .try_fold(VerifiedState::empty(*vault_id), |s, e| extend_chain(&s, e))
             .ok_or(ROLLED_BACK)?;
         if verified_mark_of(&prefix_state, prior.positioned_records) != Some(prior) {
             return Err(ROLLED_BACK);
@@ -491,7 +491,7 @@ impl DbWorker {
                     return Err(EpochMapError::Invalid);
                 }
             } else if follows(&all, record) && all.len() < MAX_CHAIN_LEN && record.within_bounds() {
-                state = step(&state, record).ok_or(EpochMapError::Invalid)?;
+                state = extend_chain(&state, record).ok_or(EpochMapError::Invalid)?;
                 all.push(record.clone());
             } else {
                 return Err(EpochMapError::Invalid);
