@@ -4,9 +4,10 @@
 //! Two class-3 tables (`sync_counter_register`, `sync_saved_snapshot`, migration 68) are the durable
 //! home of the `next_counter` of every `(vault_id, key_epoch, fingerprint, object_type)` context and
 //! of the sealed snapshot saved for an exact-byte retransmission. [`SqliteRegisterStore`] is the one
-//! register table: it passes the `RegisterStore` conformance suite of `vault-crypto`, and the
-//! command engine commits its advance in the **same transaction** as the operation-log row through
-//! the free functions below, never through a second table or API.
+//! register table: it passes the `RegisterStore` conformance suite of `vault-crypto`. An envelope's
+//! advance is committed when the envelope is sealed, in a transaction of its own, through this
+//! store and never through a second table or API (`vault-format.md` C.4 "The counter is reserved
+//! at the seal").
 //!
 //! Every write goes through the worker's writer lock, so a backup restore rolls the register back
 //! with the rest of the vault. That rollback is what the independent witness exists to detect.
@@ -62,8 +63,8 @@ pub fn next_counter(
 /// Persist `next_counter = to` if it currently equals `from` (`None` meaning no entry). `to` must be
 /// at least `1` and greater than `from`; anything else is [`RegisterStoreError::BadAdvance`],
 /// checked before the comparison. It is one statement, so it is a compare-and-set whether or not
-/// the caller holds a transaction: pass the transaction that inserts the operation-log row and the
-/// advance commits or rolls back with it.
+/// the caller holds a transaction. A counter is handed out only for an advance that is already
+/// committed, so [`SqliteRegisterStore`] gives each advance a transaction of its own.
 ///
 /// # Errors
 /// [`RegisterStoreError`].
@@ -213,8 +214,8 @@ pub fn set_saved(
 }
 
 /// The register of one vault, in the vault's `sync_counter_register` and `sync_saved_snapshot`
-/// tables. Each call takes the worker's writer lock for its own transaction; to commit an advance
-/// with other writes, call [`commit_advance`] on the transaction that holds them instead.
+/// tables. Each call takes the worker's writer lock for its own transaction, which is what makes
+/// an advance durable before its counter is handed out.
 #[derive(Clone, Copy)]
 pub struct SqliteRegisterStore<'a> {
     worker: &'a DbWorker,

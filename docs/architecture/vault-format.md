@@ -85,6 +85,10 @@ or service-facing identifier.
 | `vault.db.runner.lock` | advisory exclusive lock (the vault lease) held while a vault is unlocked, and across every step that renames or removes the vault's files with no worker running: startup rotation recovery, the rotation swap, delete, restore. A second opener fails with a typed vault-in-use error and touches no file. The OS releases it on close, exit or crash; a leftover file never blocks the next open |
 | `vault.db-wal`, `vault.db-shm`, `vault.db-journal` | SQLite side files: the WAL files while the vault is open, and a rollback journal if the database briefly uses that mode |
 | `vault.db.rekey`, `vault.db.rekey.tmp`, `vault.db.rekey-new`, `vault.db.envelope.rekey-new`, `vault.db.rekey-old` | transient files of an in-progress or interrupted key rotation: the journal (`preparing`, `prepared`, `committed`), its temp file, the re-encrypted copy, the new envelope and the old database |
+| `vault.db.rebase`, `vault.db.rebase.tmp` | transient files of an in-progress or interrupted Sync rebase swap: the journal (`preparing`, `prepared`, `committed`) and its temp file |
+| `sync/base.db` | the Sync base image: the vault as of `sync_base.base_seq`, credentials stripped, under the vault's DEK; a rebase swap replaces it with the new base; a rotation re-encrypts it and re-wraps and re-addresses the attachment key material inside it, as it does in the vault ([ADR 0083](../adr/0083-vault-key-rotation.md) Addendum C) |
+| `sync/pre-rebase.db` | the vault a rebase swap replaced, kept until the next accepted push: a full copy under the current DEK, connector credentials included; re-encrypted by a rotation and scrubbed of a removed connection's credential. A backup carries the vault, its envelope and its blobs, not `sync/`, so no backup holds it; a rotation also re-wraps and re-addresses the attachment key material inside it |
+| `sync/rebase-*` | a rebase's working files: the rebuilt vault, the new base image, trial copies, their SQLite side files and runner-lock sidecars. Each is a full copy of the vault under the current DEK, so none outlives its rebase: the swap, an abandoned rebase, a rotation's prepare and every open remove them. The scratch vault of a key-changing epoch's snapshot export (`sync/rebase-cutover.db`, C.8 "Publishing a snapshot") has the same prefix: the export removes it whatever its outcome, and nothing removes it while that export is running |
 
 While a rotation runs, SQLite can leave `-wal`, `-shm` and `-journal` side files
 beside `vault.db.rekey-new`, and the hard-link probe leaves a transient
@@ -98,6 +102,24 @@ A rotation journal present at startup is finished (`committed`) or undone
 are reported as needing recovery and nothing is deleted
 ([ADR 0083](../adr/0083-vault-key-rotation.md) §4). Vault deletion removes every
 name in this file family, including the rotation side-file names.
+
+A rebase-swap journal present at startup is finished (`committed`) or undone (`preparing`,
+`prepared`) before the vault is classified, under the vault lease, by the recovery that also runs
+the rotation's. Before the commit point the live vault's data is unchanged; only its `sync_base` row
+says `Rebasing`, which the next open turns back into `Ready` when `sync/base.db` still matches the
+recorded digest (and into `NoBase` when it does not). After the commit point recovery finishes the
+rename sequence: the live vault becomes `sync/pre-rebase.db`, the rebuilt vault becomes `vault.db`,
+the new base image becomes `sync/base.db`, the rebase's working files are removed, and the journal
+goes last. The rotation journal and the rebase journal are mutually exclusive: if both are present
+neither recovery runs, nothing is moved or deleted, and the open fails with a typed error
+(`ConflictingJournals`). `Kernel::unlock_vault`, called directly without the vault controller that
+runs recovery, refuses a rebase journal alone with `RebaseInProgress`. A rotation does not prepare
+while a rebase journal exists. The journal names two files under `sync/`, the rebuilt vault and the
+new base image, and each is a rename source: both must be plain `sync/rebase-*` files, or the
+journal is a contradiction and nothing is moved; the rename targets (`vault.db`, `sync/base.db`,
+`sync/pre-rebase.db`) are fixed. Any housekeeping of `sync/` temporary files leaves `sync/snapshots/`
+alone. Vault deletion removes every rebase name: the journal beside `vault.db`, and `sync/` with the
+rest.
 
 ### Envelope byte layout (v1)
 
@@ -272,7 +294,16 @@ synthetic no-app recovery test before any such public claim.
   door, and that a client MUST run the receiver checks on the exact bytes it uploads), binds the
   receiver-check rule set to `engine_version`, and adds the typed failure
   `AuthenticatedEnvelopeInvalid` to C.11. No wire layout or vector changes.
+- `spec-version = 62` (personal-cfo-d0utf, no schema change; provisional: it settles at merge) binds the receiver-local attachment fields of the base that the genesis-gap arming places to this device's blobs (C.8 "Arming after the export"), and adds the refusal `BlobUnreadable`. A base placed before this change could hold a row that decrypts no file on the device. No wire layout, write-set rule, vector, `engine_version` or schema changes.
+- `spec-version = 61` (personal-cfo-bxsbz.7; provisional, it settles at merge) specifies the rebase
+  swap's on-disk surface: the journal and its crash-safe rename sequence, the `sync/rebase-*` working
+  files, the `sync/pre-rebase.db` lifecycle, the `Rebasing` record's recovery, and the rule that a
+  rotation and a rebase swap never overlap. It also records that a rotation re-wraps and re-addresses
+  the attachment key material inside both Sync images, so a rebase that follows a rotation restores
+  readable attachment rows. No wire layout, write-set rule, vector, `engine_version` or schema change.
+- `spec-version = 60` (personal-cfo-elciw, no schema change; provisional: it settles at merge, in merge order with 55 to 59) moves the counter reservation of C.4 "Push and producer rules" from the op-log transaction to the seal (ADR 0074 Addendum N). Step (1) is the local apply and the op-log commit alone; step (2) reserves the next counter of the sealing context (the register advance committed, then the witness advanced, both before encrypting) and seals with it. The advance is a transaction of its own, an unsealed outbox entry holds no counter, the local apply touches neither the counter register nor the witness's counter entries, and a re-seal always reserves again. Unchanged: the advance is durable before any encryption, the register and witness comparison, the burn on a crash or a changed retry, the exact-byte retransmission, the cap, and every byte on the wire. No wire layout, vector, write-set rule, schema or `engine_version` change.
 - `spec-version = 59` (personal-cfo-1cltt.6, slice C1, no schema change; provisional: it settles at merge, in merge order with 55 to 58) specifies the id of the snapshot that starts a key-changing epoch (C.8 "A key-changing snapshot's id"): the first 16 bytes of `SHA-256("dohflow/key-changing-snapshot-id/v1" ‖ epoch_record_id)` with the version and variant bits set, a label of its own, never the genesis's. A publish of such a snapshot under any other id is refused before sealing. It adds one case to the C.14 sample set, `key_changing_snapshot_id`. The genesis snapshot id, its label and its vector are unchanged. No wire layout, write-set rule, `engine_version` or schema change.
+- `spec-version = 58` (personal-cfo-1cltt.6, slice A, spec only; provisional: it settles at merge, in merge order with 55 to 57; `dohflow-engine-9`, schema version 81, provisional, for the table and the nullable receiver-local `attachments` columns the build slice adds) specifies **the lost set** of a key-changing epoch (ADR 0074 Addendum M, provisional letter). A cutover (`reason 2`) or a forced rotation (`reason 4`) may, after the owner's explicit confirmation naming each one, record an attachment whose bytes are gone from the service and from the sealing device as **lost**: the mark travels sealed inside the epoch's snapshot as one more required member of its manifest (`lost_attachments`, C.8), is cumulative and carried forward by every later snapshot, is recorded by every member at the epoch position into a device-derived class-3 table (`sync_lost_attachments`, B.2 row and migration in the build slice), and removes the attachment from the closure, so stage 9 of C.4 and the snapshot's closure check judge the references **minus** the lost set (C.9). It adds no command, no class-1 column and no write-set rule, and no logical attachment id reaches the service. The manifest gains a member, which is an engine change under C.13 and moves the engine to `dohflow-engine-9`. `format_version` stays `1` because no build that publishes a snapshot has shipped (v0.4.1 has no Sync, and `enable_sync` has no non-test caller at `f77dcee6`), as field 18 did; the build slice updates the `snapshot.rs`, sync-core void-vector and vault-crypto `sync_snapshot` fixtures and lists the vectors that move, and tests that a manifest missing the member, or with a bad entry, is refused.
 - `spec-version = 57` (personal-cfo-5ymg8.6 slice B, schema version 80, `dohflow-engine-8`; provisional: it settles at merge) makes **`attachments` and `attachment_links` class 1** and adds three version 1 commands (ADR 0074 Addendum L, ADR 0073 Addendum P). **`CreateAttachment { attachment_id, original_filename, mime_type, size_bytes }`** carries the id the origin minted and the logical fields; the storage id, the wrapped content key and the nonces are receiver-local and never in the payload. Apply reads them from this device's staging (`attachment_staging` for an attachment it imported, `sync_artifacts` for a peer's, keyed by the artifact) and inserts the row with `created_at` = the command's `issued_at`. A row with this id and the same fields (name, media type, size; never the storage id) is a redelivery and a no-op; a row with other fields, or staged bytes whose size or media type are not the payload's, is a deterministic `PayloadInvalid`; no staging and no row is `DbError::ArtifactMissing`, an infrastructure-side failure that a replica retries and a rebase retries and that is never queued or void-named. **`LinkAttachment { attachment_id, entity_kind, entity_id }`** is set-like (a link already there is a no-op) and counts the link in `ref_count`; the entity kind must be an attachable one (`transaction` today, a deliberate engine-version change to extend), the attachment and the entity must exist (`ReferenceMissing`). **`UnlinkAttachment { attachment_id, entity_kind, entity_id }`** removes the link, and the last link going deletes the `attachments` row (the crypto-shred); a link that is not there is a no-op. **The staging** is class 3 (`attachment_staging`, migration 80, a `CREATE TABLE` that writes no row, so no armed-vault refusal; in neither format): on a vault with a `sync_base` row, or with a `sync_genesis` row in `Persisted`, `Installed` or `Published`, apply keeps it with `create_applied = 1` because a rebase or the replay of the genesis gap replays the Create, a push seals the artifact from it after the document may have been removed, and a pulled re-apply over a lagging base must find it again; advancing the base clears the rows the new base includes, and a genesis that ends in `VaultKnown` or `GenesisResumeLost` clears them with its transition. On a vault with neither apply deletes it in the same transaction. A rebase carries the staging into the scratch vault before the pulled envelopes apply. A key rotation re-wraps and re-addresses it, and the blob sweep counts it as a name. **`CreateAttachment` references its artifact** (`PayloadRef::Attachment`), so the delta carries the bytes ahead of the Create; a link and an unlink reference none. The engine moves to `dohflow-engine-8` (C.13): a replica of engine 7 does not know the commands. The payload schema version stays 1; the 89 existing fixtures are byte-identical and three files were added.
 - `spec-version = 56` (personal-cfo-5ymg8.6 slice A, no schema change, `dohflow-engine-7`; provisional: it settles at merge, and 55 is claimed by another change) corrects two classes in the inventory (ADR 0074 Addendum K). `change_journal_entries` moves from 1 to 3: the only stored Money Inbox item is the staging-backed imported one, so a snooze or dismiss hides nothing on another device. It leaves the Sync and genesis inventory and both formats. The installer asks for exactly this build's tables (`UnknownTable` and `MissingTable` are deterministic refusals), so a snapshot written before this version, which carries `change_journal_entries` and `manual_entry_links`, is not installable; that costs nothing, because no release has Sync (a snapshot exists only in tests and development vaults). `SnoozeInboxItem` and `DismissInboxItem` are retired (ADR 0073 Addendum O): decodable, replayed as before, produced by nothing, with the soft actions as worker methods. `manual_entry_links` moves from 4 to 2: it is rebuilt from the manual entries and the ledger and stores no user decision, so it is derived and never shipped (as `recurring_event_instances`, spec-version 23). No wire layout, vector or payload change. The write set of the two retired variants no longer holds a journal row, so the engine moves to `dohflow-engine-7` (C.13). Their payload schema version stays 1.
 - `spec-version = 55` (personal-cfo-1cltt.6, C3, schema version 79; provisional: it settles at merge) adds the device-local class-3 table `sync_cutover_artifacts` (B.2), the `sync_artifacts.origin` column (`produced` or `received`; a receiver now records the transport plaintext digest and `logical_metadata` at materialization, and the cutover judges a local copy by that digest, never by sealing it under `K_e`) and the C.9 rule they carry: the e+1 artifacts of one cutover or forced-rotation attempt are recorded under the commitment of that attempt's fresh `K_{e+1}`, promoted into `sync_artifacts` on install, and deleted when the attempt is discarded. No wire layout, write-set rule, `engine_version` or vector changes.
@@ -1491,8 +1522,9 @@ require `device_id` and `device_key_fingerprint` to be one currently authorized 
 chain, `nonce_domain` to be the one derived (C.3) for the epoch, fingerprint and object type,
 `key_epoch` to be the epoch in force, and the nonce-reuse backstop above to hold.
 
-The producer MUST, in this order: (1) apply the command locally and commit the op-log row
-together with the counter advance, before encrypting; (2) seal; (3) before it uploads, open the
+The producer MUST, in this order: (1) apply the command locally and commit the op-log row,
+before encrypting; (2) reserve the next counter of the sealing context ("The counter is reserved
+at the seal", below) and seal with it; (3) before it uploads, open the
 sealed object it is about to send through the
 **receiver path** (the AEAD key derived from the expected vault id, key epoch and its own
 fingerprint from the chain, the nonce built from the header's nonce domain and counter; never the
@@ -1506,6 +1538,22 @@ that object only. The bytes verified are the bytes uploaded: the upload is by th
 never by raw bytes plus an approval. A crash between (2) and (4) re-seals with a fresh counter and
 never reuses the old one; after an application update the command is re-sealed with a new counter
 and verified again.
+
+**The counter is reserved at the seal.** Step (2) reserves the counter when the envelope is
+sealed and not before: the register advance is committed, then the witness is advanced, and only
+then is the counter used ("Counter register and nonce state", below). The advance is a
+transaction of its own under the vault's writer lock. It is not part of the transaction that
+commits the op-log row, and an outbox entry that is not sealed holds no counter. The local apply
+of step (1) therefore neither reads nor writes the counter register or the witness's counter
+entries, and a register or witness failure at the reservation (`NonceStateLost`, the cap, a
+witness that cannot be reached) stops the seal; it does not refuse or undo the local apply: the
+command stays applied and stays in the outbox, unsealed. The sealing context is the one in force
+at the seal (the vault, the key epoch in force, the sealing device's fingerprint, the envelope
+object type), which need not be the one in force when the command was applied. One reservation
+seals at most one envelope, and every seal has its own: a re-seal for any reason (a crash before
+step 4, a rebase onto a new base, an application update, a new epoch, a new device key) reserves
+again and never reuses a counter. Step (5), and every later send of the same entry, sends the
+bytes persisted at step (4) and reserves nothing.
 
 **The check set is versioned with `engine_version`.** Every replica that applies an envelope has
 the same `engine_version` (C.13), and the receiver checks are part of what that string names: a
@@ -2027,6 +2075,57 @@ unchanged.
   epoch's position, so a malicious service can still place a stale envelope before
   a cutover in history the client has not yet seen (the residual of C.6). This adds
   nothing to the AAD of ADR 0074.
+- **The lost set.** An artifact that is gone from the service **and** from the sealing device
+  (C.9 "Key-changing epochs") cannot be re-sealed, and a closure never has a hole. The way out is
+  the owner's, never silent: the cutover is **refused** with `CutoverArtifactsLost`, which names
+  every such artifact; the owner may then confirm, naming the same set, that those attachments are
+  **lost**; and the cutover (or rotation) then records them in the **lost set** of its snapshot.
+  The set is cumulative and is carried as below.
+  1. *Where it lives.* The lost set is the `lost_attachments` member of the snapshot's manifest
+     (C.8), which is inside the AEAD plaintext. It is **not** in the epoch record, whose header the
+     service reads and which must never show a logical attachment id, and it is not a command,
+     because a cutover is one service transaction that carries no envelope. The snapshot at `h` is
+     still the state of the log at `h` (the exported rows are unchanged by it); the lost set is an
+     **overlay** on that state, applied at the epoch's position. Only the AEAD authenticates it, with no
+     header commitment: a member writes both the header and the manifest, so a commitment adds nothing
+     against a member, and the AEAD already stops the service. A forged re-snapshot's set, as a
+     bootstrapper sees it, falls under C.6's existing bootstrap residual.
+  2. *Cumulative and permanent.* Every snapshot of epoch `e+1` or later carries the whole set: the entries of the
+     snapshot it follows, plus the entries this epoch's cutover or rotation adds, each tagged with
+     the `key_epoch` that added it (the position of that epoch, C.7 "Epoch position", is the
+     `h'` from which the entry takes effect, below). **This includes a same-epoch re-snapshot** (`publishSnapshot`,
+     C.8), because a device can bootstrap from either. **Entries are permanent: no snapshot drops
+     one**, whether or not the attachment's row still exists. A set that depended on which rows are
+     present would split honest replicas: a member that bootstrapped from a re-snapshot would hold a
+     smaller set than one that tailed, and a link to a lost attachment whose row was since deleted
+     (a valid envelope, which the tailer passes at stage 9 and refuses at apply with
+     `ReferenceMissing`) would be `ArtifactClosureMismatch` for the bootstrapper, which would stop on
+     a valid envelope. So two exporters at one position carry one set, the exporter's whole
+     `sync_lost_attachments` table, and a test runs that race.
+  3. *At the epoch position.* A member that installs the epoch record of a key-changing epoch `e'`
+     records the lost set **in the transaction that installs the epoch**, and applies **no
+     envelope at `seq > h'` until it has**. It reads the set **only from the snapshot whose `base_seq`
+     equals `h'`**, the one published with the record, because that is the only snapshot
+     attributable to the signed sealer (only the sealer held `K_{e'}` at the compare-and-swap); a
+     re-snapshot or a later epoch's snapshot can come from any member and could carry old-tagged
+     entries the tailer never agreed to. The position check of C.7 already needs that snapshot's
+     `base_seq`, so a member that cannot fetch it cannot cross `h'` anyway: the position is **not
+     determinable**, the replica stops there (recomputed at every start, never persisted) and its
+     exit is to bootstrap from the latest snapshot. The tailer also checks that the entries tagged
+     below `e'` equal its own table; any difference is a defect of the snapshot. A device that bootstraps from a snapshot records the set
+     in the bootstrap's own transaction.
+  4. *What a mark does.* It never deletes or alters any device's local bytes and never touches the
+     `attachments` row, which keeps its logical metadata: it is a **display and closure state**,
+     "unavailable (lost)", the same on every member. A member that still holds the bytes keeps
+     them. A member that never held the bytes has a row with none of its receiver-local crypto fields
+     (C.8). Lifting a mark by re-attaching is not specified here, and the table keeps it possible.
+  5. *Kept across a rebase and a restore.* `sync_lost_attachments` is derived from the **epoch
+     chain**, not from class-1 state at a position, so a rollback to the base image does **not**
+     restore it to its state at the base: a rebase carries the live table into its scratch vault
+     **before the pulled envelopes apply**, and back, and never rebuilds it from class-1 rows. A rekey re-wraps
+     the vault file and changes nothing in it. A restore from a backup that predates the epoch
+     leaves the device behind the epoch position, and it crosses the position again by the
+     rule above.
 - **Cutover and grant records.** A revocation cutover is an epoch record with
   `reason 2` naming the `revoke` record; an added device is brought in by a grant
   with `reason 3` naming the `add` record and sealing the current keys to it
@@ -2094,6 +2193,7 @@ Canonical JSON (C.1.2), so every integer in it is a decimal string and every mem
 | `vault_created_at` | the origin vault's creation time, the `created_at` of its `vault_metadata` row |
 | `tables` | one object per table file, ascending by `name`: `name`, `row_count` (a decimal string), `sha256` (of the file's bytes, lowercase hex), `state_digest` (below; `null` for a folded child) and `columns`, an array of `name` and `kind` in file order |
 | `voids` | the honored voids the snapshot records, as `void_id` (lowercase hex), `first` and `last` (decimal strings), strictly ascending and disjoint, as the C.10 ledger encodes them (ADR 0074 Addendum D rule 8) |
+| `lost_attachments` | the lost set (C.7): an array of objects `{"attachment_id": "<uuid as lowercase hex, 32 characters>", "key_epoch": "<decimal string>"}`, strictly ascending by `attachment_id`, at most 2^20, **required in every snapshot** (an empty array when nothing is lost). Each `key_epoch` is `2` or more and at most the snapshot's own; in the epoch's **own** snapshot (the one whose `base_seq` equals the epoch's position `h'`, judged by the epoch record's position), an entry tagged with that epoch names a row of `data/attachments.jsonl`; in a same-epoch re-snapshot **no** entry needs a row; and no entry's `attachment_id` is the logical id of an artifact in `artifacts`. Every other entry is permanent and need not name a row (C.7). A violation is a defect of the snapshot (deterministic, below). Not committed by a header field: it is authenticated by the AEAD, like the rest of the manifest |
 | `artifacts` | the complete closure manifest: an array of objects `{"id": "<sync_artifact_id_e as lowercase hex>", "ciphertext_sha256": "<64 lowercase hex>"}`, strictly ascending by `id`, at most 2^20 (empty until the artifact closure ships, `personal-cfo-1cltt.7`). The header's fields 17 and 18 are the commitments of the ids and of the hashes |
 
 An unknown member, a value out of its form (a count with a leading zero, a hash that is not 32
@@ -2150,7 +2250,11 @@ with `reason 1`, `base_seq` `0`, the genesis records exactly as the device persi
 snapshot's closure sidecar (empty until class-1b artifacts join the genesis). A later snapshot (a
 re-snapshot that truncates a tail) is published by `publishSnapshot` with `base_seq` equal to the
 head and to the snapshot's own; a snapshot that starts a key epoch is never sent there. A client
-stages the snapshot first. A refused stage while enabling is not evidence of anything, because the
+stages the snapshot first. **Every snapshot carries the cumulative lost set (C.7), a same-epoch
+`publishSnapshot` included**: the exporter carries its own `sync_lost_attachments` table, **every entry, with no
+filter**, and a same-epoch re-snapshot carries its epoch's set **exactly**: a difference in either
+direction from the set the epoch's own snapshot carried is a defect of the snapshot at every opener
+that has both. A refused stage while enabling is not evidence of anything, because the
 service refuses the account credential at `stageSnapshot` once the genesis is installed (which is
 the state after a lost `installEpoch` response): the client goes on to `installEpoch` with the same
 bytes, and only that answer says the vault is known (`VaultExists`, R39), after which the genesis is
@@ -2209,7 +2313,9 @@ payload this build decodes, and can become an envelope (an `actor_id`, idempoten
 only place a command taken before arming keeps it, because it has no outbox row). It then fetches
 the genesis container (streamed to a file under `max_snapshot_container_bytes`, and equal to the
 recorded digest), opens it with `K_1`, installs it into a throwaway replica and takes that replica's
-base image as the base: **the base is the fetched genesis, whatever the live vault holds.** The gap
+base image as the base: **the base is the fetched genesis, whatever the live vault holds.**
+The replica is built with blobs of its own, so before the base is placed the receiver-local fields of its attachment rows, staging rows and staged mappings (C.9) are bound to this device's blobs. Where the live vault holds the blob (an `attachments` row, a retained `attachment_staging` row or a staged mapping with the same `storage_id`), they take that holder's `wrapped_content_key`, `content_key_nonce`, `content_nonce` and `content_alg`. Where it does not (the attachment was removed in the gap), they keep the replica's and the replica's blob is written into `blobs/` under its `storage_id`. Arming decrypts each such blob first and refuses, writing nothing, if one cannot be read (`BlobUnreadable`). No write set, payload or snapshot carries these fields, so the base's class-1 state is the genesis's either way, and `base_digest` is the digest of the file as placed.
+The gap
 is replayed on a scratch copy of that base, in log order, each command under its recorded ids and
 `issued_at` (the scratch vault carries the live vault's attachment staging first, so a `CreateAttachment`
 of the gap finds its fields, and arming keeps that staging for the producer), and every step is proved: the write-set hash the replay produces is the one the log
@@ -2275,7 +2381,22 @@ object, one batch per record). The `attachments` rows are then created: the colu
 and only the crypto fields come from the artifact's staging (a media type that differs from the
 artifact's is a later edit of the row, not an error), and the staging is cleared in the same
 transaction; the row's plaintext size must equal the artifact's; `ref_count` is rebuilt from the
-links; a row with no artifact, or an artifact with no row, is a defect of the snapshot. The live
+links; a row with no artifact, or an artifact with no row, is a defect of the snapshot, **except**
+that a row named by the manifest's `lost_attachments` has no artifact **by definition**: it is
+created with **no** receiver-local crypto fields, and its id is recorded in `sync_lost_attachments`
+in the same transaction. This needs a schema change in the build slice (migration 81, provisional):
+the five receiver-local columns of `attachments` (`storage_id`, `wrapped_content_key`,
+`content_key_nonce`, `content_nonce`, `content_alg`) become nullable **together**, guarded by a CHECK
+that they are all NULL or all set, following the table rebuild of migration 76, and no class-1 row is
+written by it. Only an attachment in the lost set may have none; any other row without them is a
+defect. Every reader handles a row without them: the byte read answers "unavailable (lost)", rekey's
+re-wrap and verify skip it, the orphan sweep and the blob-ownership check count no blob for it, and
+an unlink's removal of the storage id takes none. In the epoch's own snapshot (`base_seq` equal to the epoch's position `h'`), a `lost_attachments` entry
+tagged with that epoch that names no row of `data/attachments.jsonl`, or, in any snapshot,
+any entry whose attachment an artifact of the closure binds (checked after the artifacts are opened,
+because only opening an artifact says which attachment it is), is a defect of the snapshot. Any other
+entry whose row is absent (an older one, or any entry of a same-epoch re-snapshot) is recorded and
+dormant. The live
 closure (B.2 `sync_live_closure`) is seeded from what was fetched. Foreign keys are then turned on,
 `foreign_key_check` over the whole database must return nothing (a row naming a row that is not there
 is a defect of the snapshot), and the installed state is exported again and must equal the snapshot
@@ -2566,15 +2687,59 @@ implements them.
 
 **Key-changing epochs.** At a revocation cutover or a forced rotation a client
 re-addresses and re-seals every live artifact under the new epoch before the
-replacement snapshot is accepted. The live artifacts are the full closure at the cutover head; an
-object that was uploaded and never referenced is not live. For each one the client derives
-`sync_artifact_id_{e+1}` from the id it holds (C.3), takes the plaintext from its **local
+replacement snapshot is accepted. The live artifacts are the full closure at the cutover head, **minus
+the lost set (C.7)**; an object that was uploaded and never referenced is not live. For each one the
+client derives `sync_artifact_id_{e+1}` from the id it holds (C.3), takes the plaintext from its **local
 materialized copy** if it has one whose plaintext digest matches the mapping and otherwise fetches the
 epoch-`e` ciphertext and opens it under `K_e`, reseals it under the new epoch's object key in memory
 (the plaintext is zeroized and never materialized by this step), puts it, and takes the receipt. It
-never publishes a closure with a hole: if the old bytes cannot be fetched the cutover is refused with
-`ArtifactMissing`, and if they fail the outer AEAD or the descriptor with
-`ArtifactMaterializationFailed`, each carrying the artifact id, and no snapshot is published.
+never publishes a closure with a hole. **What it does with an artifact it cannot re-seal:**
+
+- If the service's answer to `getArtifact` for the old object is the definitive `ArtifactNotFound`
+  (404) **and** the device holds no copy whose digest matches the mapping (a staged `sync_artifacts` row
+  or an `attachment_staging` row counts as a copy),
+  the artifact is *gone from the service and from this device*. The cutover is refused with
+  `CutoverArtifactsLost`, naming **every** such artifact, each shown to the owner by its attachment's
+  filename and owning record and never by an id alone, and no snapshot is published. The refusal is
+  the default: no timeout, default or agent path confirms.
+- The owner may then **confirm, naming the same set**, that these attachments are lost. A confirmation
+  whose set differs from the artifacts the cutover would still lose (one more, one fewer) is refused
+  with `LostSetChanged` and asked again; a confirmed artifact that is held or fetchable after all is
+  never marked. The confirmation is **single use** and held in memory for one cutover operation, never
+  persisted: a lost compare-and-swap recomputes the set at the new head and proceeds only if it is
+  equal (`LostSetChanged` otherwise), and a crash or an abandoned operation asks again. "Lost" is **this
+  device's** judgment, and the confirmation says so, because another
+  member's offline device may still hold the file.
+- After confirmation the cutover adds each named attachment to the lost set, tagged with the new
+  `key_epoch` (C.7), leaves its artifact out of the `e+1` closure and publishes as usual. The mark
+  lands in the **same service transaction** as the epoch record and the snapshot, because it is a member
+  of that snapshot.
+- An old object that is fetched but fails the outer AEAD or the descriptor is not lost: it is refused
+  with `ArtifactMaterializationFailed` carrying the artifact id. A timeout, a 5xx, an unreachable
+  service or bytes whose hash is not the bound one are `ArtifactMissing` (retried), because none of them
+  says the bytes are gone; only the 404 does.
+
+**The lost set in the closure rule (stage 9 of C.4 and the snapshot check).** An entry of the lost set
+takes effect **only from its epoch's position `h'`**: stage 9 of an envelope at `seq` uses only the
+entries whose `h' < seq`, and an envelope at `seq <= h'` that binds that artifact (the attachment's own
+create, say) is judged **without** the entry. A replica reads the position through the chain, not from
+a local clock: it records `h'` with each entry, or maps the entry's `key_epoch` to the epoch record's
+position. Without this rule a member that has installed the epoch and replays `(base, h']` in a rebase
+would find `ArtifactClosureMismatch` where a member that applied those envelopes before the cutover did
+not, which is a fork. An attachment in the receiver's lost set (`sync_lost_attachments`, as above) is
+**not a reference**:
+the set of logical ids a payload references, which stage 9's set equality compares with the logical
+ids the delta's artifacts bind, **excludes** a lost attachment, and a delta that binds an artifact for
+one is `ArtifactClosureMismatch` (the producer computes the same set, so it never names one). A
+snapshot's closure is, in the same way, the attachments its rows reference **minus** the lost set;
+an entry that C.8 requires to name a row (one tagged with the epoch, in the epoch's own snapshot) and
+does not, or any entry whose attachment the closure still binds, is a defect of the snapshot (C.8);
+every other entry whose row is absent is dormant, not a defect. Linking, unlinking and deleting a lost attachment's row follow the ordinary
+commands. A member still behind `h'` that needs the artifact of a lost attachment (an envelope at
+`seq <= h'` names it, and the service no longer holds it) is in the device state
+`ArtifactRebootstrapRequired` (C.11): it bootstraps from a snapshot that carries the lost set. A
+conformance test replays `(base, h']` on a replica that has installed the epoch and on one that has
+not, and they reach one verdict.
 
 **The attempt's rows.** A cutover or forced-rotation attempt seals under a **fresh** `K_{e+1}` (C.9), so an
 earlier attempt that did not install, or one whose compare-and-swap another device won, leaves e+1 objects
@@ -2829,7 +2994,11 @@ log position `V` the service assigns when it appends the void is not in the body
 `AuthenticatedEnvelopeInvalid` (an envelope that authenticates but fails the receiver checks at a
 log position, C.4 "Push and producer rules"; neither a fork nor retryable) and
 `ArtifactMissing` (an artifact id the service cannot deliver; a cutover that cannot fetch the old
-bytes of an artifact is refused with it, C.9). Each fails closed,
+bytes of an artifact while the service is unreachable is refused with it, C.9),
+`CutoverArtifactsLost` (a cutover or rotation that would leave artifacts gone from the service and from
+this device out of its closure, naming each one; it publishes nothing and changes nothing, and only the
+owner's explicit confirmation of the same set moves past it, C.7 and C.9) and `LostSetChanged` (a
+confirmation that names a set other than the one the cutover would lose). Each fails closed,
 mutates nothing, and retains diagnostic evidence.
 
 `SnapshotTooLarge` covers a snapshot plaintext above 2^30 bytes (C.8) and a closure above 2^20 ids
@@ -2843,8 +3012,8 @@ required artifact is neither held by this device nor fetchable from the service 
 retention window (ADR 0074 Decision 1; sync-service-protocol 4.10). The device retains its outbox,
 bootstraps from the current complete snapshot, and uploads any artifact it still holds locally before it
 reissues a reference; it never drops the reference or rebuilds it from a stale base. A cutover that
-cannot re-address an artifact (C.9) is not this state: it is refused with `ArtifactMissing` or
-`ArtifactMaterializationFailed`, carrying the artifact id.
+cannot re-address an artifact (C.9) is not this state: it is refused with `ArtifactMissing`,
+`ArtifactMaterializationFailed` or `CutoverArtifactsLost`, each carrying the artifact id or ids.
 
 ## C.12 Portable bundle container
 
@@ -2943,7 +3112,7 @@ typed outcomes of Part B apply unchanged.
   an operation-log row stores is the one the producing build wrote, unchanged. (The first
   value is `dohflow-engine-1`.) The stage-9(b) verdicts of C.4 (the canonical-split rule, the record-id
   rules and the hash binding of C.9) and the batch decoder's acceptance set are part of what the engine
-  version names; the change that adds them is `dohflow-engine-3`. The restore question's five commands and the `authorization` member of `CommitImportedTransaction` (spec-version 54) are `dohflow-engine-6`. The snooze and dismiss retirement (spec-version 56) is `dohflow-engine-7`, and the three attachment commands (spec-version 57) are `dohflow-engine-8`.
+  version names; the change that adds them is `dohflow-engine-3`. The restore question's five commands and the `authorization` member of `CommitImportedTransaction` (spec-version 54) are `dohflow-engine-6`. The snooze and dismiss retirement (spec-version 56) is `dohflow-engine-7`, and the three attachment commands (spec-version 57) are `dohflow-engine-8`. The `lost_attachments` manifest member, the receiver's lost set and the stage-9 and snapshot closure rules that exclude it (spec-version 58) are `dohflow-engine-9` (provisional; it settles at merge).
 
 ## C.14 Conformance tests and vectors
 

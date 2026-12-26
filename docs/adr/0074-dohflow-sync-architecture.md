@@ -1592,6 +1592,7 @@ records the migration's safety rule. It changes no decision above. Nothing here 
 - `personal-cfo-0g528` (SYNC-2c: payload materialization)
 - `personal-cfo-0g528.3` (Addendum J: import identities, dispositions and the restore question; ADR 0013-A section 12)
 - `personal-cfo-1cltt` (SYNC-3: logical genesis and Sync key)
+- `personal-cfo-1cltt.6` (Addendum M: the lost set of a key-changing epoch)
 - `personal-cfo-v98vd` (S2-1: service CAS, device authorization, and epochs)
 - `personal-cfo-elciw` (S3-1: client engine)
 - `personal-cfo-mpep3` (S3-2: rebase queue UI)
@@ -1710,3 +1711,119 @@ same bytes reuses it.
 earlier command changes.
 
 The inventory rows (vault-format.md, spec-version 57) and the manifests follow; the schema is version 80.
+
+## Addendum M — The lost set of a key-changing epoch (2026-12-05, `personal-cfo-1cltt.6`; provisional letter, it settles in merge order)
+
+Decision 8's cutover re-seals every live artifact, and `personal-cfo-0g528.2` decision D8 refuses to
+publish a closure with a hole. An artifact that is gone from the service **and** from the sealing
+device would then block a revocation for good, which turns data loss into a wedged security operation.
+The owner decided on 2026-11-05 (option C, recorded on `personal-cfo-1cltt.6`) that the cutover may mark
+such an artifact **lost** only after an explicit confirmation naming each one, never silently. This
+addendum fixes how the mark is carried. It changes no decision above. Nothing here is business-sensitive
+(ADR 0082, public tier). The bytes are specified in vault-format.md C.7 to C.9, C.11 and C.13
+(spec-version 58).
+
+1. **Carrier: the cutover snapshot's manifest.** The mark is the `lost_attachments` member of the
+   snapshot's manifest, sealed under the new epoch's key. It is not in the epoch record, because the
+   service reads that header and no logical attachment id may reach it. It is not a command, because a
+   cutover is one service transaction that carries no envelope, so a command could not be atomic with it,
+   and a command sent after it would leave the snapshot's closure at the cutover head short of an artifact.
+   It is not a class-1 column written at install, because that is a class-1 write outside a command that a
+   rollback to the base image would lose.
+2. **It is an overlay, not state.** The snapshot at `h` still equals the log at `h` (the K1 rule of
+   `personal-cfo-1cltt.6`): its exported rows do not change. The lost set is applied at the epoch's
+   position and stored in a device-derived class-3 table, `sync_lost_attachments`. The `attachments` row
+   keeps its logical metadata and no device's local bytes change, so a later re-attach stays possible
+   (it is not part of this decision).
+3. **Cumulative and permanent, on every snapshot.** Each key-changing snapshot carries the previous set
+   plus the entries it adds, tagged with the key epoch that added them, and so does every later snapshot
+   of the same epoch (`publishSnapshot`), because a device can bootstrap from either. No snapshot drops an
+   entry: a set that depended on which rows exist would give a member that bootstrapped from a
+   re-snapshot a smaller set than one that tailed. A tailing member reads the set only from the snapshot
+   at the epoch's own position, the one attributable to the signed sealer. The set is authenticated by
+   the snapshot's AEAD alone; a forged re-snapshot's set, as a bootstrapper sees it, falls under C.6's
+   existing bootstrap residual.
+4. **Recorded before anything past the position applies.** A member records the set in the transaction
+   that installs the epoch and applies no envelope at a later sequence number until it has. A member that
+   cannot read the set stops at that position, as at any position it cannot determine, and recovers by
+   bootstrapping from the latest snapshot.
+5. **The closure rule.** A lost attachment is not a reference: stage 9's set equality and a snapshot's
+   closure both exclude it, and an entry whose artifact is still in the closure is a deterministic defect, as is an entry
+   of the epoch's own snapshot (the one at the epoch's position) that names an absent attachment; an
+   older entry, or any entry of a same-epoch re-snapshot, with no row is dormant and not a defect. This moves the engine (`dohflow-engine-9`, provisional).
+6. **The refusal is the default.** A cutover that would lose an artifact is refused with
+   `CutoverArtifactsLost`, naming each one by the attachment's filename and owning record. Only the
+   owner's confirmation of the **same** set moves past it (`LostSetChanged` otherwise), and "lost" is the
+   confirming device's judgment, which the confirmation says.
+7. **No ADR 0073 row.** No command is added, so no disposition is. The confirmation's owner-facing
+   dialog is outside this addendum; until a Sync settings surface exists it ships as a command contract
+   only.
+
+## Addendum N — The envelope counter is reserved at the seal (2026-12-24, `personal-cfo-elciw`; provisional letter, it settles in merge order)
+
+An engineering correction ruled by planning inside this ADR, as Addenda F and K were: no
+cryptographic rule, no wire byte and no user-visible outcome changes.
+
+**What Decision 8 requires, unchanged.** A device owns a durable `next_counter` for each
+`(key_epoch, device_key_fingerprint, object_type)` context and persists the advance before
+encrypting. An independent witness detects a rolled-back register (`NonceStateLost`). A crash or a
+changed retry burns the counter, and an exact-byte retransmission reuses the saved ciphertext. The
+invariant is the uniqueness of `(derived AEAD key, nonce)`.
+
+**What changes.** `vault-format.md` C.4 had the producer commit the counter advance together with
+the command's op-log row. The producer now reserves the counter when it seals the envelope
+(spec-version 60): the register advance is committed in a transaction of its own, the witness is
+advanced, and only then is the counter used, once.
+
+**Why.**
+
+1. The op-log transaction can never be the only place a counter is reserved. A re-seal after a
+   crash, after a rebase onto a new base, after an application update, under a new epoch or under a
+   new device key needs a counter when no op-log row is being written, and a command taken before
+   the device was armed enters the outbox with its op-log row already committed. One place to
+   reserve is simpler to prove correct than two.
+2. A counter belongs to the context that seals: the key epoch in force and the sealing device's
+   fingerprint. Either can change between the local apply and the push (Decision 9: a restore or a
+   `NonceStateLost` recovery mints a new device key and keeps the outbox), so a counter taken at
+   the apply can belong to a context that never seals.
+3. A local edit needs no counter, so it waits on neither the counter register, the witness's
+   counter entries nor Sync key material, which keeps the offline local path of Decision 12 whole.
+   Reserved at the seal, a witness that cannot be reached stops the seal; it does not refuse or
+   undo a local edit.
+4. The register hands out a counter only after its advance is committed and the witness has
+   recorded it, in that order. An advance that sits inside a larger transaction is not committed
+   yet; if that transaction rolled back after the witness moved, the register would be behind the
+   witness, which is `NonceStateLost` with nothing lost.
+
+**Rules.**
+
+1. A command is sealed only after its op-log row is committed.
+2. A counter is used to encrypt only after the register advance of its context is committed and the
+   witness has recorded the same value, in that order.
+3. The register advance of an envelope is committed when the envelope is sealed, in a transaction
+   of its own under the vault's writer lock. It is never part of the op-log row's transaction, and
+   an unsealed outbox entry holds no counter.
+4. The local apply of a command neither reads nor writes the counter register or the witness's
+   counter entries. A register or witness failure at the reservation stops the seal; it does not
+   refuse or undo the local apply: the command stays applied and stays in the outbox.
+5. The context of the reservation is the sealing context in force at the seal, and the sealed
+   header carries the reserved counter and the nonce domain of that context.
+6. One reservation seals at most one envelope. A failure or a crash after the register advance and
+   before the sealed bytes are persisted burns the counter; the next seal reserves a later one.
+7. The verified bytes are persisted with the outbox entry before the first send. Every later send
+   of that entry sends those bytes and reserves nothing.
+8. Every re-seal is a new reservation under rules 2 to 6.
+
+**Rejected.** Reserving in the op-log transaction: it puts the witness and the sealing context (the
+key epoch and the device fingerprint) on the path of every local edit, it needs a second way to
+obtain a counter for every re-seal anyway, and a counter taken there has to be kept until the
+seal, in memory or in a row, outside the one step in which the register hands a counter out.
+Allowing both: two conforming behaviors, and two sets of tests, for one rule.
+
+**Tests.** The register's own suite is unchanged (a counter is never reissued, a failed commit
+burns nothing, a failed witness advance burns the counter, a rolled-back register is
+`NonceStateLost`). The producer's tests must show: applying commands reserves nothing; the advance
+is committed and the bytes are persisted before the first send; a retry sends the same bytes and
+reserves nothing; a register or witness failure seals and sends nothing and keeps the command; a
+burned counter is never sealed with; a reservation for another context seals nothing; and a source
+scan keeps the envelope and snapshot seals the only places that reserve.

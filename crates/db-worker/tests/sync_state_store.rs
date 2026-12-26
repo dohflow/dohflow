@@ -92,8 +92,11 @@ fn an_advance_commits_or_rolls_back_with_the_transaction_that_holds_it() {
     let worker = open(&dir.path().join("v.db"));
     let ctx = context(1, 0xa1);
 
-    // The command engine's shape: the advance beside another write, one transaction. A failure
-    // after the advance takes both back.
+    // The free functions' contract inside a caller's transaction: an advance beside another write
+    // commits or rolls back with it, and a failure after the advance takes both back. It is not a
+    // producer's shape: a counter is handed out only for an advance that is already committed, so
+    // `SqliteRegisterStore` gives each advance a transaction of its own (`vault-format.md` C.4
+    // "The counter is reserved at the seal").
     let outcome: Result<(), RegisterStoreError> = worker.write_sync_state(|tx| {
         sync_register::commit_advance(tx, &ctx, None, 1)?;
         sync_register::set_saved(tx, &ctx, Some(&saved(1)))?;
