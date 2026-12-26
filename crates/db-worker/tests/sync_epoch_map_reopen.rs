@@ -479,6 +479,53 @@ fn a_longer_valid_chain_without_the_witnessed_record_is_rolled_back() {
 }
 
 #[test]
+fn a_witnessed_divergence_outranks_a_damaged_row_above_it() {
+    let (mut vault, worker) = Vault::published();
+    let (root, root_entries) = (vault.chain.state.clone(), vault.chain.entries.clone());
+    vault.chain.rotation(3);
+    vault.append(&worker, vault.chain.suffix()).unwrap();
+    let witnessed = vault.chain.mark();
+    vault.chain.state = root;
+    vault.chain.entries = root_entries;
+    vault.chain.rotation(3);
+    vault.chain.rotation(4);
+    sql(&worker, "DELETE FROM sync_epoch_map");
+    let mut torn = vault.chain.entries[2].clone();
+    *torn.epoch_record.last_mut().unwrap() ^= 0x01;
+    insert_row(&worker, &vault.chain.entries[1]);
+    insert_row(&worker, &torn);
+    assert_eq!(vault.admit(&worker), Err(ROLLED_BACK));
+    assert_eq!(rows(&worker), 2, "nothing is salvaged");
+    assert_eq!(vault.witnessed(), Some(witnessed));
+}
+
+#[test]
+fn a_witnessed_grant_that_lost_its_membership_record_is_rolled_back() {
+    let (mut vault, worker) = Vault::published();
+    vault.chain.grant(3);
+    vault.append(&worker, vault.chain.suffix()).unwrap();
+    sql(
+        &worker,
+        "UPDATE sync_epoch_map SET membership_record = NULL",
+    );
+    assert_eq!(vault.admit(&worker), Err(ROLLED_BACK));
+    assert_eq!(vault.witnessed(), Some(vault.chain.mark()));
+}
+
+#[test]
+fn a_bad_row_above_the_witnessed_prefix_is_corrupt_and_raises_nothing() {
+    let (mut vault, worker) = Vault::published();
+    let genesis_mark = vault.chain.mark();
+    vault.chain.rotation(3);
+    let mut torn = vault.chain.entries[1].clone();
+    *torn.epoch_record.last_mut().unwrap() ^= 0x01;
+    insert_row(&worker, &torn);
+    assert_eq!(vault.admit(&worker), Err(EpochMapError::Corrupt));
+    assert_eq!(rows(&worker), 1);
+    assert_eq!(vault.witnessed(), Some(genesis_mark));
+}
+
+#[test]
 fn a_map_of_the_wrong_shape_is_corrupt_and_no_prefix_of_it_is_used() {
     // A second root beside the genesis.
     let (vault, worker) = Vault::published();
@@ -616,6 +663,50 @@ fn an_append_judged_on_an_older_map_is_stale() {
         worker.append_epoch_records(&vault.witness, &old, vault.chain.suffix()),
         Err(EpochMapError::Stale)
     );
+}
+
+#[test]
+fn an_append_judged_before_a_reopen_is_stale() {
+    let (mut vault, worker) = Vault::published();
+    let genesis_mark = vault.chain.mark();
+    let old = vault.admit(&worker).unwrap();
+    vault.chain.rotation(3);
+    drop(worker);
+
+    let worker = vault.open();
+    assert_eq!(
+        worker.append_epoch_records(&vault.witness, &old, vault.chain.suffix()),
+        Err(EpochMapError::Stale)
+    );
+    assert_eq!(rows(&worker), 0);
+    assert_eq!(vault.witnessed(), Some(genesis_mark));
+    vault.append(&worker, vault.chain.suffix()).unwrap();
+    assert_eq!(rows(&worker), 1);
+}
+
+#[test]
+fn a_write_that_fails_mid_batch_keeps_no_row_and_no_mark() {
+    let (mut vault, worker) = Vault::published();
+    let genesis_mark = vault.chain.mark();
+    vault.chain.rotation(3);
+    vault.chain.rotation(6);
+    // The second insert of the batch fails, after the first has run.
+    sql(
+        &worker,
+        "CREATE TRIGGER fail_second BEFORE INSERT ON sync_epoch_map WHEN NEW.ordinal = 3
+         BEGIN SELECT RAISE(ABORT, 'injected'); END",
+    );
+    assert_eq!(
+        vault.append(&worker, vault.chain.suffix()),
+        Err(EpochMapError::Unavailable)
+    );
+    assert_eq!(rows(&worker), 0);
+    assert_eq!(vault.witnessed(), Some(genesis_mark));
+
+    sql(&worker, "DROP TRIGGER fail_second");
+    vault.append(&worker, vault.chain.suffix()).unwrap();
+    assert_eq!(rows(&worker), 2);
+    assert_eq!(vault.witnessed(), Some(vault.chain.mark()));
 }
 
 #[test]

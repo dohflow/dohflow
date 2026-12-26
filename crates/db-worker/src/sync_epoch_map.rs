@@ -19,6 +19,7 @@ use platform_traits::{RollbackWitness, VerifiedMark};
 use rusqlite::{params, Connection};
 use sync_core::membership::{extend, SignedRecord, VerifiedState, MAX_CHAIN_LEN, MAX_EPOCH_BODY};
 use thiserror::Error;
+use uuid::Uuid;
 use vault_crypto::sync_counter::{verified_mark_of, VerifiedStateError, VerifiedStateGuard};
 
 use crate::sync_genesis::{self, GenesisState, GenesisStoreError, PersistedGenesis};
@@ -57,6 +58,8 @@ pub struct VerifiedEpochMap {
     entries: Vec<EpochMapEntry>,
     state: VerifiedState,
     mark: Option<VerifiedMark>,
+    /// The open of the vault that admitted this map.
+    session: Uuid,
 }
 
 impl VerifiedEpochMap {
@@ -107,7 +110,8 @@ pub enum EpochMapError {
     /// There is no map to extend, or enabling Sync is not published.
     #[error("this vault has no epoch map to extend")]
     NotExtendable,
-    /// The map changed after the records were checked against it. Nothing was written.
+    /// The map changed, or the vault was reopened, after the records were checked against it.
+    /// Nothing was written.
     #[error("the epoch map changed since it was read")]
     Stale,
     /// The witness refused the map, or could not answer.
@@ -164,40 +168,38 @@ fn read(conn: &Connection, vault_id: &[u8; 16]) -> Result<Stored, EpochMapError>
             membership_record: Some(genesis.membership_record.clone()),
         });
     }
-    // Bound the count and every length before a row is allocated.
-    let (count, longest): (i64, i64) = conn
-        .query_row(
-            "SELECT COUNT(*),
-                    COALESCE(MAX(MAX(length(epoch_record), COALESCE(length(membership_record), 0))), 0)
-             FROM sync_epoch_map",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .map_err(unavailable)?;
-    let count = usize::try_from(count).map_err(|_| EpochMapError::Corrupt)?;
-    let longest = usize::try_from(longest).map_err(|_| EpochMapError::Corrupt)?;
-    if count + entries.len() > MAX_CHAIN_LEN || longest > MAX_RECORD_LEN {
-        return Err(EpochMapError::Corrupt);
-    }
+    // A record past its bound is never read out, and rows past the chain bound are never read.
+    let bound = i64::try_from(MAX_RECORD_LEN).map_err(|_| EpochMapError::Corrupt)?;
     let mut statement = conn
         .prepare(
-            "SELECT ordinal, position_be, epoch_record, membership_record
+            "SELECT ordinal, position_be,
+                    CASE WHEN length(epoch_record) <= ?1 THEN epoch_record END,
+                    CASE WHEN length(membership_record) <= ?1 THEN membership_record END,
+                    COALESCE(length(membership_record) > ?1, 0)
              FROM sync_epoch_map ORDER BY ordinal",
         )
         .map_err(unavailable)?;
     let rows = statement
-        .query_map([], |r| {
+        .query_map([bound], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, [u8; 8]>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
                 r.get::<_, Option<Vec<u8>>>(3)?,
+                r.get::<_, bool>(4)?,
             ))
         })
         .map_err(unavailable)?;
     let mut damaged = false;
     for row in rows {
-        let (ordinal, position, epoch_record, membership_record) = row.map_err(unavailable)?;
+        let (ordinal, position, epoch_record, membership_record, long_membership) =
+            row.map_err(unavailable)?;
+        let Some(epoch_record) =
+            epoch_record.filter(|_| !long_membership && entries.len() < MAX_CHAIN_LEN)
+        else {
+            damaged = true;
+            break;
+        };
         let entry = EpochMapEntry {
             ordinal: u64::try_from(ordinal).map_err(|_| EpochMapError::Corrupt)?,
             position: u64::from_be_bytes(position),
@@ -227,40 +229,53 @@ fn follows(entries: &[EpochMapEntry], entry: &EpochMapEntry) -> bool {
             .map_or(entry.position == 0, |last| entry.position >= last.position)
 }
 
-/// Verify the rows one at a time, each bringing exactly one new epoch record and at most the one
-/// membership record it names. Returns the chain, and the mark of its first `prefix` rows.
-fn replay(
-    vault_id: &[u8; 16],
-    entries: &[EpochMapEntry],
-    prefix: Option<u64>,
-) -> Result<(VerifiedState, Option<VerifiedMark>), EpochMapError> {
-    let mut state = VerifiedState::empty(*vault_id);
-    let mut prefix_mark = None;
-    for entry in entries {
-        let memberships: Vec<&[u8]> = entry.membership_record.iter().map(Vec::as_slice).collect();
-        let next = extend(&state, &memberships, &[entry.epoch_record.as_slice()])
-            .map_err(|_| EpochMapError::Corrupt)?;
-        let id = SignedRecord::parse(&entry.epoch_record, MAX_EPOCH_BODY)
-            .map_err(|_| EpochMapError::Corrupt)?
-            .id();
-        // `extend` accepts a repeat of a held record; a row never is one.
-        if next.epoch_head_id() != Some(id)
-            || state.epoch_head_id() == Some(id)
-            || next.head_version() != state.head_version() + memberships.len() as u64
-        {
-            return Err(EpochMapError::Corrupt);
-        }
-        state = next;
-        if prefix == Some(entry.ordinal) {
-            prefix_mark = verified_mark_of(&state, entry.ordinal);
-        }
-    }
-    Ok((state, prefix_mark))
+/// The chain the leading rows verify to. `complete` says every row did.
+struct Replayed {
+    state: VerifiedState,
+    /// The mark of the first `prefix` rows, if they all verified.
+    prefix_mark: Option<VerifiedMark>,
+    complete: bool,
 }
 
-/// Judge the stored map against what the witness holds. Changes nothing. Loss the witness can
-/// show takes precedence over damage.
+/// The chain after one more row, which brings exactly one new epoch record and at most the one
+/// membership record it names.
+fn step(state: &VerifiedState, entry: &EpochMapEntry) -> Option<VerifiedState> {
+    let memberships: Vec<&[u8]> = entry.membership_record.iter().map(Vec::as_slice).collect();
+    let next = extend(state, &memberships, &[entry.epoch_record.as_slice()]).ok()?;
+    let id = SignedRecord::parse(&entry.epoch_record, MAX_EPOCH_BODY)
+        .ok()?
+        .id();
+    // `extend` accepts a repeat of a held record; a row never is one.
+    (next.epoch_head_id() == Some(id)
+        && state.epoch_head_id() != Some(id)
+        && next.head_version() == state.head_version() + memberships.len() as u64)
+        .then_some(next)
+}
+
+/// Verify the rows one at a time, up to the first that does not.
+fn replay(vault_id: &[u8; 16], entries: &[EpochMapEntry], prefix: Option<u64>) -> Replayed {
+    let mut replayed = Replayed {
+        state: VerifiedState::empty(*vault_id),
+        prefix_mark: None,
+        complete: false,
+    };
+    for entry in entries {
+        let Some(next) = step(&replayed.state, entry) else {
+            return replayed;
+        };
+        replayed.state = next;
+        if prefix == Some(entry.ordinal) {
+            replayed.prefix_mark = verified_mark_of(&replayed.state, entry.ordinal);
+        }
+    }
+    replayed.complete = true;
+    replayed
+}
+
+/// Judge the stored map against what the witness holds. Changes nothing. Loss or divergence the
+/// witness can show takes precedence over damage.
 fn judge(
+    session: Uuid,
     vault_id: &[u8; 16],
     stored: Stored,
     witnessed: Option<VerifiedMark>,
@@ -271,27 +286,26 @@ fn judge(
         damaged,
     } = stored;
     let real = witnessed.filter(|mark| !mark.is_birth());
-    if real.is_some_and(|mark| (entries.len() as u64) < mark.positioned_records) {
-        return Err(ROLLED_BACK);
-    }
     if witnessed.is_none() && (damaged || !entries.is_empty()) {
         return Err(ROLLED_BACK);
     }
-    if damaged {
-        return Err(EpochMapError::Corrupt);
-    }
-    let (state, prefix_mark) =
-        replay(vault_id, &entries, real.map(|mark| mark.positioned_records))?;
-    // All five fields: progress alone would accept a longer chain that replaced a record.
-    if real.is_some() && prefix_mark != real {
+    let replayed = replay(vault_id, &entries, real.map(|mark| mark.positioned_records));
+    // The witnessed prefix first, whatever is above it. All five fields: progress alone would
+    // accept a longer chain that replaced a record.
+    if real.is_some() && replayed.prefix_mark != real {
         return Err(ROLLED_BACK);
     }
+    if damaged || !replayed.complete {
+        return Err(EpochMapError::Corrupt);
+    }
+    let state = replayed.state;
     let mark = verified_mark_of(&state, entries.len() as u64);
     Ok(VerifiedEpochMap {
         genesis,
         entries,
         state,
         mark,
+        session,
     })
 }
 
@@ -318,11 +332,14 @@ pub(crate) fn loaded_mark(conn: &Connection) -> Result<Option<VerifiedMark>, Epo
         None => vault_id_of(conn)?,
     };
     let stored = read(conn, &vault_id)?;
-    if stored.damaged {
+    let replayed = replay(&vault_id, &stored.entries, None);
+    if stored.damaged || !replayed.complete {
         return Err(EpochMapError::Corrupt);
     }
-    let (state, _) = replay(&vault_id, &stored.entries, None)?;
-    Ok(verified_mark_of(&state, stored.entries.len() as u64))
+    Ok(verified_mark_of(
+        &replayed.state,
+        stored.entries.len() as u64,
+    ))
 }
 
 fn read_snapshot(conn: &Connection, vault_id: &[u8; 16]) -> Result<Stored, EpochMapError> {
@@ -333,6 +350,7 @@ fn read_snapshot(conn: &Connection, vault_id: &[u8; 16]) -> Result<Stored, Epoch
 /// Judge the map and, where it is ahead of the witness, record it. The caller holds the writer
 /// lock.
 fn admit_held<W: RollbackWitness>(
+    session: Uuid,
     conn: &Connection,
     vault_id: &[u8; 16],
     witness: &W,
@@ -341,7 +359,7 @@ fn admit_held<W: RollbackWitness>(
     let witnessed = witness
         .verified_mark(vault_id)
         .map_err(VerifiedStateError::from)?;
-    let map = judge(vault_id, stored, witnessed)?;
+    let map = judge(session, vault_id, stored, witnessed)?;
     if let (Some(prior), Some(mark)) = (witnessed, map.mark) {
         VerifiedStateGuard::new(witness).advance_from(vault_id, &prior, &mark)?;
     }
@@ -390,12 +408,13 @@ impl DbWorker {
             return Err(EpochMapError::Unavailable);
         }
         let vault_id = vault_id_of(&guard.conn)?;
-        admit_held(&guard.conn, &vault_id, witness)
+        admit_held(self.session, &guard.conn, &vault_id, witness)
     }
 
     /// Append the records that follow `basis`, all or none, then raise the witness. An exact repeat
     /// of a held row changes nothing. The writer lock is held from the check to the mark, so no
-    /// write, rekey or swap comes between them.
+    /// write, rekey or swap comes between them. A `basis` from an earlier open of the vault is
+    /// [`EpochMapError::Stale`]: admit again.
     ///
     /// The caller verified the records off the lock and has not used them: they may be used only
     /// after this returns `Ok`. A record that conflicts with a held one is refused as
@@ -415,8 +434,11 @@ impl DbWorker {
         if guard.state != WorkerState::Healthy {
             return Err(EpochMapError::Unavailable);
         }
+        if basis.session != self.session {
+            return Err(EpochMapError::Stale);
+        }
         let vault_id = vault_id_of(&guard.conn)?;
-        let held = admit_held(&guard.conn, &vault_id, witness)?;
+        let held = admit_held(self.session, &guard.conn, &vault_id, witness)?;
         if held.entries != basis.entries || *held.state.vault_id() != *basis.state.vault_id() {
             return Err(EpochMapError::Stale);
         }
@@ -444,7 +466,9 @@ impl DbWorker {
         if fresh.is_empty() {
             return Ok(held);
         }
-        replay(&vault_id, &all, None).map_err(|_| EpochMapError::Invalid)?;
+        if !replay(&vault_id, &all, None).complete {
+            return Err(EpochMapError::Invalid);
+        }
 
         commit_durably(&guard.conn, |tx| {
             for entry in fresh {
@@ -470,6 +494,7 @@ impl DbWorker {
 
         // The committed rows, against the same mark as before the write.
         let committed = judge(
+            self.session,
             &vault_id,
             read_snapshot(&guard.conn, &vault_id)?,
             Some(prior),

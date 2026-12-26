@@ -5123,6 +5123,42 @@ mod overlay {
     }
 
     #[test]
+    fn begin_swap_refuses_a_capture_taken_before_the_epoch_map_grew() {
+        let w = world();
+        drift(&w);
+        let image = w.live.capture_preservation().unwrap();
+        exec(
+            &w.live,
+            "INSERT INTO sync_epoch_map (ordinal, position_be, epoch_record)
+             VALUES (2, x'0000000000000003', x'01')",
+            [],
+        );
+        assert!(matches!(
+            w.live.begin_swap(&image),
+            Err(RebaseError::LiveMovedOn)
+        ));
+    }
+
+    #[test]
+    fn a_frozen_writer_admits_and_appends_no_epoch_record() {
+        use crate::sync_epoch_map::EpochMapError;
+
+        let w = world();
+        drift(&w);
+        let witness = platform_mock::MockWitness::new();
+        let basis = w.live.admit_sync(&witness).unwrap();
+        let append = || w.live.append_epoch_records(&witness, &basis, &[]);
+        assert_eq!(append(), Err(EpochMapError::NotExtendable));
+
+        let image = w.live.capture_preservation().unwrap();
+        w.live.begin_swap(&image).unwrap();
+        assert_eq!(w.live.admit_sync(&witness), Err(EpochMapError::Unavailable));
+        assert_eq!(append(), Err(EpochMapError::Unavailable));
+        w.live.abort_swap().unwrap();
+        assert_eq!(append(), Err(EpochMapError::NotExtendable));
+    }
+
+    #[test]
     fn begin_swap_refuses_a_live_vault_that_moved_on_and_changes_nothing() {
         let w = world();
         drift(&w);

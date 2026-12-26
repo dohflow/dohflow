@@ -5826,7 +5826,11 @@ mod tests {
                 .unwrap();
             assert_eq!(origins, ["produced", "received", "received"], "{label}");
 
-            assert_eq!(apply(&mut conn, &MIGRATIONS[79..80]).unwrap(), 1, "{label}");
+            assert_eq!(
+                super::run_migrations_to(&mut conn, 80).unwrap(),
+                1,
+                "{label}"
+            );
             assert_eq!(user_version(&conn), 80, "{label}");
             let tracker: (i64, String) = conn
                 .query_row(
@@ -5873,7 +5877,7 @@ mod tests {
             assert_eq!(schema_objects(&conn), objects_at_79, "{label}: down");
             assert_eq!(all_rows(&conn), rows_at_79, "{label}: down keeps every row");
             assert_eq!(
-                apply(&mut conn, &MIGRATIONS[79..80]).unwrap(),
+                super::run_migrations_to(&mut conn, 80).unwrap(),
                 1,
                 "{label}: and up again"
             );
@@ -5895,7 +5899,7 @@ mod tests {
         .unwrap();
         let (rows_at_80, objects_at_80) = (all_rows(&conn), schema_objects(&conn));
 
-        assert_eq!(apply(&mut conn, &MIGRATIONS[80..81]).unwrap(), 1);
+        assert_eq!(super::run_migrations_to(&mut conn, 81).unwrap(), 1);
         assert_eq!(user_version(&conn), 81);
         let mut rows_at_81 = all_rows(&conn);
         assert_eq!(rows_at_81.remove("sync_epoch_map"), Some(Vec::new()));
@@ -5916,7 +5920,7 @@ mod tests {
     #[test]
     fn v81_checks_each_row_and_its_down_refuses_a_row() {
         let mut conn = Connection::open_in_memory().unwrap();
-        apply(&mut conn, MIGRATIONS).unwrap();
+        super::run_migrations_to(&mut conn, 81).unwrap();
         let insert = |ordinal: &str, position: &str, epoch: &str, membership: &str| {
             conn.execute(
                 &format!(
