@@ -23,14 +23,14 @@ fails CI. The [table-class manifest](../../crates/db-worker/table_classes.toml)
 and its real-SQLCipher test are the exhaustive table and field inventory; this
 document defines the meaning and compatibility of those bytes.
 
-<!-- vault-format: spec-version=36 -->
+<!-- vault-format: spec-version=37 -->
 <!-- vault-format: schema-version=68 -->
 <!-- vault-format: envelope-version=1 -->
 <!-- vault-format: backup-write-version=2 -->
 <!-- vault-format: backup-read-versions=1,2 -->
 <!-- vault-format: backup-manifest-version=1 -->
-<!-- vault-format: engine-sqlcipher=4.14.0 community -->
-<!-- vault-format: engine-sqlite=3.51.3 -->
+<!-- vault-format: engine-sqlcipher=4.20.0 community -->
+<!-- vault-format: engine-sqlite=3.54.1 -->
 
 ## Local vault files and key hierarchy
 
@@ -272,6 +272,15 @@ synthetic no-app recovery test before any such public claim.
   door, and that a client MUST run the receiver checks on the exact bytes it uploads), binds the
   receiver-check rule set to `engine_version`, and adds the typed failure
   `AuthenticatedEnvelopeInvalid` to C.11. No wire layout or vector changes.
+- `spec-version = 37` (personal-cfo-md8h2.28; **applies to the `release-v0.4.2` release line only**: it
+  descends from v0.4.1's `spec-version = 36` and is unrelated to the `spec-version = 37` of the main
+  development line) moves the engine markers to SQLCipher 4.20.0 community / SQLite 3.54.1, the engine
+  that carries SQLite's fix for RUSTSEC-2026-0459 (a `-wal` whose page size differs from the
+  database's no longer leaves uninitialized page-cache memory in a page read). No vault, envelope,
+  backup, wire layout, write-set rule, vector, `engine_version` or schema change (schema stays 68):
+  the frozen synthetic 4.14.0 corpus in
+  `crates/finance-kernel/tests/fixtures/sqlcipher-4.14.0.json` is opened on the new engine by the
+  compatibility tests.
 - `spec-version = 36` (personal-cfo-1cltt.4, part C) states how the genesis snapshot is named and
   resumed (C.8 "The genesis snapshot's id and a resume": a derived id, the saved container is what
   a resume sends, a fresh container is sent only when the service does not hold the id, the persisted
@@ -514,8 +523,9 @@ synthetic no-app recovery test before any such public claim.
   refuses a newer or unrecognized schema as described above. No version of the
   app promises to open a vault written by a later one.
 - The SQLCipher/SQLite engine pair is pinned in
-  [stack.md](stack.md) (SQLCipher 4.14.0 community, SQLite 3.51.3, which carry
-  the WAL-reset fix from `personal-cfo-g3m.5`), mirrored by the markers above,
+  [stack.md](stack.md) (SQLCipher 4.20.0 community, SQLite 3.54.1, which carry
+  the WAL-reset fix from `personal-cfo-g3m.5` and the fix for RUSTSEC-2026-0459 from
+  `personal-cfo-5vto5`), mirrored by the markers above,
   and exercised by the cross-version vault test. A compatible reader must honor
   the exact engine and migration policy, not just parse the outer envelope.
 - No real financial records, vault paths, credentials, or keys appear in this
