@@ -66,6 +66,10 @@ pub enum PrepareError {
     /// called.
     #[error("the Sync device belongs to another vault")]
     OtherVault,
+    /// [`prepare_follow`] was called with commands still in the outbox, which it would not
+    /// replay. No service was called.
+    #[error("there are commands still to be sent")]
+    UnsentCommands,
     /// The log holds the id or idempotency key of a command still waiting for a choice. Nothing
     /// was applied.
     #[error("the envelope at position {seq} is a command still waiting for a choice")]
@@ -176,6 +180,80 @@ pub fn prepare_rebase<L: LogService>(
     let mut scratch = worker.rollback_to(base, scratch_path)?;
     scratch.apply_reconciled_with_own(&envelopes, &reconciliation, &own)?;
     let executed = scratch.rebase_local(&reconciliation.unsettled(local))?;
+    scratch.overlay_class3(&captured)?;
+    scratch.apply_pulled_class3_effects()?;
+    let inputs = scratch.into_swap()?;
+    Ok(Some(PreparedRebase {
+        captured,
+        inputs,
+        reconciliation,
+        executed,
+    }))
+}
+
+/// [`prepare_rebase`] for a vault with nothing unsent: apply the log past the base image on a
+/// scratch vault at `scratch_path`, with nothing to replay. `None`, with no scratch vault, when
+/// the log holds nothing past the base.
+///
+/// No command is pushed or probed, no counter is reserved and nothing is sealed. Like a rebase,
+/// it writes nothing to the live vault and installs nothing.
+///
+/// # Errors
+/// A [`PrepareError`]; [`PrepareError::UnsentCommands`] for a vault whose outbox is not empty. A
+/// failure after the scratch vault was made may leave it at `scratch_path`; an existing file there
+/// is refused.
+pub fn prepare_follow<L: LogService>(
+    worker: &DbWorker,
+    log: &mut L,
+    device: &PushDevice<'_>,
+    scratch_path: &Path,
+) -> Result<Option<PreparedRebase>, PrepareError> {
+    let vault_id = worker.vault_id().map_err(PushError::from)?.into_bytes();
+    if *device.chain.vault_id() != vault_id || *device.epoch_key.vault_id() != vault_id {
+        return Err(PrepareError::OtherVault);
+    }
+    let captured = worker.capture_preservation()?;
+    // The swap installs what is built here, and nothing below replays a command.
+    if !captured.local().is_empty() {
+        return Err(PrepareError::UnsentCommands);
+    }
+    let base_seq = ready_base(worker)?;
+
+    let page = log.pull(base_seq).map_err(PushError::from)?;
+    if page.is_empty() {
+        return Ok(None);
+    }
+    let opened = page
+        .into_iter()
+        .map(|entry| open(device, entry))
+        .collect::<Result<Vec<_>, _>>()?;
+    for one in &opened {
+        same_version(
+            worker,
+            &one.header.engine_version,
+            i64::from(one.header.schema_version),
+        )?;
+    }
+    refuse_waiting(worker, &opened)?;
+    let own = own_confirmed(worker, device, &[], &opened)?;
+    let envelopes = opened
+        .iter()
+        .map(|one| {
+            let checked = check_envelope(&one.header, &one.plaintext, |key| tag_of(device, key))
+                .map_err(|_| PushError::Vault)?;
+            Ok::<_, PushError>(PulledEnvelope {
+                seq: one.seq,
+                checked,
+            })
+        })
+        .collect::<Result<Vec<_>, PushError>>()?;
+    let reconciliation = Reconciliation::default();
+
+    let base = i64::try_from(base_seq).map_err(|_| PushError::NoUsableBase)?;
+    let mut scratch = worker.rollback_to(base, scratch_path)?;
+    scratch.apply_reconciled_with_own(&envelopes, &reconciliation, &own)?;
+    // Nothing to replay. The call is what takes the new base image the swap needs.
+    let executed = scratch.rebase_local(&[])?;
     scratch.overlay_class3(&captured)?;
     scratch.apply_pulled_class3_effects()?;
     let inputs = scratch.into_swap()?;

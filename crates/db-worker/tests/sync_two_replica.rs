@@ -59,7 +59,7 @@ use db_worker::sync_push::{
     push_pending, Accepted, Confirmed, LogError, LogService as ClientLog, PulledEntry, PushDevice,
     PushError,
 };
-use db_worker::sync_rebase::{prepare_rebase, PrepareError, PreparedRebase};
+use db_worker::sync_rebase::{prepare_follow, prepare_rebase, PrepareError, PreparedRebase};
 use db_worker::{ActorType, DbWorker, Outcome, WriteCommand};
 use log_service::{LogService, Refused};
 use platform_mock::{MockSecretStore, MockWitness};
@@ -2779,4 +2779,360 @@ fn a_pulled_command_that_names_an_artifact_is_refused() {
     assert!(requests.is_empty());
     assert_eq!(b.states(), [(from_b, "Pending".to_owned())]);
     assert!(!b.dir.path().join("b.scratch").exists());
+}
+
+impl Offline {
+    /// One follow of B, which has nothing unsent, and each push request it made.
+    fn follow(
+        &mut self,
+        plan: Plan,
+    ) -> (Result<Option<PreparedRebase>, PrepareError>, Vec<Request>) {
+        let scratch = self.dir.path().join("b.scratch");
+        self.follow_into(plan, &scratch)
+    }
+
+    /// [`Self::follow`] with its scratch vault at `scratch`.
+    fn follow_into(
+        &mut self,
+        plan: Plan,
+        scratch: &Path,
+    ) -> (Result<Option<PreparedRebase>, PrepareError>, Vec<Request>) {
+        let b = sealer(
+            self.founder.vault_id(),
+            SECOND_DEVICE_ID,
+            &self.enrolled.enrollment.secrets,
+            &self.enrolled.chain_b,
+        );
+        let device = PushDevice {
+            device_id: b.device_id,
+            keys: &b.keys,
+            epoch_key: &b.key,
+            tag_secret: &b.secret,
+            chain: b.chain,
+        };
+        let mut batches = Batches {
+            log: &mut self.log,
+            worker: &self.worker,
+            plan,
+            requests: Vec::new(),
+        };
+        let result = prepare_follow(&self.worker, &mut batches, &device, scratch);
+        let requests = batches.requests;
+        (result, requests)
+    }
+}
+
+#[test]
+fn a_device_with_nothing_unsent_follows_the_log() {
+    let mut b = Offline::new();
+    b.founder_pushes(&["A", "A2"]);
+
+    let (result, requests) = b.follow(HONEST);
+    let prepared = result.unwrap().unwrap();
+
+    assert!(requests.is_empty(), "a follow pushes nothing");
+    assert!(b.counters().is_empty(), "a follow reserves nothing");
+    assert_eq!(prepared.reconciliation, Default::default());
+    assert!(prepared.executed.replayed.is_empty());
+    assert_eq!(prepared.executed.plan.queued().count(), 0);
+    assert_eq!(
+        (prepared.inputs.old_base_seq, prepared.inputs.head_seq),
+        (0, 2)
+    );
+
+    let (_dir, copy) = rebuilt(&prepared.inputs, &b.dek);
+    assert_eq!(account_name(&copy, b.founder.account), "A2");
+    assert!(outbox(&copy).is_empty());
+    assert!(queue_rows(&copy).is_empty());
+    assert_eq!(
+        base_row(&copy).map(|(seq, _, state)| (seq, state)),
+        Some((2, "Ready".to_owned()))
+    );
+}
+
+#[test]
+fn a_follow_leaves_the_live_vault_byte_identical() {
+    let mut b = Offline::new();
+    b.founder_pushes(&["A"]);
+    let live = vault_files(&b.worker);
+    let name = account_name(&b.worker, b.founder.account);
+
+    let (result, _) = b.follow(HONEST);
+    assert!(matches!(result, Ok(Some(_))), "{result:?}");
+
+    assert!(vault_files(&b.worker) == live, "the live vault changed");
+    assert_eq!(account_name(&b.worker, b.founder.account), name);
+    assert_eq!(b.base(), Some((0, "Ready".to_owned())));
+    assert_eq!(b.log.head_seq(), 1);
+}
+
+/// Neither an empty log nor one that ends at the base has anything to follow.
+#[test]
+fn a_follow_with_an_empty_log_makes_no_scratch_vault() {
+    let mut b = Offline::new();
+
+    let (result, requests) = b.follow(HONEST);
+    assert!(matches!(result, Ok(None)), "{result:?}");
+    assert!(requests.is_empty());
+    assert!(!b.dir.path().join("b.scratch").exists());
+
+    b.founder_pushes(&["A"]);
+    let (result, _) = b.follow(HONEST);
+    let prepared = result.unwrap().unwrap();
+    b.continue_on_copies(&prepared.inputs);
+
+    let (result, requests) = b.follow(HONEST);
+    assert!(matches!(result, Ok(None)), "{result:?}");
+    assert!(requests.is_empty());
+    assert!(!b.dir.path().join("b.scratch").exists());
+}
+
+#[test]
+fn a_follow_refuses_what_a_rebase_refuses() {
+    // A flipped byte.
+    let mut b = Offline::new();
+    b.founder_pushes(&["A"]);
+    let live = vault_files(&b.worker);
+    let (result, requests) = b.follow(Plan {
+        flip: Some(1),
+        ..HONEST
+    });
+    assert!(
+        matches!(
+            result,
+            Err(PrepareError::Refused {
+                seq: 1,
+                verdict: Verdict::Invalid(_)
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(requests.is_empty());
+    assert!(vault_files(&b.worker) == live, "the live vault changed");
+    assert!(!b.dir.path().join("b.scratch").exists());
+
+    // A hole. The scratch vault exists by the time the order is checked.
+    let mut b = Offline::new();
+    b.founder_pushes(&["A", "A2"]);
+    let live = vault_files(&b.worker);
+    let (result, requests) = b.follow(Plan {
+        omit: Some(1),
+        ..HONEST
+    });
+    assert!(
+        matches!(
+            result,
+            Err(PrepareError::Rebase(RebaseError::OutOfOrder {
+                expected: 1,
+                got: 2
+            }))
+        ),
+        "{result:?}"
+    );
+    assert!(requests.is_empty());
+    assert!(vault_files(&b.worker) == live, "the live vault changed");
+
+    // Another schema version.
+    let mut b = Offline::new();
+    b.founder_appends("A", 1);
+    let live = vault_files(&b.worker);
+    let (result, requests) = b.follow(HONEST);
+    assert!(
+        matches!(result, Err(PrepareError::Push(PushError::VersionMismatch))),
+        "{result:?}"
+    );
+    assert!(requests.is_empty());
+    assert!(vault_files(&b.worker) == live, "the live vault changed");
+    assert!(!b.dir.path().join("b.scratch").exists());
+
+    // A command that names an artifact.
+    let mut b = Offline::new();
+    b.founder
+        .worker
+        .import_attachment(b"synthetic", Some("text/plain"), Some("note.txt"))
+        .unwrap();
+    let local = only_local(&b.founder.worker);
+    let approved = sealer(
+        b.founder.vault_id(),
+        FOUNDER.device_id,
+        &b.founder.secrets,
+        &b.enrolled.chain_a,
+    )
+    .approve(&b.founder.worker, &local, 0);
+    assert_eq!(b.log.push(0, &approved), Ok(1));
+    let live = vault_files(&b.worker);
+    let (result, requests) = b.follow(HONEST);
+    assert!(
+        matches!(result, Err(PrepareError::Push(PushError::Unsupported))),
+        "{result:?}"
+    );
+    assert!(requests.is_empty());
+    assert!(vault_files(&b.worker) == live, "the live vault changed");
+    assert!(!b.dir.path().join("b.scratch").exists());
+}
+
+#[test]
+fn a_follow_refuses_a_log_holding_a_waiting_command() {
+    let mut b = Offline::new();
+    b.founder_pushes(&["A"]);
+    let from_b = b.rename("B");
+    let waiting = only_local(&b.worker);
+    let (result, _) = b.rebase(HONEST);
+    let prepared = result.unwrap().unwrap();
+    b.continue_on_copies(&prepared.inputs);
+    let held = queue_rows(&b.worker);
+    assert_eq!(held.len(), 1);
+    let approved = b.sealer().approve(&b.worker, &waiting, 1);
+    assert_eq!(b.log.push(1, &approved), Ok(2));
+
+    let (result, requests) = b.follow(HONEST);
+
+    assert!(
+        matches!(
+            result,
+            Err(PrepareError::WaitingCommandInTail { command_id, seq: 2 })
+                if command_id == from_b
+        ),
+        "{result:?}"
+    );
+    assert!(requests.is_empty());
+    assert_eq!(queue_rows(&b.worker), held);
+    assert!(!b.dir.path().join("b.scratch").exists());
+}
+
+/// A follow replays nothing, so installing one over an unsent command would drop it. That and
+/// another vault's device are decided before any service call.
+#[test]
+fn a_follow_with_unsent_work_or_another_vaults_device_reaches_no_service() {
+    let b = Offline::new();
+    let other = Founder::armed();
+    let other_enrolled = enroll(&other);
+    let stranger = sealer(
+        other.vault_id(),
+        SECOND_DEVICE_ID,
+        &other_enrolled.enrollment.secrets,
+        &other_enrolled.chain_b,
+    );
+    let scratch = b.dir.path().join("b.scratch");
+    let device = PushDevice {
+        device_id: stranger.device_id,
+        keys: &stranger.keys,
+        epoch_key: &stranger.key,
+        tag_secret: &stranger.secret,
+        chain: stranger.chain,
+    };
+    let result = prepare_follow(&b.worker, &mut NoService, &device, &scratch);
+    assert!(
+        matches!(result, Err(PrepareError::OtherVault)),
+        "{result:?}"
+    );
+
+    let command_id = b.rename("B");
+    let own = b.sealer();
+    let device = PushDevice {
+        device_id: own.device_id,
+        keys: &own.keys,
+        epoch_key: &own.key,
+        tag_secret: &own.secret,
+        chain: own.chain,
+    };
+    let result = prepare_follow(&b.worker, &mut NoService, &device, &scratch);
+    assert!(
+        matches!(result, Err(PrepareError::UnsentCommands)),
+        "{result:?}"
+    );
+    assert_eq!(b.states(), [(command_id, "Pending".to_owned())]);
+    assert!(!scratch.exists());
+}
+
+#[test]
+fn a_follow_carries_queued_groups_and_device_settings() {
+    let mut b = Offline::new();
+    b.founder_pushes(&["A"]);
+    b.rename("B");
+    let (result, _) = b.rebase(HONEST);
+    let prepared = result.unwrap().unwrap();
+    b.continue_on_copies(&prepared.inputs);
+    let held = queue_rows(&b.worker);
+    assert_eq!(held.len(), 1);
+    assert!(b.states().is_empty());
+    b.worker.set_device_setting("device.theme", "dark").unwrap();
+    b.founder_appends("A3", 0);
+
+    let (result, _) = b.follow(HONEST);
+    let prepared = result.unwrap().unwrap();
+
+    let (_dir, copy) = rebuilt(&prepared.inputs, &b.dek);
+    assert_eq!(account_name(&copy, b.founder.account), "A3");
+    assert_eq!(queue_rows(&copy), held);
+    let theme: String = copy
+        .read_connection()
+        .unwrap()
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'device.theme'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(theme, "dark");
+}
+
+/// B's push is confirmed and its outbox emptied, but the base image could not be advanced, so the
+/// log past the base holds B's own command.
+#[test]
+fn a_follow_names_its_own_confirmed_commands() {
+    let mut b = Offline::new();
+    let first = b.rename("B");
+    // A directory where the capture puts its copy makes the advance fail.
+    let blocker = db_worker::base_image::base_image_temp_path(b.worker.db_path());
+    std::fs::create_dir_all(&blocker).unwrap();
+    let (result, _) = b.push(HONEST);
+    assert_eq!(
+        result,
+        Err(PushError::BaseNotAdvanced {
+            command_id: first,
+            seq: 1
+        })
+    );
+    std::fs::remove_dir(&blocker).unwrap();
+    assert!(b.states().is_empty());
+    assert_eq!(b.base(), Some((0, "Ready".to_owned())));
+    b.founder_appends("A", 0);
+    let old_op_seq: i64 = logged(&b.worker, first, "op_seq");
+
+    let (result, requests) = b.follow(HONEST);
+    let prepared = result.unwrap().unwrap();
+
+    assert!(requests.is_empty());
+    let (_dir, copy) = rebuilt(&prepared.inputs, &b.dek);
+    assert_eq!(
+        logged::<Option<i64>>(&copy, first, "rebased_from"),
+        Some(old_op_seq)
+    );
+    assert_eq!(account_name(&copy, b.founder.account), "A");
+    assert!(outbox(&copy).is_empty());
+
+    // The same id over another recorded command is refused.
+    let conn = b.worker.read_connection().unwrap();
+    conn.execute_batch("DROP TRIGGER operation_log_no_update;")
+        .unwrap();
+    conn.execute(
+        "UPDATE operation_log SET write_set_hash = zeroblob(32) WHERE command_id = ?1",
+        [first],
+    )
+    .unwrap();
+    drop(conn);
+
+    // The follow above left its scratch vault in place, so this one is given its own.
+    let scratch = b.dir.path().join("b.refused.scratch");
+    assert!(!scratch.exists());
+    let (result, _) = b.follow_into(HONEST, &scratch);
+    assert!(
+        matches!(
+            result,
+            Err(PrepareError::OwnCommandDiffers { command_id, seq: 1 }) if command_id == first
+        ),
+        "{result:?}"
+    );
+    assert!(!scratch.exists());
 }
