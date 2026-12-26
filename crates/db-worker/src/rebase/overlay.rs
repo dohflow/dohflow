@@ -1594,7 +1594,7 @@ fn read_table(conn: &Connection, spec: &Spec) -> Result<TableImage, rusqlite::Er
         .collect();
     let select = columns
         .iter()
-        .map(|c| quote(c))
+        .map(|c| projection(spec.table, c))
         .collect::<Vec<_>>()
         .join(", ");
     let filter = spec
@@ -1616,30 +1616,47 @@ fn read_table(conn: &Connection, spec: &Spec) -> Result<TableImage, rusqlite::Er
     })
 }
 
-// Preservation copies opaque records without replaying them. Check borrowed values before
-// converting them to owned Values, both on capture and on scratch comparisons.
+/// The most bytes a signed record column of `table` may hold.
+fn record_limit(table: &str, column: &str) -> Option<usize> {
+    use sync_core::membership::{MAX_EPOCH_RECORD_LEN, MAX_MEMBERSHIP_RECORD_LEN};
+    match (table, column) {
+        ("sync_genesis" | "sync_epoch_map", "membership_record") => Some(MAX_MEMBERSHIP_RECORD_LEN),
+        ("sync_genesis" | "sync_epoch_map", "epoch_record") => Some(MAX_EPOCH_RECORD_LEN),
+        _ => None,
+    }
+}
+
+/// What to select for `column`. SQLite builds every value it projects, so a record's bound has to
+/// be in the SQL: a value outside it is not read and comes back as the integer 0, which
+/// [`image_row`] refuses. A genuine NULL stays NULL.
+fn projection(table: &str, column: &str) -> String {
+    let name = quote(column);
+    match record_limit(table, column) {
+        None => name,
+        Some(limit) => format!(
+            "CASE WHEN {name} IS NULL THEN NULL \
+             WHEN typeof({name}) = 'blob' AND length({name}) BETWEEN 1 AND {limit} THEN {name} \
+             ELSE 0 END"
+        ),
+    }
+}
+
+// Preservation copies opaque records without replaying them. The rows come from a statement that
+// selects `projection`, both on capture and on scratch comparisons.
 fn image_row(
     row: &rusqlite::Row<'_>,
     table: &str,
     columns: &[String],
 ) -> rusqlite::Result<Vec<Value>> {
-    use sync_core::membership::{MAX_EPOCH_RECORD_LEN, MAX_MEMBERSHIP_RECORD_LEN};
-    if matches!(table, "sync_genesis" | "sync_epoch_map") {
-        for (i, column) in columns.iter().enumerate() {
-            let limit = match column.as_str() {
-                "membership_record" => MAX_MEMBERSHIP_RECORD_LEN,
-                "epoch_record" => MAX_EPOCH_RECORD_LEN,
-                _ => continue,
-            };
-            match row.get_ref(i)? {
-                rusqlite::types::ValueRef::Blob(bytes) if (1..=limit).contains(&bytes.len()) => (),
-                rusqlite::types::ValueRef::Null
-                    if table == "sync_epoch_map" && column == "membership_record" =>
-                {
-                    ()
-                }
-                _ => return Err(rusqlite::Error::InvalidQuery),
-            }
+    for (i, column) in columns.iter().enumerate() {
+        if record_limit(table, column).is_none() {
+            continue;
+        }
+        match row.get_ref(i)? {
+            rusqlite::types::ValueRef::Blob(_) => (),
+            rusqlite::types::ValueRef::Null
+                if table == "sync_epoch_map" && column == "membership_record" => {}
+            _ => return Err(rusqlite::Error::InvalidQuery),
         }
     }
     (0..columns.len()).map(|i| row.get(i)).collect()
@@ -1657,7 +1674,7 @@ fn row_by_key(
     let select = table
         .columns
         .iter()
-        .map(|c| quote(c))
+        .map(|c| projection(table.table, c))
         .collect::<Vec<_>>()
         .join(", ");
     let predicate = table
@@ -1717,4 +1734,36 @@ fn tag(key: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{projection, Value};
+    use sync_core::membership::{MAX_EPOCH_RECORD_LEN, MAX_MEMBERSHIP_RECORD_LEN};
+
+    /// What the statement itself yields: a refusal after the row arrived would pass a test of the
+    /// capture alone.
+    #[test]
+    fn an_overlong_record_is_not_projected() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for table in ["sync_genesis", "sync_epoch_map"] {
+            for (column, limit) in [
+                ("membership_record", MAX_MEMBERSHIP_RECORD_LEN),
+                ("epoch_record", MAX_EPOCH_RECORD_LEN),
+            ] {
+                let sql = format!(
+                    "SELECT {} FROM (SELECT ?1 AS {column})",
+                    projection(table, column)
+                );
+                let select = |value: Value| -> Value {
+                    conn.query_row(&sql, [value], |r| r.get(0)).unwrap()
+                };
+                let exact = Value::Blob(vec![0; limit]);
+                assert_eq!(select(exact.clone()), exact);
+                assert_eq!(select(Value::Blob(vec![0; limit + 1])), Value::Integer(0));
+                assert_eq!(select(Value::Blob(Vec::new())), Value::Integer(0));
+                assert_eq!(select(Value::Null), Value::Null);
+            }
+        }
+    }
 }

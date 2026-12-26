@@ -185,6 +185,8 @@ struct Stored {
     entries: Vec<EpochMapEntry>,
     state: VerifiedState,
     damaged: bool,
+    /// The founder row names another vault, so nothing of this vault's chain is held.
+    foreign: bool,
 }
 
 impl Stored {
@@ -209,6 +211,7 @@ fn read(conn: &Connection, vault_id: &[u8; 16]) -> Result<Stored, EpochMapError>
         entries: Vec::new(),
         state: VerifiedState::empty(*vault_id),
         damaged: false,
+        foreign: false,
     };
     let genesis = match sync_genesis::load(conn) {
         Err(GenesisStoreError::Corrupt) => {
@@ -219,7 +222,9 @@ fn read(conn: &Connection, vault_id: &[u8; 16]) -> Result<Stored, EpochMapError>
     };
     if let Some(genesis) = genesis {
         if genesis.vault_id != *vault_id {
-            return Err(EpochMapError::Corrupt);
+            stored.damaged = true;
+            stored.foreign = true;
+            return Ok(stored);
         }
         if !stored.accept(EpochMapEntry {
             ordinal: 1,
@@ -247,6 +252,16 @@ fn read(conn: &Connection, vault_id: &[u8; 16]) -> Result<Stored, EpochMapError>
         if !stored.accept(entry) {
             break;
         }
+    }
+    // Nothing is appended to a founder before it is published, and `Published` is never left.
+    // The rows stay in `entries`, so the witnessed prefix is still judged first.
+    if stored.entries.len() > 1
+        && stored
+            .genesis
+            .as_ref()
+            .is_some_and(|genesis| genesis.state != GenesisState::Published)
+    {
+        stored.damaged = true;
     }
     Ok(stored)
 }
@@ -292,9 +307,11 @@ fn judge(
         entries,
         state,
         damaged,
+        foreign,
     } = stored;
     let real = witnessed.filter(|mark| !mark.is_birth());
-    if witnessed.is_none() && (damaged || !entries.is_empty()) {
+    // With no mark at all, another vault's founder is damage: there is nothing it could lose.
+    if witnessed.is_none() && !foreign && (damaged || !entries.is_empty()) {
         return Err(ROLLED_BACK);
     }
     let mark = verified_mark_of(&state, entries.len() as u64);

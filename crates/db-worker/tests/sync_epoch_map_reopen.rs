@@ -601,6 +601,49 @@ fn a_map_of_the_wrong_shape_is_corrupt_and_no_prefix_of_it_is_used() {
     );
 }
 
+/// The founder was replaced by another vault's and row 2 is gone: the marked record is lost.
+#[test]
+fn a_foreign_founder_behind_an_advanced_witness_is_state_rolled_back() {
+    let (mut vault, worker) = Vault::published();
+    vault.chain.rotation(7);
+    VerifiedStateGuard::new(&vault.witness)
+        .record(&vault.chain.vault_id, &vault.chain.mark())
+        .unwrap();
+    let foreign = Chain::found([0x11; 16]);
+    worker
+        .read_connection()
+        .unwrap()
+        .execute(
+            "UPDATE sync_genesis SET vault_id = ?1, membership_record = ?2, epoch_record = ?3",
+            rusqlite::params![
+                foreign.vault_id,
+                foreign.entries[0].membership_record,
+                foreign.entries[0].epoch_record
+            ],
+        )
+        .unwrap();
+
+    assert_eq!(vault.admit(&worker), Err(ROLLED_BACK));
+    assert_eq!(
+        worker.admit_sync(&MockWitness::new()),
+        Err(EpochMapError::Corrupt),
+        "no mark, so nothing is shown to be lost"
+    );
+    assert_eq!(rows(&worker), 0);
+    assert_eq!(vault.witnessed(), Some(vault.chain.mark()));
+}
+
+#[test]
+fn a_stored_suffix_on_an_unpublished_founder_is_corrupt_and_raises_nothing() {
+    let (mut vault, worker) = Vault::persisted();
+    let genesis_mark = vault.chain.mark();
+    vault.chain.rotation(3);
+    insert_row(&worker, &vault.chain.entries[1]);
+    assert_eq!(vault.admit(&worker), Err(EpochMapError::Corrupt));
+    assert_eq!(rows(&worker), 1);
+    assert_eq!(vault.witnessed(), Some(genesis_mark));
+}
+
 #[test]
 fn a_joined_root_loads_and_an_orphan_suffix_does_not() {
     let dir = tempfile::tempdir().unwrap();

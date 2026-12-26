@@ -30,7 +30,7 @@ use vault_crypto::sync_counter::{
 };
 use vault_crypto::sync_custody::SyncKeyCustody;
 use vault_crypto::sync_keys::DeviceKeys;
-use vault_crypto::sync_records::{create_genesis, create_key_changing};
+use vault_crypto::sync_records::{create_genesis, create_key_changing, fresh_tag_secret};
 use vault_crypto::sync_snapshot::SnapshotError;
 use vault_crypto::sync_snapshot_flow::{genesis_snapshot_id, PublishError};
 
@@ -637,6 +637,56 @@ fn a_published_founder_that_holds_a_later_epoch_record_is_still_published() {
     let calls = device.service.calls().len();
     assert_eq!(device.enable().unwrap(), EnableOutcome::Enabled);
     assert_eq!(device.service.calls().len(), calls, "no request");
+}
+
+#[test]
+fn a_suffix_on_an_unpublished_founder_stops_enabling_before_any_effect() {
+    let device = Device::new();
+    let records = mint(&device);
+    persist(&device, &records);
+    device.worker.admit_sync(&device.witness).unwrap();
+    let marked = device.witness.verified_mark(&device.vault_id());
+    let chain = verify_chain(
+        &device.vault_id(),
+        &[records.membership.as_slice()],
+        &[records.epoch.as_slice()],
+    )
+    .unwrap();
+    // A valid record 2: nothing but the unfinished enable makes it impossible.
+    let rotation = create_key_changing(
+        &chain,
+        &device.custody().load_device_keys().unwrap(),
+        None,
+        &fresh_tag_secret().unwrap(),
+        1_700_000_001,
+    )
+    .unwrap();
+    device
+        .worker
+        .read_connection()
+        .unwrap()
+        .execute(
+            "INSERT INTO sync_epoch_map (ordinal, position_be, epoch_record)
+             VALUES (2, x'0000000000000003', ?1)",
+            [&rotation.epoch],
+        )
+        .unwrap();
+
+    let result = device.enable();
+    assert!(
+        matches!(
+            result,
+            Err(EnableError::Genesis(
+                sync_genesis::GenesisStoreError::Corrupt
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(device.witness.verified_mark(&device.vault_id()), marked);
+    assert_eq!(device.state(), Some(GenesisState::Persisted));
+    assert!(!device.custody().has_epoch_key(1).unwrap());
+    assert!(device.service.calls().is_empty());
+    assert_eq!(device.saved_files(), 0);
 }
 
 #[test]
