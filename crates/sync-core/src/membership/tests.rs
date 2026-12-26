@@ -141,6 +141,39 @@ fn a_full_epoch_chain_still_reports_equivocation_and_takes_no_more() {
         4,
     );
     assert_eq!(extend(&state, &[], &[&next]), Err(ChainError::TooLong));
+    assert!(matches!(
+        fork_evidence(
+            &state,
+            &[],
+            &[&epoch(Reason::Rotation, 2, head, Some(first), 3)]
+        ),
+        Some(ChainError::EpochEquivocation { .. })
+    ));
+}
+
+#[test]
+fn authenticated_membership_conflicts_do_not_grant_authority() {
+    let (state, head, _) = genesis();
+    // Each add reuses a KEM key: neither may extend the chain, but both
+    // authenticate at the right predecessor under the founder's key.
+    let a = membership(2, Some(head), 2);
+    let b = membership(2, Some(head), 3);
+    let wrong = membership(2, Some([0; 32]), 4);
+    assert_eq!(
+        fork_evidence(&state, &[&a, &wrong, &torn(b.clone())], &[]),
+        None
+    );
+    assert_eq!(
+        fork_evidence(&state, &[&a, &b], &[]),
+        Some(ChainError::Fork {
+            version: 2,
+            accepted: id_of(&a),
+            conflicting: id_of(&b),
+        })
+    );
+    let x = epoch(Reason::Rotation, 3, id_of(&a), Some([9; 32]), 3);
+    let y = epoch(Reason::Rotation, 3, id_of(&a), Some([9; 32]), 4);
+    assert_eq!(fork_evidence(&state, &[&a], &[&x, &y]), None);
 }
 
 #[test]

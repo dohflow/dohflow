@@ -10,8 +10,8 @@ use platform_mock::MockWitness;
 use platform_traits::{CounterContext, RollbackWitness, VerifiedMark, WitnessError};
 use sync_client::{Credential, Request, Response, SyncClient, Transport, TransportError};
 use sync_core::membership::{
-    extend, Action, MembershipBody, Reason, SignedRecord, VerifiedState, KEM_ID, MAX_EPOCH_BODY,
-    SUITE_ID,
+    extend, Action, ChainError, MembershipBody, Reason, SignedRecord, VerifiedState, KEM_ID,
+    MAX_EPOCH_BODY, SUITE_ID,
 };
 use vault_crypto::sync::TagSecret;
 use vault_crypto::sync_counter::{verified_mark_of, VerifiedStateError, VerifiedStateGuard};
@@ -1254,11 +1254,14 @@ fn two_new_membership_records_at_one_version_are_a_fork_past_an_invalid_one() {
     let (mut vault, worker) = Vault::published();
     let first = rival(&mut vault.chain, |c| c.grant(3));
     let second = rival(&mut vault.chain, |c| c.grant(3));
-    let mut torn = first[1].membership_record.clone().unwrap();
+    let third = rival(&mut vault.chain, |c| c.grant(3));
+    let mut torn = third[1].membership_record.clone().unwrap();
     *torn.last_mut().unwrap() ^= 0x01;
     let mut memberships = memberships_of(&first);
     memberships.push(torn);
     memberships.push(second[1].membership_record.clone().unwrap());
+    let ids: std::collections::BTreeSet<_> = memberships.iter().map(|m| record_id(m)).collect();
+    assert_eq!(ids.len(), memberships.len());
     drop(worker);
 
     let worker = vault.open();
@@ -1270,6 +1273,50 @@ fn two_new_membership_records_at_one_version_are_a_fork_past_an_invalid_one() {
         "{result:?}"
     );
     assert_untouched(&vault, &worker, held);
+}
+
+/// The service omits A in G -> A -> {B,C}. Authentication at the named membership
+/// head does not depend on having A, even when that head also arrived in this fetch.
+#[test]
+fn siblings_after_an_omitted_epoch_still_prove_a_fork() {
+    for new_head in [false, true] {
+        let (mut vault, worker) = Vault::published();
+        drop(worker);
+        let chain = &mut vault.chain;
+        if new_head {
+            chain.grant(2);
+        } else {
+            chain.rotation(2);
+        }
+        let memberships = memberships_of(&chain.entries);
+        let state = chain.state.clone();
+        chain.rotation(3);
+        let b = chain.entries.pop().unwrap().epoch_record;
+        chain.state = state;
+        chain.rotation(4);
+        let c = chain.entries[2].epoch_record.clone();
+        let mut epochs = epochs_of(&chain.entries[..1]);
+        epochs.extend([(3, b), (4, c)]);
+        let worker = vault.open();
+        let held = (0, vault.witnessed());
+        let fetch = |records: &[(u64, Vec<u8>)]| {
+            refresh_with(&vault, &worker, &vault.witness, &memberships, records)
+        };
+        assert_eq!(
+            fetch(&epochs),
+            Err(ChainRefreshError::Fork(ChainError::EpochEquivocation {
+                accepted: record_id(&epochs[1].1),
+                conflicting: record_id(&epochs[2].1),
+            }))
+        );
+        assert_untouched(&vault, &worker, held);
+        for at in [1, 2] {
+            let mut torn = epochs.clone();
+            *torn[at].1.last_mut().unwrap() ^= 1;
+            assert_eq!(fetch(&torn), Err(ChainRefreshError::Invalid));
+            assert_untouched(&vault, &worker, held);
+        }
+    }
 }
 
 /// Another founder signing two records of its own chain has no authority over this one.
