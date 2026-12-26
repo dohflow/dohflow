@@ -100,8 +100,8 @@ fn rows(conn: &Connection, sql: &str) -> (Vec<String>, Vec<Value>) {
     let mut stmt = conn.prepare(sql).unwrap();
     let columns: Vec<String> = stmt
         .column_names()
-        .iter()
-        .map(|c| (*c).to_owned())
+        .into_iter()
+        .map(str::to_owned)
         .collect();
     let width = columns.len();
     let mut records: Vec<Value> = stmt
