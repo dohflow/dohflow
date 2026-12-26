@@ -3132,7 +3132,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                                 AND length(membership_record) > 0)),
                  CHECK (ordinal > 1
                         OR (membership_record IS NOT NULL
-                            AND position_be = x'0000000000000000'))
+                            AND position_be = zeroblob(8)))
              ) WITHOUT ROWID;",
         down: Some(
             "CREATE TEMP TABLE sync_epoch_map_down_guard (ok INTEGER NOT NULL CHECK (ok = 1));
@@ -5931,7 +5931,8 @@ mod tests {
                 [],
             )
         };
-        let zero = "x'0000000000000000'";
+        let zero = "zeroblob(8)";
+        let one = format!("x'{:016x}'", 1);
         for (label, ordinal, position, epoch, membership) in [
             ("ordinal below 1", "0", zero, "x'01'", "x'02'"),
             ("short position", "2", "x'00000000000001'", "x'01'", "NULL"),
@@ -5940,13 +5941,7 @@ mod tests {
             ("epoch record not a blob", "2", zero, "'text'", "NULL"),
             ("empty membership record", "2", zero, "x'01'", "x''"),
             ("root without membership", "1", zero, "x'01'", "NULL"),
-            (
-                "root off position 0",
-                "1",
-                "x'0000000000000001'",
-                "x'01'",
-                "x'02'",
-            ),
+            ("root off position 0", "1", one.as_str(), "x'01'", "x'02'"),
         ] {
             assert!(
                 insert(ordinal, position, epoch, membership).is_err(),

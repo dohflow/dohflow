@@ -558,7 +558,8 @@ fn oversized_records_are_not_loaded_preserved_or_appended() {
             .unwrap_or(&offered.epoch_record)
             .len();
         let conn = worker.read_connection().unwrap();
-        conn.execute(statement, [len]).unwrap();
+        conn.execute(statement, [i64::try_from(len).unwrap()])
+            .unwrap();
         assert_eq!(
             sync_genesis::load(&conn),
             Err(sync_genesis::GenesisStoreError::Corrupt)

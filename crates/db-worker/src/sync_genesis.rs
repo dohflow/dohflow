@@ -34,6 +34,10 @@ use thiserror::Error;
 use crate::DbError;
 use platform_traits::VerifiedMark;
 
+// The record bounds as SQL parameters: SQLite integers are signed. Both are a few KiB or MiB.
+pub(crate) const EPOCH_SQL_LIMIT: i64 = MAX_EPOCH_RECORD_LEN as i64;
+pub(crate) const MEMBERSHIP_SQL_LIMIT: i64 = MAX_MEMBERSHIP_RECORD_LEN as i64;
+
 /// How far enabling got. See the module comment for the only moves allowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
@@ -190,7 +194,7 @@ pub fn load(conn: &Connection) -> Result<Option<PersistedGenesis>, GenesisStoreE
                     state, export_high_water,
                     genesis_snapshot_id, genesis_container_sha256
              FROM sync_genesis WHERE singleton = 1",
-            params![MAX_MEMBERSHIP_RECORD_LEN, MAX_EPOCH_RECORD_LEN],
+            params![MEMBERSHIP_SQL_LIMIT, EPOCH_SQL_LIMIT],
             |r| {
                 Ok((
                     r.get(0)?,

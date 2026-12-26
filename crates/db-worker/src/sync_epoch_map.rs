@@ -25,7 +25,9 @@ use thiserror::Error;
 use uuid::Uuid;
 use vault_crypto::sync_counter::{verified_mark_of, VerifiedStateError, VerifiedStateGuard};
 
-use crate::sync_genesis::{self, GenesisState, GenesisStoreError, PersistedGenesis};
+use crate::sync_genesis::{
+    self, GenesisState, GenesisStoreError, PersistedGenesis, EPOCH_SQL_LIMIT, MEMBERSHIP_SQL_LIMIT,
+};
 use crate::{DbError, DbWorker, WorkerState};
 
 // Keep an oversized optional record distinct from a rotation's genuine NULL.
@@ -66,8 +68,11 @@ fn bounded_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<EpochMapEnt
     if membership_record.is_none() && row.get::<_, bool>(4)? {
         return Ok(None);
     }
+    let Ok(ordinal) = u64::try_from(row.get::<_, i64>(0)?) else {
+        return Ok(None);
+    };
     Ok(Some(EpochMapEntry {
-        ordinal: row.get(0)?,
+        ordinal,
         position: u64::from_be_bytes(row.get(1)?),
         epoch_record,
         membership_record,
@@ -238,7 +243,7 @@ fn read(conn: &Connection, vault_id: &[u8; 16]) -> Result<Stored, EpochMapError>
     }
     let mut statement = conn.prepare(SELECT_ROWS).map_err(unavailable)?;
     let mut rows = statement
-        .query(params![MAX_EPOCH_RECORD_LEN, MAX_MEMBERSHIP_RECORD_LEN])
+        .query(params![EPOCH_SQL_LIMIT, MEMBERSHIP_SQL_LIMIT])
         .map_err(unavailable)?;
     while let Some(row) = rows.next().map_err(unavailable)? {
         if stored.entries.len() >= MAX_CHAIN_LEN {
@@ -569,7 +574,7 @@ mod tests {
             let mut stmt = conn.prepare(SELECT_ROWS).unwrap();
             let loaded = stmt
                 .query_row(
-                    params![MAX_EPOCH_RECORD_LEN, MAX_MEMBERSHIP_RECORD_LEN],
+                    params![EPOCH_SQL_LIMIT, MEMBERSHIP_SQL_LIMIT],
                     bounded_entry,
                 )
                 .unwrap();

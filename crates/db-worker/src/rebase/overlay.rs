@@ -1577,12 +1577,15 @@ fn pk_columns(conn: &Connection, table: &str) -> Result<Vec<String>, rusqlite::E
 fn read_table(conn: &Connection, spec: &Spec) -> Result<TableImage, rusqlite::Error> {
     // Check the logical count (including a founder) before allocating the image.
     if spec.table == "sync_epoch_map" {
-        let count: usize = conn.query_row(
+        let count: i64 = conn.query_row(
             "SELECT (SELECT count(*) FROM sync_epoch_map) + (SELECT count(*) FROM sync_genesis)",
             [],
             |r| r.get(0),
         )?;
-        if count > sync_core::membership::MAX_CHAIN_LEN {
+        if usize::try_from(count)
+            .ok()
+            .is_none_or(|n| n > sync_core::membership::MAX_CHAIN_LEN)
+        {
             return Err(rusqlite::Error::InvalidQuery);
         }
     }

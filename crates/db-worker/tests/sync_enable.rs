@@ -670,8 +670,8 @@ fn a_suffix_on_an_unpublished_founder_stops_enabling_before_any_effect() {
         .unwrap()
         .execute(
             "INSERT INTO sync_epoch_map (ordinal, position_be, epoch_record)
-             VALUES (2, x'0000000000000003', ?1)",
-            [&rotation.epoch],
+             VALUES (2, ?1, ?2)",
+            rusqlite::params![3_u64.to_be_bytes(), rotation.epoch],
         )
         .unwrap();
 

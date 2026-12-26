@@ -4043,16 +4043,16 @@ mod overlay {
             exec(
                 live,
                 "INSERT INTO sync_epoch_map (ordinal, position_be, epoch_record)
-                 VALUES (2, x'0000000000000003', x'01')",
-                [],
+                 VALUES (2, ?1, x'01')",
+                [3_u64.to_be_bytes()],
             );
         });
         drift(&w);
         exec(
             &w.live,
             "INSERT INTO sync_epoch_map (ordinal, position_be, epoch_record)
-             VALUES (3, x'0000000000000009', x'02')",
-            [],
+             VALUES (3, ?1, x'02')",
+            [9_u64.to_be_bytes()],
         );
         let (mut scratch, image, _executed, _local) =
             rebase(&w, other_account(), &rename(w.account, "From device B"));
@@ -5130,8 +5130,8 @@ mod overlay {
         exec(
             &w.live,
             "INSERT INTO sync_epoch_map (ordinal, position_be, epoch_record)
-             VALUES (2, x'0000000000000003', x'01')",
-            [],
+             VALUES (2, ?1, x'01')",
+            [3_u64.to_be_bytes()],
         );
         assert!(matches!(
             w.live.begin_swap(&image),
