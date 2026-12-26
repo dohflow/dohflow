@@ -15,7 +15,7 @@
 //! unchanged. What is not: HPKE unsealing and key commitments against real keys (they need
 //! keys), snapshots and artifacts, C.7 epoch-position rules, persistence and rollback protection.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -1198,6 +1198,87 @@ fn check_suite(suite_id: u16, kem_id: u16, at: usize) -> Result<(), ChainError> 
     }
 }
 
+/// C.6 rule 4 over a possibly incomplete answer, rooted only in `held`. Returns
+/// evidence of a halt, never a state. Absence of evidence is NOT verification:
+/// the original answer must still pass [`verify_chain`] in its original order.
+#[must_use]
+pub fn fork_evidence(
+    held: &VerifiedState,
+    memberships: &[&[u8]],
+    epochs: &[&[u8]],
+) -> Option<ChainError> {
+    if held.steps.is_empty() {
+        return None;
+    }
+    // Resolve authority in signed version order, not the order claimed by the service.
+    let mut state = held.clone();
+    let mut candidates = Vec::new();
+    for (at, &bytes) in memberships.iter().enumerate() {
+        let Ok(record) = SignedRecord::parse(bytes, MAX_MEMBERSHIP_BODY) else {
+            continue;
+        };
+        let Ok(body) = MembershipBody::decode(&record.body) else {
+            continue;
+        };
+        if body.vault_id == held.vault_id && check_suite(body.suite_id, body.kem_id, at).is_ok() {
+            candidates.push((body.version, at, body, record));
+        }
+    }
+    candidates.sort_by_key(|c| c.0);
+    let mut versions: BTreeMap<_, _> = (1_u64..).zip(held.steps.iter().map(|s| s.id)).collect();
+    for (version, at, body, record) in candidates {
+        if version == 0 || version > state.head_version() + 1 {
+            continue;
+        }
+        let id = record.id();
+        if versions.get(&version) == Some(&id)
+            || authenticate_membership_at(&state, at, version as usize, &body, &record).is_err()
+        {
+            continue;
+        }
+        if let Some(accepted) = versions.insert(version, id) {
+            return Some(ChainError::Fork {
+                version,
+                accepted,
+                conflicting: id,
+            });
+        }
+        // Authentication suffices for evidence, but only a fully valid membership
+        // change can authorize later signatures. Failure leaves state unchanged.
+        let _ = apply_membership(&mut state, at, memberships[at]);
+    }
+
+    // Neither sibling needs to append. The predecessor may not even be present.
+    let mut followers: BTreeMap<_, _> = held
+        .epochs
+        .iter()
+        .map(|e| (e.prev_epoch_id, e.id))
+        .collect();
+    for (at, &bytes) in epochs.iter().enumerate() {
+        let Ok(record) = SignedRecord::parse(bytes, MAX_EPOCH_BODY) else {
+            continue;
+        };
+        let Ok(body) = EpochBody::decode(&record.body) else {
+            continue;
+        };
+        let id = record.id();
+        if followers.get(&body.prev_epoch_id) == Some(&id)
+            || body.vault_id != held.vault_id
+            || check_suite(body.suite_id, body.kem_id, at).is_err()
+            || authenticate_epoch(&state, at, &body, &record).is_err()
+        {
+            continue;
+        }
+        if let Some(accepted) = followers.insert(body.prev_epoch_id, id) {
+            return Some(ChainError::EpochEquivocation {
+                accepted,
+                conflicting: id,
+            });
+        }
+    }
+    None
+}
+
 /// Verify a whole chain from nothing: `extend` applied to the empty state.
 ///
 /// # Errors
@@ -1270,9 +1351,12 @@ fn apply_membership(state: &mut VerifiedState, at: usize, bytes: &[u8]) -> Resul
             return if state.steps[position - 1].id == id {
                 Ok(())
             } else {
-                Err(conflicting_membership(
-                    state, at, position, &body, &record, id,
-                ))
+                authenticate_membership_at(state, at, position, &body, &record)?;
+                Err(ChainError::Fork {
+                    version: body.version,
+                    accepted: state.steps[position - 1].id,
+                    conflicting: id,
+                })
             };
         }
     }
@@ -1406,96 +1490,84 @@ fn apply_membership(state: &mut VerifiedState, at: usize, bytes: &[u8]) -> Resul
     Ok(())
 }
 
-/// A membership record that conflicts with the one accepted at its version: a [`ChainError::Fork`]
-/// only if it would itself have been valid there, otherwise the ordinary error it earns, so that
-/// unauthenticated bytes can never put a device into the halt class.
-fn conflicting_membership(
+/// Rule 4 at a held version or its immediate successor. This is not permission to append.
+fn authenticate_membership_at(
     state: &VerifiedState,
     at: usize,
     position: usize,
     body: &MembershipBody,
     record: &SignedRecord,
-    id: [u8; 32],
-) -> ChainError {
+) -> Result<(), ChainError> {
     let valid_there = if position == 1 {
         if body.version != 1
             || body.prev_id.is_some()
             || body.action != Action::Add
             || body.signer_fingerprint != body.fingerprint()
         {
-            return ChainError::BadGenesis { at };
+            return Err(ChainError::BadGenesis { at });
         }
         if !ed25519_public_key_acceptable(&body.ed25519_pk)
             || !x25519_public_key_acceptable(&body.kem_public_key)
         {
-            return ChainError::KeyUnacceptable { at };
+            return Err(ChainError::KeyUnacceptable { at });
         }
         // A competing genesis is evidence of a fork only if the ACCEPTED founding device signed
         // it. A self-signed genesis needs no secret (the vault id is routing data), so one from
         // anyone else has no authority over the chain and is just a bad genesis.
-        let founder = &state.members[0];
+        let founder = state.members.first().ok_or(ChainError::BadGenesis { at })?;
         if body.signer_fingerprint != founder.fingerprint {
-            return ChainError::BadGenesis { at };
+            return Err(ChainError::BadGenesis { at });
         }
         ed25519_verify_strict(&founder.ed25519_pk, &record.body, &record.signature)
     } else {
         if body.prev_id != Some(state.steps[position - 2].id) {
-            return ChainError::WrongPrevId { at };
+            return Err(ChainError::WrongPrevId { at });
         }
         let Some(signer) = state.authorized_member(&body.signer_fingerprint, (position - 1) as u64)
         else {
-            return if state
-                .members
-                .iter()
-                .any(|m| m.fingerprint == body.signer_fingerprint)
-            {
-                ChainError::SignerRevoked { at }
-            } else {
-                ChainError::SignerUnknown { at }
-            };
+            return Err(
+                if state
+                    .members
+                    .iter()
+                    .any(|m| m.fingerprint == body.signer_fingerprint)
+                {
+                    ChainError::SignerRevoked { at }
+                } else {
+                    ChainError::SignerUnknown { at }
+                },
+            );
         };
         ed25519_verify_strict(&signer.ed25519_pk, &record.body, &record.signature)
     };
     if valid_there {
-        ChainError::Fork {
-            version: body.version,
-            accepted: state.steps[position - 1].id,
-            conflicting: id,
-        }
+        Ok(())
     } else {
-        ChainError::BadSignature { at }
+        Err(ChainError::BadSignature { at })
     }
 }
 
-/// An epoch record that conflicts with the one accepted after the same `prev_epoch_id`: an
-/// [`ChainError::EpochEquivocation`] only if its sealer is authorized at its named head and its
-/// signature is valid under the chain's key, otherwise the ordinary error it earns.
-fn conflicting_epoch(
+/// The sealer must authenticate at the record's own named head, even for rule 4.
+fn authenticate_epoch(
     state: &VerifiedState,
     at: usize,
     body: &EpochBody,
     record: &SignedRecord,
-    accepted: [u8; 32],
-    conflicting: [u8; 32],
-) -> ChainError {
+) -> Result<usize, ChainError> {
     let Some(head_index) = state
         .steps
         .iter()
         .position(|s| s.id == body.membership_head)
     else {
-        return ChainError::UnknownHead { at };
+        return Err(ChainError::UnknownHead { at });
     };
     let Some(sealer) = state.authorized_member(&body.sealer_fingerprint, (head_index + 1) as u64)
     else {
-        return ChainError::SealerNotAuthorized { at };
+        return Err(ChainError::SealerNotAuthorized { at });
     };
     if ed25519_verify_strict(&sealer.ed25519_pk, &record.body, &record.signature) {
-        ChainError::EpochEquivocation {
-            accepted,
-            conflicting,
-        }
+        Ok(head_index)
     } else {
-        ChainError::EpochBadSignature { at }
+        Err(ChainError::EpochBadSignature { at })
     }
 }
 
@@ -1519,28 +1591,19 @@ fn apply_epoch(state: &mut VerifiedState, at: usize, bytes: &[u8]) -> Result<(),
         return if accepted == id {
             Ok(())
         } else {
-            Err(conflicting_epoch(state, at, &body, &record, accepted, id))
+            authenticate_epoch(state, at, &body, &record)?;
+            Err(ChainError::EpochEquivocation {
+                accepted,
+                conflicting: id,
+            })
         };
     }
     if state.epochs.len() >= MAX_CHAIN_LEN {
         return Err(ChainError::TooLong);
     }
 
-    let head_index = state
-        .steps
-        .iter()
-        .position(|s| s.id == body.membership_head)
-        .ok_or(ChainError::UnknownHead { at })?;
+    let head_index = authenticate_epoch(state, at, &body, &record)?;
     let head_version = (head_index + 1) as u64;
-
-    // The sealer is authorized at the record's OWN named head, and its signature verifies under
-    // the key the chain holds for it.
-    let sealer = state
-        .authorized_member(&body.sealer_fingerprint, head_version)
-        .ok_or(ChainError::SealerNotAuthorized { at })?;
-    if !ed25519_verify_strict(&sealer.ed25519_pk, &record.body, &record.signature) {
-        return Err(ChainError::EpochBadSignature { at });
-    }
 
     // Sequence and the reason table.
     match (state.epochs.last(), body.reason) {
