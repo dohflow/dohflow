@@ -1,0 +1,65 @@
+name: md8h2.28 evidence only
+
+# EVIDENCE ONLY, never merged (personal-cfo-md8h2.28): the v0.4.2 two-way compatibility test on a
+# hosted runner. It builds two pinned commits with test-only files added; nothing else changes.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'evidence/md8h2-28/**'
+      - '.github/workflows/md8h2-28-evidence.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    name: Two-way compatibility (v0.4.1 and v0.4.2)
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: overlay
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: 3d4632191590b8c6f55520f56b815df23550053c
+          path: src-capture
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: 3d4632191590b8c6f55520f56b815df23550053c
+          path: src-s
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: 07fc16daa456ddd02e4b2c6f71bb6b8f61f10e64
+          path: src-p
+          persist-credentials: false
+
+      - name: Toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal
+
+      - name: Verify checkouts and add the test files
+        env:
+          QUAL_ROOT: ${{ github.workspace }}
+          QUAL_OUT: ${{ runner.temp }}/qual
+        run: bash overlay/evidence/md8h2-28/setup.sh
+
+      - name: Generate on S, qualify on P, read back on S
+        env:
+          QUAL_ROOT: ${{ github.workspace }}
+          QUAL_OUT: ${{ runner.temp }}/qual
+        run: bash overlay/evidence/md8h2-28/qualify.sh
+
+      - name: Keep the logs and synthetic outputs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: md8h2-28-qualification
+          path: |
+            ${{ runner.temp }}/qual/evidence
+            ${{ runner.temp }}/qual/qualification.tar
+          retention-days: 90
