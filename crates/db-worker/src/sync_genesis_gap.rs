@@ -16,6 +16,9 @@
 //!    streamed to a temporary file under a size bound and checked against the digest recorded when
 //!    this device sent it, opened with the epoch key, installed into a throwaway replica
 //!    ([`crate::sync_bootstrap`]) whose captured base image is the base this device is armed on.
+//!    Its device-local rows are the founder's: the cursor is an origin's (no snapshot root) and,
+//!    at step 4, it takes the live history up to the genesis (log, provenance, replay-owned audit
+//!    rows and memos, under their own `op_seq`s).
 //!    The replica keys its attachments afresh, so before the image is placed the receiver-local
 //!    fields of its attachment rows and stagings are bound to this device's blobs (step 4).
 //! 3. **The gap is replayed on a scratch copy of that base**, in log order, each command under its
@@ -40,7 +43,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension, ToSql};
 use sync_core::header::parse_container;
 use sync_core::membership::VerifiedState;
 use sync_core::snapshot::{verify, SnapshotError, Verified};
@@ -62,9 +66,9 @@ use crate::logical_export::{
     export_genesis_plaintext, export_genesis_with_mark, ExportError, ExportInput,
 };
 use crate::payload::decode_payload;
-use crate::rebase::{command_envelope, RebaseError, StepContext};
+use crate::rebase::{command_envelope, RebaseError, StepContext, REPLAY_OWNED_AUDIT};
 use crate::sync_artifacts::StagedAttachment;
-use crate::sync_bootstrap::{bootstrap_replica, BootstrapError, ReplicaSource};
+use crate::sync_bootstrap::{bootstrap_origin, BootstrapError, ReplicaSource};
 use crate::sync_genesis::{self, GenesisState, GenesisStoreError};
 use crate::sync_materialize::{self, MaterializeError};
 use crate::{
@@ -403,7 +407,8 @@ pub fn build_genesis_image(
         held_voids: &[],
         closure,
     };
-    let bootstrapped = bootstrap_replica(replica_path, dek, &source)?;
+    // This image is the founder's base, so its cursor is an origin's: no snapshot root.
+    let bootstrapped = bootstrap_origin(replica_path, dek, &source)?;
     drop(bootstrapped);
     Ok(base_image_path(replica_path))
 }
@@ -541,8 +546,6 @@ fn class_one_entries(conn: &Connection) -> Result<Vec<sync_core::snapshot::Table
 /// What [`bind_image_to_live_blobs`] did to the copy of the image, and what is left to place.
 #[derive(Default)]
 struct Binding {
-    /// Rows of the copy were written: its digest is no longer the one taken before.
-    rewrote_copy: bool,
     /// The blobs only the image's own directory holds.
     place: Vec<StorageId>,
 }
@@ -603,20 +606,8 @@ fn bind_image_to_live_blobs(
     if !adopted.is_empty() {
         adopt_into_copy(live, copy, &adopted)?;
     }
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut side = copy.as_os_str().to_owned();
-        side.push(suffix);
-        if Path::new(&side).exists() {
-            return Err(GapError::Db(DbError::SelfTestFailed(format!(
-                "the base image copy left a {suffix} side file"
-            ))));
-        }
-    }
-    File::open(copy)?.sync_all()?;
-    Ok(Binding {
-        rewrote_copy: !adopted.is_empty(),
-        place,
-    })
+    close_copy(copy)?;
+    Ok(Binding { place })
 }
 
 /// Decrypt the file in `dir` that `fields` name and check it holds the bytes its name is the keyed
@@ -697,6 +688,93 @@ fn adopt_into_copy(
     Ok(())
 }
 
+/// Copy into `copy`, the base image about to be placed, the live vault's own history up to the
+/// genesis (every command before `gap`), byte for byte and under its own `op_seq`s: the operation
+/// log, its provenance links, the replay-owned audit rows and the idempotency memos. The replica the
+/// image was built in ran no command, so it has none of them; a rebuild on it would drop the trail
+/// this device keeps and block on the live memos. The gap is left out: it is in the outbox, and its
+/// replay writes these rows. The live vault is only read, and nothing here leaves this device.
+fn carry_history(
+    live: &DbWorker,
+    live_conn: &Connection,
+    copy: &Path,
+    gap: &[GapCommand],
+    expected_high_water: u64,
+) -> Result<(), GapError> {
+    // The genesis mark: the position before the first gap command, or the whole log.
+    let mark = gap.first().map_or_else(
+        || i64::try_from(expected_high_water).unwrap_or(i64::MAX),
+        |command| command.op_seq - 1,
+    );
+    let conn = live
+        .key
+        .open_image(copy, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.pragma_update(None, "journal_mode", "DELETE")?;
+    let tx = conn.unchecked_transaction()?;
+    for table in [
+        "operation_log",
+        "provenance_links",
+        "command_idempotency_keys",
+    ] {
+        copy_rows(live_conn, &tx, table, "op_seq <= ?1", params![mark])?;
+    }
+    // The other audit rows come from the live vault at every rebuild; these do not.
+    for event in REPLAY_OWNED_AUDIT {
+        copy_rows(
+            live_conn,
+            &tx,
+            "audit_events",
+            "event_type = ?2 AND command_id IN
+               (SELECT command_id FROM operation_log WHERE op_seq <= ?1)",
+            params![mark, event],
+        )?;
+    }
+    tx.commit()?;
+    drop(conn);
+    close_copy(copy)
+}
+
+/// Insert into `to` the rows of `table` that `predicate` selects in `from`, every column, in the
+/// order they were written.
+fn copy_rows(
+    from: &Connection,
+    to: &Connection,
+    table: &str,
+    predicate: &str,
+    bound: &[&dyn ToSql],
+) -> Result<(), GapError> {
+    let mut read = from.prepare(&format!(
+        "SELECT * FROM {table} WHERE {predicate} ORDER BY rowid"
+    ))?;
+    let columns = read.column_names().collect::<Vec<_>>().join(", ");
+    let width = read.column_count();
+    let holes = vec!["?"; width].join(", ");
+    let mut write = to.prepare(&format!("INSERT INTO {table} ({columns}) VALUES ({holes})"))?;
+    let mut rows = read.query(bound)?;
+    while let Some(row) = rows.next()? {
+        let values = (0..width)
+            .map(|column| row.get::<_, Value>(column))
+            .collect::<Result<Vec<_>, _>>()?;
+        write.execute(params_from_iter(values))?;
+    }
+    Ok(())
+}
+
+/// A written copy of the base image is one closed, durable file again.
+fn close_copy(copy: &Path) -> Result<(), GapError> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut side = copy.as_os_str().to_owned();
+        side.push(suffix);
+        if Path::new(&side).exists() {
+            return Err(GapError::Db(DbError::SelfTestFailed(format!(
+                "the base image copy left a {suffix} side file"
+            ))));
+        }
+    }
+    File::open(copy)?.sync_all()?;
+    Ok(())
+}
+
 /// Arm the vault in one transaction (C4): re-read the log's high-water mark, bind the genesis base
 /// image to this device's blobs, write the replayed commands into the outbox in log order, put the
 /// image in place, and record the `sync_base` and `sync_position` rows.
@@ -732,7 +810,6 @@ pub fn arm(
     remove_image_files(&temp)?;
     // The image is copied before the writer is taken: it can be a large file.
     copy_file_synced(image, &temp)?;
-    let digest = sha256_file(&temp)?;
     let live_blobs = attachments::blobs_dir(live.db_path());
     let mut placed: Vec<String> = Vec::new();
 
@@ -765,12 +842,10 @@ pub fn arm(
         }
         // The base's attachment rows must read this device's blobs before it is recorded.
         let binding = bind_image_to_live_blobs(live, &tx, &temp, image_blobs)?;
-        // `sync_base` vouches for the file as placed.
-        let digest = if binding.rewrote_copy {
-            sha256_file(&temp)?
-        } else {
-            digest
-        };
+        // A rebuild on this base replaces the vault, so the base holds the founder's own history.
+        carry_history(live, &tx, &temp, gap, expected_high_water)?;
+        // `sync_base` vouches for the file as placed: the copy is complete only here.
+        let digest = sha256_file(&temp)?;
         let now = Utc::now().to_rfc3339();
         for (command, keys) in gap.iter().zip(write_set_keys) {
             tx.execute(
