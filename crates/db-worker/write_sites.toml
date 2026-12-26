@@ -268,3 +268,12 @@ statements = 1
 status = "allowed"
 bead = "personal-cfo-1cltt.7"
 note = "replica bootstrap (C.8, C.9): the `ref_count` of every attachment row is rebuilt from the attachment links once the rows are created from the snapshot's row and the staged crypto of its artifact. It is written only in the build at `<vault>.bootstrapping`, before the vault exists, never shipped, and a pure function of the links; the row itself is created by `insert_attachment_fields` (attachments.rs), the one INSERT of the table."
+
+[[site]]
+module = "sync_genesis_gap.rs"
+table = "attachments"
+class = "1"
+statements = 1
+status = "allowed"
+bead = "personal-cfo-d0utf"
+note = "Genesis-gap arming (C.8): sets the receiver-local columns (wrapped content key, nonces, algorithm) of attachment rows inside the copy of the base image it is about to place, to the fields this device holds for the same blob. It writes the image under sync/, never the vault, and changes nothing a write set, payload or snapshot carries (ADR 0074 Addendum L)."
