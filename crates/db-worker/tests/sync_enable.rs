@@ -15,6 +15,7 @@ mod snapshot_service;
 use common::{create_account_cmd, meta, worker};
 use db_worker::base_image::saved_snapshots_dir;
 use db_worker::sync_enable::{enable_sync, EnableError, EnableOutcome, EnablingDevice};
+use db_worker::sync_epoch_map::EpochMapEntry;
 use db_worker::sync_genesis::{self, GenesisState};
 use db_worker::sync_register::SqliteRegisterStore;
 use db_worker::DbWorker;
@@ -25,11 +26,11 @@ use sync_core::membership::verify_chain;
 use sync_core::snapshot_service::ServiceError;
 use sync_core::status::{HaltEvidence, SyncStatus};
 use vault_crypto::sync_counter::{
-    LostReason, NonceError, RegisterStore, VerifiedStateError, VerifiedStateGuard,
+    verified_mark_of, LostReason, NonceError, RegisterStore, VerifiedStateError, VerifiedStateGuard,
 };
 use vault_crypto::sync_custody::SyncKeyCustody;
 use vault_crypto::sync_keys::DeviceKeys;
-use vault_crypto::sync_records::create_genesis;
+use vault_crypto::sync_records::{create_genesis, create_key_changing};
 use vault_crypto::sync_snapshot::SnapshotError;
 use vault_crypto::sync_snapshot_flow::{genesis_snapshot_id, PublishError};
 
@@ -597,6 +598,84 @@ fn a_vault_that_has_synced_before_is_refused_before_anything_is_minted_or_sent()
             "{rows}: nothing discarded"
         );
     }
+}
+
+#[test]
+fn a_published_founder_that_holds_a_later_epoch_record_is_still_published() {
+    let device = Device::new();
+    assert_eq!(device.enable().unwrap(), EnableOutcome::Enabled);
+    let genesis = device.genesis().unwrap();
+    let chain = verify_chain(
+        &device.vault_id(),
+        &[genesis.membership_record.as_slice()],
+        &[genesis.epoch_record.as_slice()],
+    )
+    .unwrap();
+    let rotation = create_key_changing(
+        &chain,
+        &device.custody().load_device_keys().unwrap(),
+        None,
+        &device.custody().load_tag_secret(&chain).unwrap(),
+        1_700_000_001,
+    )
+    .unwrap();
+    let basis = device.worker.admit_sync(&device.witness).unwrap();
+    device
+        .worker
+        .append_epoch_records(
+            &device.witness,
+            &basis,
+            &[EpochMapEntry {
+                ordinal: 2,
+                position: 3,
+                epoch_record: rotation.epoch,
+                membership_record: None,
+            }],
+        )
+        .unwrap();
+
+    let calls = device.service.calls().len();
+    assert_eq!(device.enable().unwrap(), EnableOutcome::Enabled);
+    assert_eq!(device.service.calls().len(), calls, "no request");
+}
+
+#[test]
+fn a_vault_with_an_epoch_map_and_no_genesis_never_mints_one() {
+    let device = Device::new();
+    let records = create_genesis(
+        device.vault_id(),
+        [0xee; 16],
+        &DeviceKeys::generate().unwrap(),
+        1_700_000_000,
+    )
+    .unwrap();
+    device
+        .worker
+        .read_connection()
+        .unwrap()
+        .execute(
+            "INSERT INTO sync_epoch_map (ordinal, position_be, epoch_record, membership_record)
+             VALUES (1, zeroblob(8), ?1, ?2)",
+            [&records.epoch, &records.membership],
+        )
+        .unwrap();
+    let chain = verify_chain(
+        &device.vault_id(),
+        &[records.membership.as_slice()],
+        &[records.epoch.as_slice()],
+    )
+    .unwrap();
+    VerifiedStateGuard::new(&device.witness)
+        .record(&device.vault_id(), &verified_mark_of(&chain, 1).unwrap())
+        .unwrap();
+
+    let result = device.enable();
+    assert!(
+        matches!(result, Err(EnableError::LiveVaultHasSyncState)),
+        "{result:?}"
+    );
+    assert!(device.genesis().is_none());
+    assert!(device.service.calls().is_empty());
 }
 
 #[test]

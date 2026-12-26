@@ -539,6 +539,13 @@ primary_key = ["attempt_commitment", "sync_artifact_id"]
 columns = ["attempt_commitment:bytes", "key_epoch:int", "sync_artifact_id:uuid", "ciphertext_sha256:bytes", "kind:int", "logical_id:uuid", "part_index:int", "part_count:int", "transport_plaintext_sha256:bytes", "logical_metadata:bytes", "receipt_at:text"]
 
 [[table]]
+name = "sync_epoch_map"
+class = "3"
+write_set = "none"
+primary_key = ["ordinal"]
+columns = ["ordinal:int", "position_be:bytes", "epoch_record:bytes", "membership_record:bytes"]
+
+[[table]]
 name = "sync_genesis"
 class = "3"
 write_set = "none"

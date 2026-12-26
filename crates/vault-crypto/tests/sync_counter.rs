@@ -510,6 +510,37 @@ fn recording_a_real_mark_on_a_vault_the_witness_never_saw_is_born_first() {
 }
 
 #[test]
+fn advancing_from_a_prior_mark_never_rebirths_a_lost_or_changed_one() {
+    let vault = [0x11; 16];
+    let first = mark(1, 1, 1, Some(1), 1);
+    let second = mark(1, 1, 2, Some(2), 2);
+
+    // A witness that lost the mark is not born again.
+    let lost = MockWitness::new();
+    assert_eq!(
+        VerifiedStateGuard::new(&lost).advance_from(&vault, &first, &second),
+        Err(VerifiedStateError::StateRolledBack)
+    );
+    assert_eq!(lost.verified_mark(&vault), Ok(None));
+
+    let witness = MockWitness::new();
+    let guard = VerifiedStateGuard::new(&witness);
+    guard.record(&vault, &first).unwrap();
+    assert_eq!(guard.advance_from(&vault, &first, &second), Ok(()));
+    assert_eq!(witness.verified_mark(&vault), Ok(Some(second)));
+    // The value the caller judged against is no longer the held one.
+    assert_eq!(
+        guard.advance_from(&vault, &first, &second),
+        Err(VerifiedStateError::StateRolledBack)
+    );
+    assert_eq!(
+        guard.advance_from(&vault, &second, &first),
+        Err(VerifiedStateError::StateRolledBack)
+    );
+    assert_eq!(guard.advance_from(&vault, &second, &second), Ok(()));
+}
+
+#[test]
 fn the_birth_mark_is_behind_every_real_mark_and_is_not_one() {
     let thin = mark(1, 1, 1, Some(1), 0); // no epoch record counted: still a real mark
     assert!(!thin.is_birth());

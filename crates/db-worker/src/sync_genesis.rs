@@ -30,7 +30,6 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use sync_core::membership::verify_chain;
 use thiserror::Error;
-use vault_crypto::sync_counter::verified_mark_of;
 
 use crate::DbError;
 use platform_traits::VerifiedMark;
@@ -387,24 +386,17 @@ pub fn advance(
 }
 
 /// The mark of the verified Sync state this vault holds: `None` when it holds none, otherwise the
-/// mark of the chain the persisted records verify to (one positioned epoch record, the genesis's).
-/// This is the `loaded` value `VerifiedStateGuard::check` compares with the witness.
+/// mark of the whole epoch map (the genesis and every row after it, `sync_epoch_map`).
+///
+/// It judges nothing against a witness; [`crate::DbWorker::admit_sync`] does.
 ///
 /// # Errors
-/// [`GenesisStoreError::Corrupt`] if the persisted records do not verify as a chain for the vault.
+/// [`GenesisStoreError::Corrupt`] if the records do not verify as a map for the vault.
 pub fn loaded_verified_mark(conn: &Connection) -> Result<Option<VerifiedMark>, GenesisStoreError> {
-    let Some(held) = load(conn)? else {
-        return Ok(None);
-    };
-    let state = verify_chain(
-        &held.vault_id,
-        &[held.membership_record.as_slice()],
-        &[held.epoch_record.as_slice()],
-    )
-    .map_err(|_| GenesisStoreError::Corrupt)?;
-    Ok(Some(
-        verified_mark_of(&state, 1).ok_or(GenesisStoreError::Corrupt)?,
-    ))
+    crate::sync_epoch_map::loaded_mark(conn).map_err(|error| match error {
+        crate::sync_epoch_map::EpochMapError::Corrupt => GenesisStoreError::Corrupt,
+        _ => GenesisStoreError::Unavailable,
+    })
 }
 
 impl crate::DbWorker {

@@ -48,6 +48,7 @@ use vault_crypto::sync_snapshot_flow::{
 
 use crate::base_image::saved_snapshots_dir;
 use crate::logical_export::{export_within, ExportError, ExportInput};
+use crate::sync_epoch_map::EpochMapError;
 use crate::sync_genesis::{self, GenesisState, GenesisStoreError};
 use crate::sync_produce::{closure_sources_in, ClosureSources, ProduceError, ProducedArtifact};
 use crate::sync_register::SqliteRegisterStore;
@@ -160,6 +161,16 @@ from_error! {
     ProduceError => Closure,
 }
 
+impl From<EpochMapError> for EnableError {
+    fn from(error: EpochMapError) -> Self {
+        match error {
+            EpochMapError::Verified(error) => Self::Verified(error),
+            EpochMapError::Corrupt => Self::Genesis(GenesisStoreError::Corrupt),
+            _ => Self::Genesis(GenesisStoreError::Unavailable),
+        }
+    }
+}
+
 /// The largest `op_seq` of the operation log (`0` for an empty log): the high-water mark.
 fn op_log_high_water(worker: &DbWorker) -> Result<u64, EnableError> {
     let mark: i64 = worker.write_sync_state(|tx| -> Result<i64, DbError> {
@@ -203,11 +214,13 @@ fn published_outcome(
     })
 }
 
-/// Whether the live vault holds Sync state of an earlier life: a `sync_base` row, or any outbox row.
+/// Whether the live vault holds Sync state of an earlier life: a `sync_base` row, any outbox row,
+/// or an epoch map row (a root that is not this device's genesis).
 fn holds_sync_state(worker: &DbWorker) -> Result<bool, EnableError> {
     Ok(worker.write_sync_state(|tx| -> Result<bool, DbError> {
         let found: i64 = tx.query_row(
-            "SELECT (SELECT count(*) FROM sync_base) + (SELECT count(*) FROM sync_outbox)",
+            "SELECT (SELECT count(*) FROM sync_base) + (SELECT count(*) FROM sync_outbox)
+                  + (SELECT count(*) FROM sync_epoch_map)",
             [],
             |r| r.get(0),
         )?;
@@ -293,11 +306,10 @@ pub fn enable_sync<W: RollbackWitness, Service: SnapshotService, Artifacts: Arti
     let vault_id = *worker.vault_id()?.as_bytes();
     let guard = VerifiedStateGuard::new(witness);
 
-    // 1. What the vault holds, judged against the witness before anything else happens. A state
-    //    the witness has not seen yet (the crash window after a persist) is recorded here.
-    let held = worker.write_sync_state(|tx| sync_genesis::load(tx))?;
-    let mark = worker.write_sync_state(|tx| sync_genesis::loaded_verified_mark(tx))?;
-    guard.reconcile(&vault_id, mark.as_ref())?;
+    // 1. What the vault holds, judged against the witness before anything else happens: the
+    //    whole epoch map and the enable state, read together. A state the witness has not seen
+    //    yet (the crash window after a persist) is recorded here.
+    let held = worker.admit_sync(witness)?.genesis().cloned();
     match held.as_ref().map(|genesis| genesis.state) {
         Some(GenesisState::VaultKnown) => return Ok(EnableOutcome::VaultKnown),
         Some(GenesisState::Published) => {
@@ -334,12 +346,10 @@ pub fn enable_sync<W: RollbackWitness, Service: SnapshotService, Artifacts: Arti
         worker.write_sync_state(|tx| {
             sync_genesis::persist(tx, &vault_id, &records.membership, &records.epoch, &now)
         })?;
-        let mark = worker.write_sync_state(|tx| sync_genesis::loaded_verified_mark(tx))?;
-        if let Some(mark) = &mark {
-            guard.record(&vault_id, mark)?;
-        }
         worker
-            .write_sync_state(|tx| sync_genesis::load(tx))?
+            .admit_sync(witness)?
+            .genesis()
+            .cloned()
             .ok_or(GenesisStoreError::NotPersisted)?
     };
 

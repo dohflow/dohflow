@@ -4038,6 +4038,31 @@ mod overlay {
     }
 
     #[test]
+    fn the_epoch_map_the_live_vault_gained_since_the_base_survives_the_swap() {
+        let w = world_with(|live| {
+            exec(
+                live,
+                "INSERT INTO sync_epoch_map (ordinal, position_be, epoch_record)
+                 VALUES (2, x'0000000000000003', x'01')",
+                [],
+            );
+        });
+        drift(&w);
+        exec(
+            &w.live,
+            "INSERT INTO sync_epoch_map (ordinal, position_be, epoch_record)
+             VALUES (3, x'0000000000000009', x'02')",
+            [],
+        );
+        let (mut scratch, image, _executed, _local) =
+            rebase(&w, other_account(), &rename(w.account, "From device B"));
+        let rows = |worker: &DbWorker| count(worker, "SELECT COUNT(*) FROM sync_epoch_map");
+        assert_eq!(rows(scratch.worker()), 1, "the base's older copy");
+        scratch.overlay_class3(&image).unwrap();
+        assert_eq!(rows(scratch.worker()), 2);
+    }
+
+    #[test]
     fn the_overlay_runs_once_and_only_after_the_replay() {
         let w = world();
         drift(&w);

@@ -225,6 +225,15 @@ const OVERLAID: &[Spec] = &[
         kind: Kind::Keyed,
         refs: &[],
     },
+    // The accepted epoch records after the genesis (personal-cfo-elciw). The map only grows, so a
+    // row the live vault gained since the base is added and no base row differs; a swap that lost
+    // one would read as rolled back against the witness.
+    Spec {
+        table: "sync_epoch_map",
+        filter: None,
+        kind: Kind::Keyed,
+        refs: &[],
+    },
     Spec {
         table: "sync_saved_snapshot",
         filter: None,

@@ -3107,6 +3107,42 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         rebuilds_read_models: false,
         foreign_keys_off: false,
     },
+    // Version 81 (personal-cfo-elciw). `sync_epoch_map` is the per-position epoch record map of
+    // vault-format C.6 freshness rule 5 after its first row: one row per accepted epoch record,
+    // with the log position of its boundary and the membership record it brought (NULL for a forced
+    // rotation). Row 1 of a founder is its `sync_genesis` row, so the table starts empty on every
+    // vault and no existing row moves. No uniqueness on the position (two records can share one) or
+    // on the key epoch (a grant keeps it). Class 3, device-local, sealed key sets only, never a
+    // plaintext key. `position_be` is the unsigned 64-bit position, big-endian, so that no value is
+    // narrowed into a signed column. The down refuses a row: dropping one would erase state the
+    // witness has seen.
+    Migration {
+        version: 81,
+        name: "sync_epoch_map",
+        up: "CREATE TABLE sync_epoch_map (
+                 ordinal           INTEGER NOT NULL PRIMARY KEY
+                     CHECK (typeof(ordinal) = 'integer' AND ordinal >= 1),
+                 position_be       BLOB    NOT NULL
+                     CHECK (typeof(position_be) = 'blob' AND length(position_be) = 8),
+                 epoch_record      BLOB    NOT NULL
+                     CHECK (typeof(epoch_record) = 'blob' AND length(epoch_record) > 0),
+                 membership_record BLOB
+                     CHECK (membership_record IS NULL
+                            OR (typeof(membership_record) = 'blob'
+                                AND length(membership_record) > 0)),
+                 CHECK (ordinal > 1
+                        OR (membership_record IS NOT NULL
+                            AND position_be = x'0000000000000000'))
+             ) WITHOUT ROWID;",
+        down: Some(
+            "CREATE TEMP TABLE sync_epoch_map_down_guard (ok INTEGER NOT NULL CHECK (ok = 1));
+             INSERT INTO sync_epoch_map_down_guard SELECT 0 FROM sync_epoch_map LIMIT 1;
+             DROP TABLE sync_epoch_map_down_guard;
+             DROP TABLE sync_epoch_map;",
+        ),
+        rebuilds_read_models: false,
+        foreign_keys_off: false,
+    },
 ];
 
 /// The migrations that write class-1 rows outside a command (a backfill): `(version, what it writes)`.
@@ -4723,11 +4759,11 @@ mod tests {
         );
         assert!(origin.is_ok(), "an unchanged cursor is not a move back");
 
-        // 70 to 80 (`sync_artifacts`, `sync_notices`, the outbox rebuild, the genesis identity, the
+        // 70 to 81 (`sync_artifacts`, `sync_notices`, the outbox rebuild, the genesis identity, the
         // artifact descriptor, the live closure, shared blobs, import identities, the dedupe
-        // decisions' new shape, the cutover attempt's artifacts, the attachment staging) sit above
-        // 69: stepping to 68 reverts all twelve.
-        assert_eq!(migrate_down(&mut conn, 68).unwrap(), 12);
+        // decisions' new shape, the cutover attempt's artifacts, the attachment staging, the epoch
+        // map) sit above 69: stepping to 68 reverts all thirteen.
+        assert_eq!(migrate_down(&mut conn, 68).unwrap(), 13);
         assert!(
             objects(&conn).is_empty(),
             "down drops both tables and every trigger"
@@ -4766,11 +4802,11 @@ mod tests {
                 "sync_artifacts"
             ]
         );
-        // 71 to 80 (`sync_notices`, the outbox rebuild, the genesis identity, the artifact
+        // 71 to 81 (`sync_notices`, the outbox rebuild, the genesis identity, the artifact
         // descriptor, the live closure, shared blobs, import identities, the dedupe decisions' new
-        // shape, the cutover attempt's artifacts, the attachment staging) sit above 70: stepping to
-        // 69 reverts all eleven.
-        assert_eq!(migrate_down(&mut conn, 69).unwrap(), 11);
+        // shape, the cutover attempt's artifacts, the attachment staging, the epoch map) sit above
+        // 70: stepping to 69 reverts all twelve.
+        assert_eq!(migrate_down(&mut conn, 69).unwrap(), 12);
         assert!(objects(&conn).is_empty());
         apply(&mut conn, MIGRATIONS).unwrap();
         let rows: i64 = conn
@@ -4896,11 +4932,11 @@ mod tests {
         assert!(insert("something_else", 16, 3).is_err());
         assert!(insert("import_discarded", 15, 3).is_err());
         assert!(insert("import_discarded", 16, -1).is_err());
-        // 72 to 80 (the outbox rebuild, the genesis identity, the artifact descriptor, the live
+        // 72 to 81 (the outbox rebuild, the genesis identity, the artifact descriptor, the live
         // closure, shared blobs, import identities, the dedupe decisions' new shape, the cutover
-        // attempt's artifacts, the attachment staging) sit above 71: stepping to 70 reverts all
-        // ten.
-        assert_eq!(migrate_down(&mut conn, 70).unwrap(), 10);
+        // attempt's artifacts, the attachment staging, the epoch map) sit above 71: stepping to 70
+        // reverts all eleven.
+        assert_eq!(migrate_down(&mut conn, 70).unwrap(), 11);
         let left: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%sync_notices%'",
@@ -4978,10 +5014,10 @@ mod tests {
         outbox_insert(&conn, 1, "Bound", "zeroblob(1)", "6", "zeroblob(2)").unwrap();
         outbox_insert(&conn, 2, "Pending", "NULL", "NULL", "NULL").unwrap();
 
-        // 73 to 80 (the genesis identity, the artifact descriptor, the live closure, shared blobs,
+        // 73 to 81 (the genesis identity, the artifact descriptor, the live closure, shared blobs,
         // import identities, the dedupe decisions' new shape, the cutover attempt's artifacts, the
-        // attachment staging) sit above 72: step past them first.
-        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 8);
+        // attachment staging, the epoch map) sit above 72: step past them first.
+        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 9);
         assert_eq!(migrate_down(&mut conn, 71).unwrap(), 1);
 
         let rows: i64 = conn
@@ -5030,7 +5066,7 @@ mod tests {
         outbox_insert(&conn, 1, "Bound", "zeroblob(1)", "6", "NULL").unwrap();
         outbox_insert(&conn, 2, "Pending", "NULL", "NULL", "NULL").unwrap();
 
-        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 8);
+        assert_eq!(migrate_down(&mut conn, 72).unwrap(), 9);
         assert!(migrate_down(&mut conn, 71).is_err());
 
         let applied: i64 = conn
@@ -5132,10 +5168,10 @@ mod tests {
         )
         .is_ok());
 
-        // 75 to 80 (the live closure, shared blobs, import identities, the dedupe decisions' new
-        // shape, the cutover attempt's artifacts, the attachment staging) sit above 74: stepping to
-        // 73 reverts all seven.
-        assert_eq!(migrate_down(&mut conn, 73).unwrap(), 7);
+        // 75 to 81 (the live closure, shared blobs, import identities, the dedupe decisions' new
+        // shape, the cutover attempt's artifacts, the attachment staging, the epoch map) sit above
+        // 74: stepping to 73 reverts all eight.
+        assert_eq!(migrate_down(&mut conn, 73).unwrap(), 8);
         let columns: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sync_artifacts')
@@ -5462,7 +5498,7 @@ mod tests {
             .unwrap();
         assert_eq!(index, 1);
 
-        assert_eq!(migrate_down(&mut conn, 74).unwrap(), 6);
+        assert_eq!(migrate_down(&mut conn, 74).unwrap(), 7);
         let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'sync_live_closure%'",
@@ -5842,5 +5878,91 @@ mod tests {
                 "{label}: and up again"
             );
         }
+    }
+
+    /// Version 81 adds the epoch map and touches nothing else: no row is written, a vault at 80
+    /// keeps every row, and down returns it to its 80 state.
+    #[test]
+    fn v81_adds_an_empty_epoch_map_and_leaves_an_80_vault_as_it_was() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        super::run_migrations_to(&mut conn, 80).unwrap();
+        conn.execute(
+            "INSERT INTO sync_genesis (singleton, vault_id, membership_record, epoch_record,
+                                       state, persisted_at, updated_at)
+             VALUES (1, zeroblob(16), x'01', x'02', 'Published', 't', 't')",
+            [],
+        )
+        .unwrap();
+        let (rows_at_80, objects_at_80) = (all_rows(&conn), schema_objects(&conn));
+
+        assert_eq!(apply(&mut conn, &MIGRATIONS[80..81]).unwrap(), 1);
+        assert_eq!(user_version(&conn), 81);
+        let mut rows_at_81 = all_rows(&conn);
+        assert_eq!(rows_at_81.remove("sync_epoch_map"), Some(Vec::new()));
+        assert_eq!(rows_at_81, rows_at_80);
+        let gained: Vec<(String, String)> = schema_objects(&conn)
+            .difference(&objects_at_80)
+            .cloned()
+            .collect();
+        assert_eq!(gained, [("table".to_owned(), "sync_epoch_map".to_owned())]);
+        assert_eq!(super::first_row_writing_migration_after(80), None);
+
+        assert_eq!(migrate_down(&mut conn, 80).unwrap(), 1);
+        assert_eq!(schema_objects(&conn), objects_at_80);
+        assert_eq!(all_rows(&conn), rows_at_80);
+    }
+
+    /// The map's CHECKs, and a down that refuses to drop a row the witness has seen.
+    #[test]
+    fn v81_checks_each_row_and_its_down_refuses_a_row() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply(&mut conn, MIGRATIONS).unwrap();
+        let insert = |ordinal: &str, position: &str, epoch: &str, membership: &str| {
+            conn.execute(
+                &format!(
+                    "INSERT INTO sync_epoch_map
+                         (ordinal, position_be, epoch_record, membership_record)
+                     VALUES ({ordinal}, {position}, {epoch}, {membership})"
+                ),
+                [],
+            )
+        };
+        let zero = "x'0000000000000000'";
+        for (label, ordinal, position, epoch, membership) in [
+            ("ordinal below 1", "0", zero, "x'01'", "x'02'"),
+            ("short position", "2", "x'00000000000001'", "x'01'", "NULL"),
+            ("position not a blob", "2", "7", "x'01'", "NULL"),
+            ("empty epoch record", "2", zero, "x''", "NULL"),
+            ("epoch record not a blob", "2", zero, "'text'", "NULL"),
+            ("empty membership record", "2", zero, "x'01'", "x''"),
+            ("root without membership", "1", zero, "x'01'", "NULL"),
+            (
+                "root off position 0",
+                "1",
+                "x'0000000000000001'",
+                "x'01'",
+                "x'02'",
+            ),
+        ] {
+            assert!(
+                insert(ordinal, position, epoch, membership).is_err(),
+                "{label}"
+            );
+        }
+        insert("1", zero, "x'01'", "x'02'").unwrap();
+        insert("2", "x'ffffffffffffffff'", "x'03'", "NULL").unwrap();
+        assert!(
+            insert("2", zero, "x'04'", "NULL").is_err(),
+            "one row per ordinal"
+        );
+
+        assert!(migrate_down(&mut conn, 80).is_err());
+        assert_eq!(user_version(&conn), 81);
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sync_epoch_map", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2, "a refused down drops no row");
+        conn.execute("DELETE FROM sync_epoch_map", []).unwrap();
+        assert_eq!(migrate_down(&mut conn, 80).unwrap(), 1);
     }
 }
