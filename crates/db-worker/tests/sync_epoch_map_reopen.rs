@@ -1204,3 +1204,88 @@ fn a_refresh_enables_nothing_and_founds_nothing() {
     );
     assert_untouched(&vault, &empty, (0, None));
 }
+
+/// A rival pair inside the answer itself: neither record is held, and a record that does not
+/// verify beside them hides neither.
+#[test]
+fn two_new_records_that_follow_one_record_are_a_fork() {
+    let (mut vault, worker) = Vault::published();
+    let ahead = rival(&mut vault.chain, |c| {
+        c.rotation(3);
+        c.rotation(4);
+    });
+    let rotation = rival(&mut vault.chain, |c| c.rotation(5))[1].clone();
+    let grant = rival(&mut vault.chain, |c| c.grant(5))[1].clone();
+    let (genesis, first) = (ahead[0].clone(), ahead[1].clone());
+    let mut torn = ahead[2].clone();
+    *torn.epoch_record.last_mut().unwrap() ^= 0x01;
+    drop(worker);
+
+    let worker = vault.open();
+    let held = (0, vault.witnessed());
+    for (label, other) in [("a rotation", rotation), ("a grant", grant)] {
+        for between in [None, Some(torn.clone())] {
+            let torn_between = between.is_some();
+            let mut served = vec![genesis.clone(), first.clone()];
+            served.extend(between);
+            served.push(other.clone());
+            let result = refresh(&vault, &worker, &served);
+            assert!(
+                matches!(&result, Err(ChainRefreshError::Fork(e)) if e.halts_sync()),
+                "{label}, torn record between: {torn_between}: {result:?}"
+            );
+            assert_untouched(&vault, &worker, held);
+        }
+        // The same pair with the second record unauthenticated is only a bad answer.
+        let mut unsigned = other;
+        *unsigned.epoch_record.last_mut().unwrap() ^= 0x01;
+        let served = [genesis.clone(), first.clone(), unsigned];
+        assert_eq!(
+            refresh(&vault, &worker, &served),
+            Err(ChainRefreshError::Invalid),
+            "{label}, torn second record"
+        );
+        assert_untouched(&vault, &worker, held);
+    }
+}
+
+#[test]
+fn two_new_membership_records_at_one_version_are_a_fork_past_an_invalid_one() {
+    let (mut vault, worker) = Vault::published();
+    let first = rival(&mut vault.chain, |c| c.grant(3));
+    let second = rival(&mut vault.chain, |c| c.grant(3));
+    let mut torn = first[1].membership_record.clone().unwrap();
+    *torn.last_mut().unwrap() ^= 0x01;
+    let mut memberships = memberships_of(&first);
+    memberships.push(torn);
+    memberships.push(second[1].membership_record.clone().unwrap());
+    drop(worker);
+
+    let worker = vault.open();
+    let held = (0, vault.witnessed());
+    let epochs = epochs_of(&first[..1]);
+    let result = refresh_with(&vault, &worker, &vault.witness, &memberships, &epochs);
+    assert!(
+        matches!(&result, Err(ChainRefreshError::Fork(e)) if e.halts_sync()),
+        "{result:?}"
+    );
+    assert_untouched(&vault, &worker, held);
+}
+
+/// Another founder signing two records of its own chain has no authority over this one.
+#[test]
+fn a_foreign_founders_own_fork_is_refused_without_a_halt() {
+    let (vault, worker) = Vault::published();
+    let mut foreign = Chain::found(vault.chain.vault_id);
+    let mut served = rival(&mut foreign, |c| c.rotation(3));
+    served.push(rival(&mut foreign, |c| c.rotation(3))[1].clone());
+    drop(worker);
+
+    let worker = vault.open();
+    let held = (0, vault.witnessed());
+    assert_eq!(
+        refresh(&vault, &worker, &served),
+        Err(ChainRefreshError::Invalid)
+    );
+    assert_untouched(&vault, &worker, held);
+}

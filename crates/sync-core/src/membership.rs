@@ -1649,3 +1649,6 @@ fn apply_epoch(state: &mut VerifiedState, at: usize, bytes: &[u8]) -> Result<(),
     });
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
