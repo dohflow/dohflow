@@ -353,7 +353,8 @@ const POSITION: Spec = Spec {
 /// under its own plan, so the live row is withheld (ADR 0073 Addendum D). Every other event type is
 /// a stable security or capability acknowledgement, or a token-removal record, and is never
 /// dropped.
-const REPLAY_OWNED_AUDIT: &[&str] = &[crate::apply::household::HOUSEHOLD_TIMEZONE_CHANGED];
+pub(crate) const REPLAY_OWNED_AUDIT: &[&str] =
+    &[crate::apply::household::HOUSEHOLD_TIMEZONE_CHANGED];
 
 /// Every class-3 table the rebase accounts for, with the rule that carries it: overlaid, or
 /// withheld/validated/rebuilt (`sync_outbox`, `projection_cursors`, and the three read by their

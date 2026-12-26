@@ -32,11 +32,12 @@ use db_worker::sync_genesis;
 use db_worker::sync_genesis_gap::{fetch_genesis, reconcile_genesis_gap_with, GenesisProof};
 use db_worker::sync_loop::{step, Evidence, ServiceStop, Step, Stop};
 use db_worker::sync_push::{push_pending, Confirmed, LogError, PushDevice, PushError};
-use db_worker::sync_rebase::prepare_rebase;
+use db_worker::sync_rebase::{prepare_follow, prepare_rebase};
 use db_worker::{DbWorker, Outcome, WriteCommand};
 use log_service::LogService;
 use platform_mock::{MockSecretStore, MockWitness};
 use platform_traits::{CounterContext, RollbackWitness};
+use rusqlite::types::Value;
 use snapshot_service::{Credential, FakeSnapshotService};
 use sync_core::header::OBJECT_ENVELOPE;
 use sync_core::membership::{
@@ -77,6 +78,11 @@ struct Founder {
 
 impl Founder {
     fn armed() -> Self {
+        Self::armed_after(Vec::new())
+    }
+
+    /// [`Self::armed`], with `earlier` run after the account is made and before Sync is enabled.
+    fn armed_after(earlier: Vec<WriteCommand>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let worker = DbWorker::open_with_raw_key(
             dir.path().join("a.vault"),
@@ -94,6 +100,9 @@ impl Founder {
                 },
             )
             .unwrap();
+        for command in earlier {
+            worker.dispatch(meta(), command).unwrap();
+        }
         let founder = Self {
             _dir: dir,
             worker,
@@ -431,7 +440,10 @@ struct World {
 
 impl World {
     fn new() -> Self {
-        let founder = Founder::armed();
+        Self::with_founder(Founder::armed())
+    }
+
+    fn with_founder(founder: Founder) -> Self {
         let (secrets, chain_a, chain_b) = enroll(&founder);
         let vault_id = founder.vault_id();
         let a = Material::load(vault_id, FOUNDER.device_id, &founder.secrets, chain_a);
@@ -695,6 +707,170 @@ fn a_probe_protocol_fork_halts_before_a_later_probe_can_mask_it() {
         world.service.pushed[1].as_slice(),
         &world.service.pushed[0][..1]
     );
+}
+
+// ---- the founder's first rebuild: its base is the genesis ----------------------------------------
+
+/// A founder whose history before Sync has two commands, one of them with a replay-owned audit row.
+fn world_with_history() -> World {
+    World::with_founder(Founder::armed_after(vec![
+        WriteCommand::SetHouseholdTimezone {
+            timezone: "Europe/Paris".to_owned(),
+        },
+    ]))
+}
+
+/// The second device renames the account and pushes it: the log holds one envelope.
+fn second_pushes(world: &mut World) -> Uuid {
+    let command_id = world.rename("B");
+    push_pending(
+        &world.worker,
+        &mut world.service,
+        &world.b.device(),
+        &world.witness,
+    )
+    .unwrap();
+    command_id
+}
+
+fn all_rows(conn: &rusqlite::Connection, sql: &str) -> Vec<Vec<Value>> {
+    let mut stmt = conn.prepare(sql).unwrap();
+    let width = stmt.column_count();
+    stmt.query_map([], |r| {
+        (0..width)
+            .map(|i| r.get(i))
+            .collect::<rusqlite::Result<Vec<Value>>>()
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+/// The command ids of the log, in `op_seq` order.
+fn logged(conn: &rusqlite::Connection) -> Vec<Uuid> {
+    let mut stmt = conn
+        .prepare("SELECT command_id FROM operation_log ORDER BY op_seq")
+        .unwrap();
+    stmt.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// The founder's history as `(log, provenance links, replay-owned audit rows)`.
+fn history(conn: &rusqlite::Connection) -> [Vec<Vec<Value>>; 3] {
+    [
+        "SELECT * FROM operation_log ORDER BY op_seq",
+        "SELECT * FROM provenance_links ORDER BY op_seq, entity_id",
+        "SELECT * FROM audit_events WHERE event_type = 'household_timezone_changed'",
+    ]
+    .map(|sql| all_rows(conn, sql))
+}
+
+/// The rebuilt vault keeps `before` as it was, holds `then` after it once each, and every memo
+/// names the log row of its own command.
+fn assert_rebuilt_keeps_history(
+    founder: &Founder,
+    inputs: &SwapInputs,
+    before: &[Vec<Vec<Value>>; 3],
+    then: &[Uuid],
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let rebuilt = founder
+        .worker
+        .scratch_from_image(
+            &inputs.scratch_path,
+            inputs.head_seq,
+            &dir.path().join("inspect.db"),
+        )
+        .unwrap();
+    let conn = rebuilt.worker().read_connection().unwrap();
+    let after = history(&conn);
+    assert!(before.iter().all(|rows| !rows.is_empty()));
+    assert_eq!(after[0][..before[0].len()], before[0][..]);
+    assert_eq!(after[1][..before[1].len()], before[1][..]);
+    assert_eq!(after[2], before[2], "the audit row, once");
+
+    let ids = logged(&conn);
+    assert_eq!(ids[before[0].len()..], *then);
+
+    let (memos, joined): (i64, i64) = conn
+        .query_row(
+            "SELECT count(*), count(l.op_seq)
+               FROM command_idempotency_keys k
+               LEFT JOIN operation_log l
+                 ON l.op_seq = k.op_seq AND l.command_id = k.command_id
+                AND l.idempotency_key = k.idempotency_key",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let commands = i64::try_from(ids.len()).unwrap();
+    assert_eq!((memos, joined), (commands, commands));
+    assert_eq!(
+        db_worker::sync_genesis_gap::armed_position(&conn).unwrap(),
+        Some((None, 2))
+    );
+}
+
+#[test]
+fn a_founder_that_never_pushed_takes_in_the_log_from_its_genesis_base() {
+    let mut world = world_with_history();
+    let pulled = second_pushes(&mut world);
+    // The founder's log before its rebuild: nothing but history from before Sync.
+    let before = history(&world.founder.worker.read_connection().unwrap());
+    let scratch = world.dir.path().join("a.scratch");
+
+    // The rebuild itself, not `step`, so that a refusal is shown by name.
+    let prepared = prepare_follow(
+        &world.founder.worker,
+        &mut world.service,
+        &world.a.device(),
+        &scratch,
+    )
+    .unwrap()
+    .expect("the log moved");
+
+    assert_eq!(prepared.inputs.head_seq, 1);
+    assert_rebuilt_keeps_history(&world.founder, &prepared.inputs, &before, &[pulled]);
+}
+
+#[test]
+fn a_founders_first_push_that_is_stale_rebases_on_its_genesis_base() {
+    let mut world = world_with_history();
+    let pulled = second_pushes(&mut world);
+    let before = history(&world.founder.worker.read_connection().unwrap());
+    // B renamed the original account. Create a different one so A's write replays.
+    let meta = meta();
+    let unsent = meta.command_id;
+    let outcome = world
+        .founder
+        .worker
+        .dispatch(
+            meta,
+            WriteCommand::CreateAccount {
+                account: Box::new(sample_account()),
+                opening_balance: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Applied { .. }));
+    let scratch = world.dir.path().join("a.scratch");
+
+    let step = step(
+        &world.founder.worker,
+        &mut world.service,
+        &world.a.device(),
+        &world.founder.witness,
+        &scratch,
+        &|| true,
+    );
+
+    let Ok(Step::Swap(prepared)) = step else {
+        panic!("no swap: {step:?}");
+    };
+    assert_eq!(prepared.inputs.head_seq, 1);
+    assert_rebuilt_keeps_history(&world.founder, &prepared.inputs, &before, &[pulled, unsent]);
 }
 
 #[test]
