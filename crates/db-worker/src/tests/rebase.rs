@@ -1205,6 +1205,102 @@ mod executor {
     }
 
     #[test]
+    fn only_the_winning_trial_can_supply_a_parser_run() {
+        use crate::tests::restore_question::upload;
+        for fault in [
+            "",
+            "refuse",
+            "remove",
+            "nullable",
+            "status",
+            "record",
+            "parent",
+            "queue-parent",
+        ] {
+            let (_dir, live, account, path) = live_with_base();
+            let up = upload(&live, account, &[(1, -700), (2, -900)]);
+            let id = up.batch.as_uuid();
+            // Deliberate UUID reuse across tables; both Attach commands must
+            // supply their own rows. Neither creates the run.
+            live.lock().conn.execute("INSERT INTO parser_runs (id,source_batch_id,parser_name,parser_version,bytes_in,records_out,status,started_at) VALUES (?1,?1,'csv','1',12,2,'ok','2026-01-01T00:00:00Z')",[id]).unwrap();
+            let batch = std::sync::Arc::new(
+                crate::sync_produce::local_batch(&live.lock().conn, id.as_bytes()).unwrap(),
+            );
+            let mut uses = std::collections::BTreeMap::new();
+            let group = meta().correlation_id;
+            for n in [1, 2] {
+                let mut m = meta();
+                m.correlation_id = group;
+                uses.insert(m.command_id, batch.clone());
+                issue(&live, m, up.commit(&live, n, true, None));
+            }
+            let independent = issue(
+                &live,
+                meta(),
+                liquid_account_cmd(AccountId::new(), Currency::Usd, 500),
+            );
+            let image = live.capture_preservation().unwrap();
+            let mut local = image.local().to_vec();
+            if fault == "refuse" || fault == "queue-parent" {
+                // The second consumer fails after the first has inserted U.
+                let last = local
+                    .iter_mut()
+                    .rev()
+                    .find(|c| uses.contains_key(&c.meta.command_id))
+                    .unwrap();
+                if let WriteCommand::CommitImportedTransaction { account_id, .. } = &mut last.cmd {
+                    *account_id = AccountId::new();
+                }
+                if fault == "queue-parent" {
+                    for c in &mut local[..3] {
+                        c.command.correlation_id = group;
+                    }
+                }
+            }
+            let mut s = live.rollback_to(5, &path).unwrap();
+            let done = s.rebase_local_with(&local, &uses).unwrap();
+            assert!(done
+                .replayed
+                .iter()
+                .any(|r| r.command_id == independent.meta.command_id));
+            if matches!(fault, "refuse" | "queue-parent") {
+                assert_eq!(
+                    done.plan.queued().count(),
+                    if fault == "refuse" { 2 } else { 5 }
+                );
+                assert_eq!(s.trial_insertions(), 0);
+                assert_eq!(
+                    s.worker()
+                        .lock()
+                        .conn
+                        .query_row("SELECT count(*) FROM parser_runs", [], |r| r
+                            .get::<_, i64>(0))
+                        .unwrap(),
+                    0
+                );
+                if fault == "queue-parent" {
+                    assert!(s.overlay_class3(&image).is_err());
+                }
+                continue;
+            }
+            assert_eq!(s.trial_insertions(), 1);
+            let sql = match fault {
+                "remove" => "DELETE FROM parser_runs",
+                "nullable" => "UPDATE parser_runs SET limit_hit='max_bytes'",
+                "status" => "UPDATE parser_runs SET status='parse_error'",
+                "record" => "UPDATE source_records SET normalized_json='[]'",
+                "parent" => "PRAGMA foreign_keys=OFF; UPDATE parser_runs SET source_batch_id=zeroblob(16); PRAGMA foreign_keys=ON;",
+                _ => { s.overlay_class3(&image).unwrap(); continue; }
+            };
+            s.worker().lock().conn.execute_batch(sql).unwrap();
+            assert!(matches!(
+                s.overlay_class3(&image),
+                Err(RebaseError::BlockedLocalState(_))
+            ));
+        }
+    }
+
+    #[test]
     fn a_scratch_beside_the_live_vault_shares_its_sync_directory_and_never_reconciles_it() {
         // 04b's #291 F2: a scratch placed in the live vault's own directory has the live vault's
         // `sync/` as its Sync directory. Opening it must not reconcile that directory: a copy of

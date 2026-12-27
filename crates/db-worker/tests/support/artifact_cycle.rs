@@ -1049,6 +1049,255 @@ fn stale_staged_import(behind_approved: bool) {
     assert_eq!(snapshot(&world.worker, records), source);
 }
 
+// Empty-parent sends here are internal compatibility fixtures only. They
+// do not decide when a host may first disclose an import to a peer.
+fn parent(world: &mut World, inherited: bool) -> SourceBatchId {
+    if inherited {
+        let (batch, _) = upload(&world.founder.worker, &[]);
+        assert!(send_all(world).is_empty());
+        follow(world);
+        batch
+    } else {
+        upload(&world.worker, &[]).0
+    }
+}
+
+fn direct_run(worker: &DbWorker, batch: SourceBatchId, failed: bool) {
+    use importer_core::{ParserRunReport, RunStatus};
+    worker
+        .record_parser_run(
+            batch.as_uuid(),
+            &ParserRunReport {
+                plugin_id: "generic-csv",
+                plugin_version: "1.0.0".into(),
+                status: if failed {
+                    RunStatus::LimitExceeded
+                } else {
+                    RunStatus::Ok
+                },
+                bytes_in: 128,
+                records_out: if failed { 0 } else { 2 },
+                limit_hit: failed.then(|| "max_records".into()),
+                duration_ms: 1,
+            },
+        )
+        .unwrap();
+    if failed {
+        worker
+            .dispatch(
+                meta(),
+                WriteCommand::UpdateBatchState {
+                    batch_id: batch,
+                    status: "failed".into(),
+                    staged_count: 0,
+                    committed_count: 0,
+                    skipped_count: 0,
+                },
+            )
+            .unwrap();
+    }
+}
+
+const RUNS: &str = "SELECT * FROM parser_runs ORDER BY id";
+const RECORDS: &str = "SELECT * FROM source_records ORDER BY id";
+const STAGING: &str = "SELECT * FROM staged_transactions ORDER BY id";
+const LINKS: &str = "SELECT entity_type, entity_id, source_record_id, relationship FROM source_provenance_links ORDER BY 1,2,3";
+const PARTS: &str = "SELECT sync_artifact_id, ciphertext_sha256 FROM sync_artifacts WHERE kind=2 ORDER BY part_index";
+
+fn race(world: &mut World, name: &str, inherited: bool) {
+    let before: Vec<_> = states(&world.worker).into_iter().map(|s| s.0).collect();
+    world.founder_pushes(&[name]);
+    let Ok(Step::Swap(p)) = receive(world) else {
+        panic!("no import rebase")
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("accepted.db");
+    std::fs::copy(&p.inputs.new_base_path, &file).unwrap();
+    let base = DbWorker::open_with_raw_key(file, super::copy_dek(&world.dek)).unwrap();
+    assert_eq!(account_name(&base, world.founder.account), name);
+    assert_eq!(count(&base, "source_batches"), i64::from(inherited));
+    for table in [
+        "source_records",
+        "parser_runs",
+        "source_provenance_links",
+        "sync_outbox",
+    ] {
+        assert_eq!(count(&base, table), 0);
+    }
+    world.worker.begin_swap(&p.captured).unwrap();
+    world.continue_on_copy(&p.inputs);
+    assert!(states(&world.worker).iter().map(|s| s.0).eq(before));
+}
+
+fn founder_follows(world: &mut World) {
+    let dir = tempfile::tempdir().unwrap();
+    let a = &mut world.founder;
+    let Ok(Step::Swap(p)) = step_with(
+        &a.worker,
+        &mut world.service,
+        Some(&a.artifacts),
+        &world.a.device(),
+        &a.witness,
+        &dir.path().join("a.scratch"),
+        &|| true,
+    ) else {
+        panic!("founder did not take the import")
+    };
+    a.worker.begin_swap(&p.captured).unwrap();
+    let file = dir.path().join("a.vault");
+    let base = super::base_image_path(&file);
+    std::fs::create_dir_all(base.parent().unwrap()).unwrap();
+    std::fs::copy(&p.inputs.scratch_path, &file).unwrap();
+    std::fs::copy(&p.inputs.new_base_path, base).unwrap();
+    a.worker = DbWorker::open_with_raw_key(&file, super::copy_dek(&a.dek)).unwrap();
+    a.dir = dir;
+    assert_eq!(count(&a.worker, "staged_transactions"), 0);
+    for sql in [RUNS, RECORDS, LINKS, PARTS] {
+        assert_eq!(snapshot(&a.worker, sql), snapshot(&world.worker, sql));
+    }
+}
+
+fn stage_pair(world: &World, batch: SourceBatchId) -> Vec<Uuid> {
+    world
+        .worker
+        .stage_parsed_batch(
+            batch.as_uuid(),
+            &parsed_rows(&[(1, -450), (2, -900)]),
+            world.founder.account.as_uuid(),
+        )
+        .unwrap()
+}
+
+fn decide(world: &World, staged: Uuid) {
+    assert!(matches!(
+        world
+            .worker
+            .commit_staged(meta(), StagedTransactionId::from_uuid(staged), true)
+            .unwrap(),
+        StagedDecision::Committed(_)
+    ));
+}
+
+#[test]
+fn direct_parser_runs_survive_two_swaps_without_a_review_or_consumer() {
+    for inherited in [false, true] {
+        for failed in [false, true] {
+            let mut world = World::new();
+            let batch = parent(&mut world, inherited);
+            direct_run(&world.worker, batch, failed);
+            let runs = snapshot(&world.worker, RUNS);
+            assert_eq!(runs.len(), 1);
+            let parents = "SELECT * FROM source_batches ORDER BY id";
+            let expected = snapshot(&world.worker, parents);
+            for name in ["First", "Second"] {
+                race(&mut world, name, inherited);
+                world = world.reopen();
+                assert_eq!(snapshot(&world.worker, RUNS), runs);
+                assert_eq!(snapshot(&world.worker, parents), expected);
+                assert!(snapshot(&world.worker, STAGING).is_empty());
+                assert!(snapshot(&world.worker, PARTS).is_empty());
+            }
+            if !failed {
+                let staged = stage_pair(&world, batch);
+                decide(&world, staged[0]);
+                finish_batch(&world.worker, batch);
+                assert!(matches!(receive(&mut world), Ok(Step::Confirmed(_))));
+                founder_follows(&mut world);
+                assert_eq!(snapshot(&world.founder.worker, RUNS), runs);
+                assert_eq!(snapshot(&world.worker, PARTS).len(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn split_review_replays_only_in_the_working_copy_and_reuses_the_whole_part() {
+    for inherited in [false, true] {
+        for pending in [false, true] {
+            split_review(inherited, pending);
+        }
+    }
+}
+
+fn split_review(inherited: bool, pending: bool) {
+    let mut world = World::new();
+    let batch = parent(&mut world, inherited);
+    if pending {
+        world
+            .worker
+            .import_attachment(PDF, Some("application/pdf"), None)
+            .unwrap();
+        world.service.faults.push = Some(ServiceStop::Waiting { retry_after: None });
+        assert_eq!(
+            receive(&mut world).unwrap_err(),
+            Stop::Waiting { retry_after: None }
+        );
+        world.service.faults = Faults::default();
+        assert_eq!(states(&world.worker)[0].1, "Approved");
+    }
+    direct_run(&world.worker, batch, false);
+    let staged = stage_pair(&world, batch);
+    decide(&world, staged[0]);
+    if pending {
+        world.tamper(
+            "UPDATE staged_transactions SET commit_status='flagged' WHERE commit_status='staged'",
+        );
+    }
+    finish_batch(&world.worker, batch);
+    let expected = [RUNS, RECORDS, STAGING, LINKS].map(|sql| snapshot(&world.worker, sql));
+    assert_eq!(expected.each_ref().map(Vec::len), [1, 2, 2, 1]);
+    race(&mut world, "First", inherited);
+    assert_eq!(
+        [RUNS, RECORDS, STAGING, LINKS].map(|sql| snapshot(&world.worker, sql)),
+        expected
+    );
+    assert!(matches!(receive(&mut world), Ok(Step::Confirmed(_))));
+    let parts = snapshot(&world.worker, PARTS);
+    assert_eq!(parts.len(), 1);
+    founder_follows(&mut world);
+    world = world.reopen();
+    world.founder_pushes(&["Second"]);
+    follow(&mut world);
+    world = world.reopen();
+    assert_eq!(
+        [RUNS, RECORDS, STAGING, LINKS].map(|sql| snapshot(&world.worker, sql)),
+        expected
+    );
+    decide(&world, staged[1]);
+    assert!(matches!(receive(&mut world), Ok(Step::Confirmed(_))));
+    founder_follows(&mut world);
+    assert_eq!(snapshot(&world.worker, PARTS), parts);
+    assert_eq!(snapshot(&world.worker, LINKS).len(), 2);
+    for worker in [&world.worker, &world.founder.worker] {
+        assert_eq!(count(worker, "ledger_transactions"), 2);
+    }
+}
+
+#[test]
+fn changing_only_a_run_or_staging_before_freeze_invalidates_the_copy() {
+    for staging in [false, true] {
+        let mut world = World::new();
+        let batch = parent(&mut world, false);
+        direct_run(&world.worker, batch, false);
+        if staging {
+            stage_pair(&world, batch);
+        }
+        world.founder_pushes(&["Remote"]);
+        let Ok(Step::Swap(p)) = receive(&mut world) else {
+            panic!("no swap")
+        };
+        let outbox = super::outbox(&world.worker);
+        world.tamper(if staging {
+            "UPDATE staged_transactions SET description='new'"
+        } else {
+            "UPDATE parser_runs SET limit_hit='timeout'"
+        });
+        assert!(world.worker.begin_swap(&p.captured).is_err());
+        assert_eq!(super::outbox(&world.worker), outbox);
+        assert_eq!(count(&world.worker, "parser_runs"), 1);
+    }
+}
+
 #[test]
 fn a_stale_attachment_is_replayed_on_the_import_that_arrived_first_and_then_sent() {
     let mut world = World::new();

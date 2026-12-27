@@ -69,7 +69,8 @@ fn engine() -> EngineVersion {
 
 /// The founding device: one account, Sync enabled and armed on its genesis.
 struct Founder {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
+    dek: Dek,
     worker: DbWorker,
     secrets: MockSecretStore,
     witness: MockWitness,
@@ -91,11 +92,9 @@ impl Founder {
     /// [`Self::armed_after`], with `gap` run between the genesis export and the arming.
     fn armed_around(earlier: Vec<WriteCommand>, gap: impl FnOnce(&DbWorker, AccountId)) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let worker = DbWorker::open_with_raw_key(
-            dir.path().join("a.vault"),
-            vault_crypto::generate_dek().unwrap(),
-        )
-        .unwrap();
+        let dek = vault_crypto::generate_dek().unwrap();
+        let worker =
+            DbWorker::open_with_raw_key(dir.path().join("a.vault"), copy_dek(&dek)).unwrap();
         let account = sample_account();
         let id = account.id();
         worker
@@ -111,7 +110,8 @@ impl Founder {
             worker.dispatch(meta(), command).unwrap();
         }
         let founder = Self {
-            _dir: dir,
+            dir,
+            dek,
             worker,
             secrets: MockSecretStore::new(),
             witness: MockWitness::new(),
