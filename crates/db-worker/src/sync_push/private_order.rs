@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::discriminant;
 
+use sync_core::row_digest::{primary_key, Kind, Value};
 use uuid::Uuid;
 
 use crate::rebase::{LocalCommand, OutboxEntryState};
@@ -86,19 +87,7 @@ fn decide(
     let ids = check_capture(capture)?;
     let owner = check_provenance(capture, facts, &ids)?;
 
-    // Sharing a group with withheld work, or being caused by it, withholds a command too.
-    let withheld_groups: BTreeSet<Uuid> = capture
-        .iter()
-        .filter(|c| owner.contains_key(&c.meta.command_id))
-        .map(|c| c.meta.correlation_id)
-        .collect();
-    let tied = |c: &LocalCommand| {
-        owner.contains_key(&c.meta.command_id)
-            || withheld_groups.contains(&c.meta.correlation_id)
-            || c.meta
-                .causation_id
-                .is_some_and(|cause| owner.contains_key(&cause))
-    };
+    let tied = tied_to(capture, owner.keys().copied().collect());
 
     let attempted: Vec<(usize, &LocalCommand)> = capture
         .iter()
@@ -106,7 +95,10 @@ fn decide(
         .filter(|(_, c)| c.entry != OutboxEntryState::Pending)
         .collect();
     if let Some(&(start, first)) = attempted.first() {
-        if attempted.iter().any(|&(_, c)| tied(c)) {
+        if attempted
+            .iter()
+            .any(|(_, c)| tied.contains(&c.meta.command_id))
+        {
             return Err(Reason::PrivateAttempt);
         }
         if attempted
@@ -186,12 +178,43 @@ fn decide(
     let WriteCommand::UpdateAccount { id, .. } = &next.cmd else {
         return Err(Reason::Unsupported);
     };
-    if !accounts.contains(&id.as_uuid()) {
+    let account = id.as_uuid();
+    if !accounts.contains(&account) {
         return Err(Reason::UnknownAccount);
     }
+    let row = primary_key(&[(Kind::Uuid, Value::Blob(account.as_bytes()))])
+        .map_err(|_| Reason::SharedEffect)?;
     match next.command.write_set_keys.as_slice() {
-        [(table, _)] if table == "accounts" => Ok(Advice::WouldSelect(next.meta.command_id)),
+        [(table, key)] if table == "accounts" && *key == row => {
+            Ok(Advice::WouldSelect(next.meta.command_id))
+        }
         _ => Err(Reason::SharedEffect),
+    }
+}
+
+/// `withheld` and everything tied to it: whole correlation groups and causal descendants, closed
+/// to a fixed point.
+fn tied_to(capture: &[LocalCommand], withheld: BTreeSet<Uuid>) -> BTreeSet<Uuid> {
+    let mut tied = withheld;
+    loop {
+        let groups: BTreeSet<Uuid> = capture
+            .iter()
+            .filter(|c| tied.contains(&c.meta.command_id))
+            .map(|c| c.meta.correlation_id)
+            .collect();
+        let before = tied.len();
+        for c in capture {
+            if groups.contains(&c.meta.correlation_id)
+                || c.meta
+                    .causation_id
+                    .is_some_and(|cause| tied.contains(&cause))
+            {
+                tied.insert(c.meta.command_id);
+            }
+        }
+        if tied.len() == before {
+            return tied;
+        }
     }
 }
 
@@ -269,7 +292,6 @@ mod tests {
     };
     use core_money::Currency;
     use rusqlite::types::Value as Sql;
-    use sync_core::row_digest::{primary_key, Kind, Value};
     use tempfile::TempDir;
 
     use super::*;
