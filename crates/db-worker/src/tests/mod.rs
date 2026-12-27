@@ -33,6 +33,26 @@ fn worker() -> (TempDir, DbWorker) {
     (dir, worker)
 }
 
+// Scratch bootstrap gives these synthetic historical fixtures the normal migrations,
+// seed and writer, but no first-bound epoch. Never downgrade a bound vault.
+fn unbound_fixture(path: &Path) -> DbWorker {
+    let lock = acquire_runner_lock(path).unwrap();
+    let conn = open_keyed(path, KEY).unwrap();
+    DbWorker::bootstrap_scratch(
+        path.to_path_buf(),
+        conn,
+        KeyMaterial::Passphrase(Zeroizing::new(KEY.to_owned())),
+        lock,
+    )
+    .unwrap()
+}
+
+fn historical_worker() -> (TempDir, DbWorker) {
+    let dir = TempDir::new().unwrap();
+    let worker = unbound_fixture(&dir.path().join("test.vault"));
+    (dir, worker)
+}
+
 fn meta() -> CommandMeta {
     meta_with_key(&Uuid::new_v4().to_string())
 }
@@ -5805,7 +5825,7 @@ fn a_duplicate_fingerprint_is_flagged_not_committed() {
 /// staged flags are the same as the replay left them.
 #[test]
 fn apply_keys_every_committed_decision_and_migration_78_gives_the_replayed_state() {
-    let (_dir, worker) = worker();
+    let (dir, worker) = worker();
     let account = sample_account();
     let account_id = account.id();
     worker
@@ -5861,8 +5881,7 @@ fn apply_keys_every_committed_decision_and_migration_78_gives_the_replayed_state
 
     type Decisions = Vec<(Uuid, Option<Uuid>, Option<Uuid>, String, String)>;
     type Flags = Vec<(Uuid, Option<String>, Option<Uuid>, String)>;
-    let read = |worker: &DbWorker| -> (Decisions, Flags) {
-        let conn = worker.read_connection().unwrap();
+    let read = |conn: &Connection| -> (Decisions, Flags) {
         let decisions = conn
             .prepare(
                 "SELECT id, transaction_id, identity_id, decision, reason FROM dedupe_decisions
@@ -5898,7 +5917,8 @@ fn apply_keys_every_committed_decision_and_migration_78_gives_the_replayed_state
             )
             .unwrap()
     };
-    let (decisions, flags) = read(&worker);
+    let replay = worker.read_connection().unwrap();
+    let (decisions, flags) = read(&replay);
     let (x_txn, z_txn) = (committed_of(&worker, x), committed_of(&worker, z));
     // Two decisions, both committed, each keyed by its own transaction; no flagged or skipped row.
     let mut keys: Vec<Option<Uuid>> = decisions.iter().map(|d| d.1).collect();
@@ -5926,12 +5946,54 @@ fn apply_keys_every_committed_decision_and_migration_78_gives_the_replayed_state
         assert_eq!(row.3, "skipped");
     }
 
+    // Project the real replay into a separate pre-history fixture. Enumerate the
+    // destination schema at 81: v82 evidence never exists here or leaves the original.
+    let mut historical = open_keyed(&dir.path().join("historical.vault"), KEY).unwrap();
+    migrations::run_migrations_to(&mut historical, 81).unwrap();
+    {
+        let tx = historical.transaction().unwrap();
+        tx.pragma_update(None, "defer_foreign_keys", true).unwrap();
+        let tables = tx
+            .prepare(
+                "SELECT name FROM sqlite_schema WHERE type='table'
+            AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        for table in tables {
+            assert!(table
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+            let mut source = replay
+                .prepare(&format!("SELECT * FROM \"{table}\""))
+                .unwrap();
+            let width = source.column_count();
+            let slots = vec!["?"; width].join(",");
+            // Migration-time projection cursors may already exist on the empty fixture.
+            let verb = match table.as_str() {
+                "projection_cursors" | "read_model_checksums" => "INSERT OR REPLACE",
+                _ => "INSERT",
+            };
+            let mut insert = tx
+                .prepare(&format!("{verb} INTO \"{table}\" VALUES ({slots})"))
+                .unwrap();
+            let mut rows = source.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                let values = (0..width).map(|i| row.get::<_, rusqlite::types::Value>(i).unwrap());
+                insert.execute(rusqlite::params_from_iter(values)).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+    assert_eq!(read(&historical), (decisions.clone(), flags.clone()));
+    migrations::run_migrations(&mut historical).unwrap();
     // The engine before the reshape: down, then the planner's committed decision names no staged row.
     {
-        let mut guard = worker.lock();
-        migrations::migrate_down(&mut guard.conn, 77).unwrap();
-        let vault_id: Uuid = guard
-            .conn
+        migrations::migrate_down(&mut historical, 77).unwrap();
+        let vault_id: Uuid = historical
             .query_row(
                 "SELECT vault_id FROM vault_metadata WHERE singleton = 1",
                 [],
@@ -5941,18 +6003,17 @@ fn apply_keys_every_committed_decision_and_migration_78_gives_the_replayed_state
         let id = core_ids::DerivedIdKey::for_vault(&vault_id)
             .content_id("import.dedupe-decision", &[x_txn.as_bytes(), b"committed"])
             .unwrap();
-        let patched = guard
-            .conn
+        let patched = historical
             .execute(
                 "UPDATE dedupe_decisions SET staged_transaction_id = NULL WHERE id = ?1",
                 [id],
             )
             .unwrap();
         assert_eq!(patched, 1, "the planner's decision has the derived id");
-        migrations::apply(&mut guard.conn, migrations::MIGRATIONS).unwrap();
+        migrations::apply(&mut historical, migrations::MIGRATIONS).unwrap();
     }
     assert_eq!(
-        read(&worker),
+        read(&historical),
         (decisions, flags),
         "the class-1 state after migration 78 is the state the replay left"
     );
@@ -7224,7 +7285,7 @@ fn read_only_sqlcipher_inspection_preserves_existing_quiescent_vault_files() {
 
 #[test]
 fn down_then_up_reaches_current_with_integrity() {
-    let (_dir, worker) = worker();
+    let (_dir, worker) = historical_worker();
     let mut conn = worker.read_connection().unwrap();
 
     migrations::migrate_down(&mut conn, 1).unwrap();
@@ -7256,7 +7317,7 @@ fn down_then_up_reaches_current_with_integrity() {
 #[test]
 fn down_migration_preserves_canonical_data() {
     // A realistic (non-empty) vault: a created account survives a down→up.
-    let (_dir, worker) = worker();
+    let (_dir, worker) = historical_worker();
     worker.dispatch(meta(), create_account_cmd()).unwrap();
     let mut conn = worker.read_connection().unwrap();
 
@@ -7323,7 +7384,7 @@ fn operation_log_v2_adds_four_nullable_columns() {
 
 #[test]
 fn pre_v2_rows_survive_the_migration_untouched_and_are_audit_history() {
-    let (_dir, worker) = worker();
+    let (_dir, worker) = historical_worker();
     let mut conn = worker.read_connection().unwrap();
     // A realistic pre-v2 vault: roll back to 55, write rows the way a 55 build did.
     migrations::migrate_down(&mut conn, 55).unwrap();
@@ -7476,7 +7537,7 @@ fn operation_log_v2_is_all_or_nothing() {
 
 #[test]
 fn operation_log_v2_rolls_back_to_55_and_forward_again() {
-    let (_dir, worker) = worker();
+    let (_dir, worker) = historical_worker();
     worker.dispatch(meta(), create_account_cmd()).unwrap();
     let mut conn = worker.read_connection().unwrap();
     migrations::migrate_down(&mut conn, 55).unwrap();
@@ -7542,7 +7603,7 @@ fn migration_57_adds_a_nullable_deleted_at_to_the_four_tables() {
 
 #[test]
 fn migration_57_leaves_existing_rows_live_and_rolls_back_and_forward() {
-    let (_dir, worker) = worker();
+    let (_dir, worker) = historical_worker();
     // A vault as a 56 build left it: roll the schema back, write one of each kind the way
     // that build did, then migrate forward.
     let mut conn = worker.read_connection().unwrap();
@@ -7664,7 +7725,7 @@ fn the_origin_applies_the_command_decoded_from_its_payload() {
 
 #[test]
 fn migration_57_down_refuses_while_a_tombstone_exists_and_changes_nothing() {
-    let (_dir, worker) = worker();
+    let (_dir, worker) = historical_worker();
     let mut conn = worker.read_connection().unwrap();
     let id = vec![7_u8; 16];
     conn.execute(

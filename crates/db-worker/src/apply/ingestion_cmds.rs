@@ -104,7 +104,7 @@ pub(crate) fn apply_commit_imported_transaction(
     forced: &bool,
     identity: &Option<crate::ImportIdentityClaim>,
     authorization: &Option<crate::RestoreAuthorization>,
-) -> Result<Uuid, DbError> {
+) -> Result<(Uuid, import_identity::CommitResult), DbError> {
     if amount.is_zero() {
         return Err(DbError::reject(
             RejectCode::PayloadInvalid,
@@ -188,7 +188,9 @@ pub(crate) fn apply_commit_imported_transaction(
             amount,
             authorization,
         )? {
-            import_identity::Resolution::Settled(existing) => return Ok(existing),
+            import_identity::Resolution::Settled(existing, result) => {
+                return Ok((existing, result))
+            }
             import_identity::Resolution::Commit(new) => Some(new),
         },
         // An authorization names a restore question answered for a file identity: without one the
@@ -205,7 +207,10 @@ pub(crate) fn apply_commit_imported_transaction(
         |r| r.get(0),
     )?;
     if already {
-        return Ok(transaction_id.as_uuid());
+        return Ok((
+            transaction_id.as_uuid(),
+            import_identity::CommitResult::AlreadyPresent,
+        ));
     }
 
     // Balance the signed amount against the sign-routed system counter-account (mirrors
@@ -299,7 +304,10 @@ pub(crate) fn apply_commit_imported_transaction(
         },
         &now,
     )?;
-    Ok(transaction_id.as_uuid())
+    Ok((
+        transaction_id.as_uuid(),
+        import_identity::CommitResult::NewTransaction,
+    ))
 }
 
 /// The errors the staged-row operations raise, in one place: the retired commit and skip, and the

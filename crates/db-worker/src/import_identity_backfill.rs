@@ -979,6 +979,7 @@ mod tests {
             &Some(claim),
             &None,
         )
+        .map(|(id, _)| id)
     }
 
     fn at(day: u32, hour: u32) -> chrono::DateTime<chrono::Utc> {

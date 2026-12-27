@@ -15,7 +15,7 @@ const LEGACY: [(&str, &str); 5] = [
 ];
 
 fn old_vault(path: &Path) {
-    let worker = DbWorker::open(path, KEY).unwrap();
+    let worker = unbound_fixture(path);
     {
         let mut guard = worker.lock();
         migrations::migrate_down(&mut guard.conn, 63).unwrap();

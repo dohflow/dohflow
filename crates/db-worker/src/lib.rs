@@ -88,6 +88,7 @@ mod merchant_identity;
 mod merchant_memory;
 mod migrations;
 mod money_inbox;
+mod private_import;
 mod projection;
 pub mod rebase;
 mod recurring_debt;
@@ -2305,6 +2306,9 @@ impl DbWorker {
         } else {
             create_vault_rows_if_new(&mut conn)?;
         }
+        if mode != OpenMode::Scratch {
+            private_import::bind_epoch(&conn)?;
+        }
         // The write-set capture (vault-format.md C.1.5): temp triggers on the writer
         // connection, installed after the migrations and the seed writes so neither is captured.
         write_set::install(&conn)?;
@@ -4329,9 +4333,13 @@ impl DbWorker {
         report: &ParserRunReport,
     ) -> Result<(), DbError> {
         let now = Utc::now().to_rfc3339();
-        let guard = self.lock();
-        ingestion::record_parser_run(
-            &guard.conn,
+        let mut guard = self.lock();
+        if guard.state != WorkerState::Healthy {
+            return Err(DbError::WorkerUnavailable(guard.state));
+        }
+        let tx = guard.conn.transaction()?;
+        let run_id = ingestion::record_parser_run(
+            &tx,
             &ingestion::NewParserRun {
                 source_batch_id: batch_id,
                 parser_name: report.plugin_id,
@@ -4343,6 +4351,8 @@ impl DbWorker {
                 finished_at: Some(&now),
             },
         )?;
+        private_import::record_run(&tx, batch_id, run_id)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -8419,6 +8429,7 @@ fn apply_command(
     tests::tweak_decoded_command(&mut prepared.command);
     let cmd = &prepared.command;
 
+    let mut import_result = None;
     // 1. Domain mutation. Each arm yields the affected entity id for provenance.
     let entity_id = match cmd {
         WriteCommand::CreateAccount {
@@ -8776,23 +8787,27 @@ fn apply_command(
             forced,
             identity,
             authorization,
-        } => apply::ingestion_cmds::apply_commit_imported_transaction(
-            &tx,
-            meta,
-            &ids,
-            transaction_id,
-            account_id,
-            source_record_id,
-            occurred_at,
-            amount,
-            counterparty,
-            memo,
-            transaction_date,
-            category_id,
-            forced,
-            identity,
-            authorization,
-        )?,
+        } => {
+            let (id, result) = apply::ingestion_cmds::apply_commit_imported_transaction(
+                &tx,
+                meta,
+                &ids,
+                transaction_id,
+                account_id,
+                source_record_id,
+                occurred_at,
+                amount,
+                counterparty,
+                memo,
+                transaction_date,
+                category_id,
+                forced,
+                identity,
+                authorization,
+            )?;
+            import_result = Some(result);
+            id
+        }
         WriteCommand::SnoozeInboxItem { item_id, until } => {
             apply::inbox::apply_snooze_inbox_item(&tx, meta, &mut ids, item_id, until)?
         }
@@ -9066,6 +9081,9 @@ fn apply_command(
 
     // The rows this command changed, as a state difference (vault-format.md C.1.5 and C.4).
     let write_set = write_set::finish(&tx)?;
+    if step.is_none() {
+        private_import::record_command(&tx, vault_id, meta, &prepared, entity_id, import_result)?;
+    }
 
     // 2. Operation-log row (full §9.1.2 / ADR 0011 metadata, system-stamped).
     //    Provenance UUIDs bind as BLOBs; affected_entities is JSON bytes. Most

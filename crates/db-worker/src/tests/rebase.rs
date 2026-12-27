@@ -4565,8 +4565,7 @@ mod overlay {
                FROM vault_metadata",
             "INSERT INTO sync_publication_members (vault_id, unit_id, ordinal, command_id)
              SELECT vault_id, zeroblob(16), 1, zeroblob(16) FROM vault_metadata",
-            "INSERT INTO private_import_epoch (singleton, vault_id, boundary_op_seq, recorded_at)
-             SELECT 1, vault_id, 0, 't' FROM vault_metadata",
+            "UPDATE private_import_epoch SET recorded_at='live' WHERE singleton=1",
         ] {
             exec(&w.live, sql, []);
         }
@@ -4587,6 +4586,13 @@ mod overlay {
                 "{table}"
             );
         }
+        assert_eq!(
+            count(
+                scratch.worker(),
+                "SELECT COUNT(*) FROM private_import_epoch WHERE recorded_at='live'"
+            ),
+            1
+        );
         assert_eq!(
             count(
                 scratch.worker(),
@@ -4647,7 +4653,8 @@ mod overlay {
                  VALUES (1, zeroblob(16), 0, 't')",
             ),
         ] {
-            let w = world();
+            // The base must start without an epoch so even a partial overlay is observable.
+            let w = world_in(historical_worker(), |_| {});
             drift(&w);
             exec(&w.live, "PRAGMA foreign_keys = OFF", []);
             exec(&w.live, sql, []);

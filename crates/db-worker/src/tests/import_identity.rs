@@ -345,13 +345,9 @@ fn private_import_keeps_each_original_match_even_when_the_merged_decision_alread
         }
         let issued = meta();
         worker.dispatch(issued.clone(), commit.clone()).unwrap();
-        assert!(matches!(
-            worker.dispatch(issued.clone(), commit.clone()).unwrap(),
-            crate::Outcome::Replayed { .. }
-        ));
         let conn = worker.read_connection().unwrap();
-        let actual: Decision = conn
-            .query_row(
+        let decision = || -> Decision {
+            conn.query_row(
                 "SELECT m.result,p.qualifying_member_id,p.qualifying_outcome,
                     p.qualifying_record_id,p.qualifying_transaction_id
                FROM private_imports p JOIN private_import_members m USING (vault_id,batch_id)
@@ -365,7 +361,14 @@ fn private_import_keeps_each_original_match_even_when_the_merged_decision_alread
                 ],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
-            .unwrap();
+            .unwrap()
+        };
+        let actual = decision();
+        assert!(matches!(
+            worker.dispatch(issued.clone(), commit.clone()).unwrap(),
+            crate::Outcome::Replayed { .. }
+        ));
+        assert_eq!(decision(), actual);
         assert_eq!(
             actual,
             (
