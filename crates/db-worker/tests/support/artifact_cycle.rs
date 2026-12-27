@@ -651,6 +651,17 @@ fn a_peer_cannot_replace_a_missing_part_with_a_new_local_address() {
     finish_batch(&world.founder.worker, batch);
     let named = send_all(&mut world);
     follow(&mut world);
+    // Row ordinals count what this device has staged, not the file's rows. Row 1 stays
+    // uncommitted here so that row 2 takes its own ordinal, and so its own identity.
+    let prefix = world
+        .worker
+        .stage_parsed_batch(
+            batch.as_uuid(),
+            &parsed_rows(&[(1, -450)]),
+            world.founder.account.as_uuid(),
+        )
+        .unwrap();
+    assert_eq!(prefix.len(), 1);
     let staged = world
         .worker
         .stage_parsed_batch(
