@@ -7,7 +7,7 @@ record until the first tagged release.
 
 ## [Unreleased]
 
-## [0.4.2] - 2026-12-26
+## [0.4.2] - 2026-12-27
 
 A security patch for 0.4.1. It adds no features, and it changes no vault, backup or key
 format.
@@ -16,6 +16,28 @@ format.
 DohFlow build has not been tested against a vault that 0.4.2 has written, and is not
 supported for it. To return to an older build, restore a backup made by that build;
 changes made after that backup are not in it.
+
+### Known risks in backup and restore
+
+These four are also in 0.4.1, so they apply to the backup you make before updating. We
+found them by reading the code; none has been observed. This release does not fix them.
+Keep your earlier backups, and save a new backup under a new file name.
+
+- **A backup could miss your newest changes** if something else is still reading the
+  vault database while the backup is made (`personal-cfo-g3m.42`).
+- **A backup can be missing an attached file and still pass verification**, restore and
+  open. This happens if the file was already gone from the vault when the backup was made
+  (`personal-cfo-g3m.43`).
+- **After a failed restore as a new vault, DohFlow could be pointed at the wrong vault.**
+  This needs a restored copy that opens, then an error while checking or saving it, and
+  then a second error while switching back. DohFlow may then unlock or change the
+  restored copy while your original vault is shown as selected. If such a restore fails,
+  quit DohFlow, reopen it, and check which vault you are in before you change anything
+  (`personal-cfo-g3m.44`).
+- **A new vault could be left off the vault list** if you delete your only vault and then
+  create or restore another without quitting first. Quit and reopen DohFlow after the
+  deletion. If a vault has already gone missing from the list, do not delete its files
+  (`personal-cfo-7ie.25`).
 
 ### Security
 

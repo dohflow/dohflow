@@ -51,13 +51,13 @@ gen() { ( cd "$TMP/work" && HOME="$TMP/home" PATH="$TMP/bin:$PATH" node "$GEN" "
 
 OUT="$TMP/work/docs/product/shipped-features.md"
 
-case_start "the shipped exclusion list is valid and names the five beads"
+case_start "the shipped exclusion list is valid and names the seven beads"
 if node -e '
   const l = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).exclusions
   const ids = l.map((e) => e.id).sort().join(",")
-  if (ids !== "personal-cfo-28js0,personal-cfo-2bxkg.4,personal-cfo-7ie.10,personal-cfo-7vbdq,personal-cfo-t2s4b") process.exit(1)
+  if (ids !== "personal-cfo-28js0,personal-cfo-2bxkg.4,personal-cfo-7ie.10,personal-cfo-7vbdq,personal-cfo-i93n3.54,personal-cfo-n76x.61,personal-cfo-t2s4b") process.exit(1)
   if (!l.every((e) => typeof e.reason === "string" && e.reason.trim().length > 0)) process.exit(2)
-' "$LIST"; then pass "28js0, 2bxkg.4, 7ie.10, 7vbdq and t2s4b are listed, each with a reason"; else fail "exclusion list wrong or a reason is missing"; fi
+' "$LIST"; then pass "28js0, 2bxkg.4, 7ie.10, 7vbdq, i93n3.54, n76x.61 and t2s4b are listed, each with a reason"; else fail "exclusion list wrong or a reason is missing"; fi
 
 case_start "excluded beads are omitted and the rest are kept"
 gen >/dev/null 2>&1; rc=$?
