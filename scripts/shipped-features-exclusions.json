@@ -20,6 +20,14 @@
     {
       "id": "personal-cfo-t2s4b",
       "reason": "Sync groundwork: the versioned op-log payload is internal and no Sync UI is reachable on main; remove this entry when a released app offers Sync"
+    },
+    {
+      "id": "personal-cfo-i93n3.54",
+      "reason": "not in the desktop app: work for a separate client with no release; remove this entry when that client is released"
+    },
+    {
+      "id": "personal-cfo-n76x.61",
+      "reason": "website work, not an app feature: nothing in it ships in any app release"
     }
   ]
 }
