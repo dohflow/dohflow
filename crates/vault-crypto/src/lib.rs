@@ -39,6 +39,7 @@ pub mod sync_artifact_flow;
 pub mod sync_counter;
 pub mod sync_custody;
 pub mod sync_envelope;
+pub mod sync_grant;
 pub mod sync_keys;
 pub mod sync_keyset;
 pub mod sync_records;
