@@ -258,6 +258,45 @@ const OVERLAID: &[Spec] = &[
         kind: Kind::Keyed,
         refs: &[],
     },
+    // The private-import record (vault-format D.3): the inventory, its retirements and the
+    // publication intent. All device-local and only the live vault's copy is current, so each row
+    // crosses the swap as it stands.
+    Spec {
+        table: "private_imports",
+        filter: None,
+        kind: Kind::Keyed,
+        refs: &[],
+    },
+    Spec {
+        table: "private_import_members",
+        filter: None,
+        kind: Kind::Keyed,
+        refs: &[],
+    },
+    Spec {
+        table: "private_import_discards",
+        filter: None,
+        kind: Kind::Keyed,
+        refs: &[],
+    },
+    Spec {
+        table: "sync_publication_units",
+        filter: None,
+        kind: Kind::Keyed,
+        refs: &[],
+    },
+    Spec {
+        table: "sync_publication_members",
+        filter: None,
+        kind: Kind::Keyed,
+        refs: &[],
+    },
+    Spec {
+        table: "private_import_epoch",
+        filter: None,
+        kind: Kind::Keyed,
+        refs: &[],
+    },
     Spec {
         table: "sync_notices",
         filter: None,

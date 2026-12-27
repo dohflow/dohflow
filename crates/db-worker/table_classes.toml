@@ -420,6 +420,60 @@ rebase_preservation = "preserve every row byte for byte across the swap; a map t
 reference_validation = "the genesis and the rows must verify as one chain for the vault and agree with the independent witness before Sync uses any of it"
 
 [[table]]
+table = "private_imports"
+class = "3"
+owner_bead = "personal-cfo-elciw"
+note = "Device-local record of one local import batch (vault-format D.3): its original Create, input phase and revision, closed input binding, first qualification, first publication intent and the sticky oversize marks. A batch id is never reused. Never replicated, exported or snapshotted."
+rebase_phase = "stable"
+rebase_preservation = "preserve every row byte for byte across the swap; a fact only moves forward and the live row is the current one"
+reference_validation = "vault_id must be this vault's; a missing row is never evidence that a batch may be shared or discarded"
+
+[[table]]
+table = "private_import_members"
+class = "3"
+owner_bead = "personal-cfo-elciw"
+note = "Device-local typed inventory of an import batch: commands, records, parser runs, staged rows and operations, with their bindings (vault-format D.3). Ids and digests, never a second copy of the raw file. Never replicated, exported or snapshotted."
+rebase_phase = "stable"
+rebase_preservation = "preserve every row byte for byte across the swap, including the members of a retired batch"
+reference_validation = "no foreign key: a member may name a staging row that retirement removed"
+
+[[table]]
+table = "private_import_discards"
+class = "3"
+owner_bead = "personal-cfo-elciw"
+note = "Device-local immutable retirement of a never-shared preview (vault-format D.4): action id, cause, captured revision, member-set digest and counts. No code updates or deletes a row. Never replicated, exported or snapshotted."
+rebase_phase = "stable"
+rebase_preservation = "preserve every row byte for byte across the swap; losing one would bring a retired batch back"
+reference_validation = "no foreign key to staging, source rows or an op_seq"
+
+[[table]]
+table = "sync_publication_units"
+class = "3"
+owner_bead = "personal-cfo-elciw"
+note = "Device-local publication intent recorded before a first external effect (vault-format D.3): kind, state, verified base and head, engine and schema, capture binding. Links the existing sealed outbox and saved-file storage and holds no secret. Never replicated, exported or snapshotted."
+rebase_phase = "stable"
+rebase_preservation = "preserve every row byte for byte across the swap; the history of exposure is never dropped"
+reference_validation = "vault_id must be this vault's"
+
+[[table]]
+table = "sync_publication_members"
+class = "3"
+owner_bead = "personal-cfo-elciw"
+note = "Device-local ordered members of a publication unit: command identities, tags, container bindings, batches, parts and attachments, with per-member evidence (vault-format D.3). Never replicated, exported or snapshotted."
+rebase_phase = "stable"
+rebase_preservation = "preserve every row byte for byte across the swap with its unit"
+reference_validation = "no foreign key: ownership is checked by the code that reads a unit"
+
+[[table]]
+table = "private_import_epoch"
+class = "3"
+owner_bead = "personal-cfo-elciw"
+note = "Device-local singleton: the local log boundary and vault lineage from which private-import facts are complete (vault-format D.3). Never replicated, exported or snapshotted."
+rebase_phase = "stable"
+rebase_preservation = "preserve the row byte for byte across the swap; a rebuild keeps the original lineage"
+reference_validation = "vault_id must be this vault's; the boundary is not compared with a renumbered op_seq"
+
+[[table]]
 table = "sync_voids"
 class = "3"
 owner_bead = "personal-cfo-1cltt"

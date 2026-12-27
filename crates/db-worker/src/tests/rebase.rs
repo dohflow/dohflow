@@ -4528,6 +4528,71 @@ mod overlay {
         assert_eq!(rows(scratch.worker()), 2);
     }
 
+    /// The private-import record is only current in the live vault: a swap that kept the base's
+    /// copy would reopen a retired batch.
+    #[test]
+    fn the_private_import_record_the_live_vault_gained_since_the_base_survives_the_swap() {
+        let w = world_with(|live| {
+            exec(
+                live,
+                "INSERT INTO private_imports
+                     (vault_id, batch_id, local_origin, create_command_id, phase, revision)
+                 VALUES (zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16), 'open', 1)",
+                [],
+            );
+        });
+        drift(&w);
+        for sql in [
+            "UPDATE private_imports SET revision = 2, oversize_record = 1",
+            "INSERT INTO private_import_members
+                 (vault_id, batch_id, kind, member_id, ordinal, direct_writer, content_digest)
+             VALUES (zeroblob(16), zeroblob(16), 'record', zeroblob(16), 1, 'importer',
+                     zeroblob(32))",
+            "INSERT INTO private_import_discards
+                 (vault_id, local_origin, batch_id, action_id, cause, captured_revision,
+                  member_digest, command_count, record_count, run_count, staged_count,
+                  removed_count, discarded_at)
+             VALUES (zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16), 'explicit', 2,
+                     zeroblob(32), 0, 1, 0, 0, 1, 't')",
+            "INSERT INTO sync_publication_units
+                 (vault_id, unit_id, kind, state, device_id, key_epoch, engine_version,
+                  schema_version, capture_digest, created_at, updated_at)
+             VALUES (zeroblob(16), zeroblob(16), 'log', 'Settled', zeroblob(16), 0, 'e', 82,
+                     zeroblob(32), 't', 't')",
+            "INSERT INTO sync_publication_members (vault_id, unit_id, ordinal, command_id)
+             VALUES (zeroblob(16), zeroblob(16), 1, zeroblob(16))",
+            "INSERT INTO private_import_epoch (singleton, vault_id, boundary_op_seq, recorded_at)
+             VALUES (1, zeroblob(16), 0, 't')",
+        ] {
+            exec(&w.live, sql, []);
+        }
+        let (mut scratch, image, _executed, _local) =
+            rebase(&w, other_account(), &rename(w.account, "From device B"));
+        scratch.overlay_class3(&image).unwrap();
+        for table in [
+            "private_imports",
+            "private_import_members",
+            "private_import_discards",
+            "sync_publication_units",
+            "sync_publication_members",
+            "private_import_epoch",
+        ] {
+            assert_eq!(
+                count(scratch.worker(), &format!("SELECT COUNT(*) FROM {table}")),
+                1,
+                "{table}"
+            );
+        }
+        assert_eq!(
+            count(
+                scratch.worker(),
+                "SELECT revision * 10 + oversize_record FROM private_imports"
+            ),
+            21,
+            "the live row, not the base's"
+        );
+    }
+
     #[test]
     fn the_overlay_runs_once_and_only_after_the_replay() {
         let w = world();
