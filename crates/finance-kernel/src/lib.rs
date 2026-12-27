@@ -2959,11 +2959,14 @@ impl From<DbError> for KernelError {
                 supported,
             },
             DbError::UnsupportedSchema => KernelError::UnsupportedVaultSchema,
-            // A migration that refuses while Sync is armed (ADR 0074 Addendum J item 7). The text is
-            // fixed and names no vault content.
-            refused @ (DbError::MigrationRefusedSyncArmed { .. } | DbError::BatchHasCommittedRows) => {
-                KernelError::Persistence(refused.to_string())
-            }
+            // Armed migration (ADR 0074 Addendum J item 7) and local import refusals:
+            // fixed text, no vault content. These are not invalid command payloads.
+            refused @ (DbError::MigrationRefusedSyncArmed { .. }
+            | DbError::BatchHasCommittedRows
+            | DbError::PrivateImportHistory
+            | DbError::PrivateImportInvariant
+            | DbError::PrivateImportClosed
+            | DbError::PrivateImportRetired) => KernelError::Persistence(refused.to_string()),
             DbError::WorkerUnavailable(state) => KernelError::Unavailable(state),
             DbError::WriterPanicked => KernelError::WriterPanicked,
             DbError::InvalidCommand(message) => KernelError::Validation(message),
@@ -5519,6 +5522,33 @@ mod tests {
     use tempfile::TempDir;
     use tracing_test::traced_test;
     use uuid::Uuid;
+
+    #[test]
+    fn private_import_refusals_are_content_free_local_state_errors() {
+        for (error, message) in [
+            (
+                DbError::PrivateImportHistory,
+                "private import history needs recovery",
+            ),
+            (
+                DbError::PrivateImportInvariant,
+                "private import bookkeeping failed",
+            ),
+            (
+                DbError::PrivateImportClosed,
+                "private import input is closed",
+            ),
+            (
+                DbError::PrivateImportRetired,
+                "private import has been retired",
+            ),
+        ] {
+            assert_eq!(error.apply_failure_code(), None);
+            assert!(
+                matches!(KernelError::from(error), KernelError::Persistence(text) if text == message)
+            );
+        }
+    }
 
     fn sample_account() -> Account {
         Account::new(

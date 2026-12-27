@@ -390,6 +390,154 @@ fn private_import_keeps_each_original_match_even_when_the_merged_decision_alread
     );
 }
 
+// Compare whole rows, including revision, qualification and the original evidence.
+type ImportRow = Vec<rusqlite::types::Value>;
+
+fn import_image(worker: &DbWorker) -> [Vec<ImportRow>; 9] {
+    let guard = worker.lock();
+    [
+        "SELECT * FROM source_batches ORDER BY id",
+        "SELECT * FROM source_records ORDER BY id",
+        "SELECT * FROM parser_runs ORDER BY id",
+        "SELECT * FROM private_imports ORDER BY batch_id",
+        "SELECT * FROM private_import_members ORDER BY batch_id,ordinal",
+        "SELECT * FROM private_import_discards ORDER BY action_id",
+        "SELECT * FROM operation_log ORDER BY op_seq",
+        "SELECT * FROM command_idempotency_keys ORDER BY 1,2",
+        "SELECT * FROM sync_outbox ORDER BY op_seq",
+    ]
+    .map(|sql| {
+        let mut stmt = guard.conn.prepare(sql).unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                (0..row.as_ref().column_count())
+                    .map(|i| row.get(i))
+                    .collect::<rusqlite::Result<ImportRow>>()
+            })
+            .unwrap();
+        rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    })
+}
+
+#[test]
+fn private_import_alias_digest_mismatch_rolls_back_the_command_member() {
+    let (_dir, worker) = worker();
+    // Exercise the existing outbox writer too, not only an always-empty table.
+    worker
+        .lock()
+        .conn
+        .execute_batch(
+            "INSERT INTO sync_base (singleton,base_seq,base_digest,state,updated_at)
+         VALUES (1,7,zeroblob(32),'Ready','2026-11-04T00:00:00Z')",
+        )
+        .unwrap();
+    let (_, _, mut commands) = stage(&worker, "csv", Some(FINGERPRINT), None, None, "{}");
+    let mut alias = commands.pop().unwrap();
+    let WriteCommand::AttachSourceRecord { id, .. } = &mut alias else {
+        unreachable!()
+    };
+    *id = SourceRecordId::new();
+    worker.dispatch(meta(), alias.clone()).unwrap();
+    assert!(count(&worker, "SELECT COUNT(*) FROM sync_outbox") > 0);
+    assert_eq!(
+        worker
+            .lock()
+            .conn
+            .execute(
+                "UPDATE private_import_members SET content_digest=zeroblob(32) WHERE kind='record'",
+                [],
+            )
+            .unwrap(),
+        1
+    );
+    let before = import_image(&worker);
+    let error = worker.dispatch(meta(), alias).unwrap_err();
+    assert_eq!(import_image(&worker), before);
+    assert_eq!(error.apply_failure_code(), None);
+    assert!(matches!(error, DbError::PrivateImportHistory), "{error:?}");
+}
+
+fn workflow_update(batch_id: SourceBatchId) -> WriteCommand {
+    WriteCommand::UpdateBatchState {
+        batch_id,
+        status: "staged".to_owned(),
+        staged_count: 1,
+        committed_count: 0,
+        skipped_count: 0,
+    }
+}
+
+#[test]
+fn private_import_closed_input_rolls_back_parser_run_but_allows_workflow() {
+    for close in [
+        "UPDATE private_imports SET phase='finished',input_digest=zeroblob(32),
+         record_count=1,run_count=1",
+        "UPDATE private_imports SET phase='failed'",
+    ] {
+        let (_dir, worker) = worker();
+        let (batch, _, _) = stage(&worker, "csv", Some(FINGERPRINT), None, None, "{}");
+        let report = importer_core::ParserRunReport {
+            plugin_id: "generic-csv",
+            plugin_version: "1.0.0".into(),
+            status: importer_core::RunStatus::Ok,
+            bytes_in: 128,
+            records_out: 1,
+            limit_hit: None,
+            duration_ms: 1,
+        };
+        worker.record_parser_run(batch.as_uuid(), &report).unwrap();
+        assert_eq!(worker.lock().conn.execute(close, []).unwrap(), 1);
+        let before = import_image(&worker);
+        let error = worker
+            .record_parser_run(batch.as_uuid(), &report)
+            .unwrap_err();
+        assert_eq!(import_image(&worker), before);
+        assert_eq!(error.apply_failure_code(), None);
+        assert!(matches!(error, DbError::PrivateImportClosed), "{error:?}");
+        let update = meta();
+        worker
+            .dispatch(update.clone(), workflow_update(batch))
+            .unwrap();
+        let result: String = worker
+            .lock()
+            .conn
+            .query_row(
+                "SELECT result FROM private_import_members WHERE member_id=?1 AND kind='command'",
+                [update.command_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(result, "applied");
+    }
+}
+
+#[test]
+fn private_import_retirement_rolls_back_even_a_workflow_update() {
+    let (_dir, worker) = worker();
+    let (batch, _, _) = stage(&worker, "csv", Some(FINGERPRINT), None, None, "{}");
+    // Keep the domain batch present so the update reaches the local retirement check.
+    assert_eq!(
+        worker
+            .lock()
+            .conn
+            .execute(
+                "INSERT INTO private_import_discards
+         (vault_id,local_origin,batch_id,action_id,cause,captured_revision,member_digest,
+          command_count,record_count,run_count,staged_count,removed_count,discarded_at)
+         SELECT vault_id,local_origin,batch_id,?1,'explicit',revision,zeroblob(32),
+                2,1,0,0,0,'2026-11-04T00:00:00Z' FROM private_imports",
+                [meta().command_id],
+            )
+            .unwrap(),
+        1
+    );
+    let before = import_image(&worker);
+    let error = worker.dispatch(meta(), workflow_update(batch)).unwrap_err();
+    assert_eq!(import_image(&worker), before);
+    assert_eq!(error.apply_failure_code(), None);
+    assert!(matches!(error, DbError::PrivateImportRetired), "{error:?}");
+}
+
 #[test]
 fn private_import_member_failure_rolls_back_the_qualifying_effect_and_memo() {
     let (_dir, worker) = worker();

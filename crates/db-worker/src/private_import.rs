@@ -34,10 +34,6 @@ fn lineage(conn: &Connection) -> Result<Uuid, DbError> {
     )?)
 }
 
-fn inconsistent() -> DbError {
-    DbError::InvalidCommand("inconsistent private import history".to_owned())
-}
-
 // Full stored fields in fixed order, not a size-limited envelope or the requested
 // Attach payload (which can alias a different effective record).
 fn input_binding(
@@ -57,11 +53,11 @@ fn input_binding(
                              records_out, status, limit_hit, started_at, finished_at
                            FROM parser_runs WHERE source_batch_id=?1 AND id=?2"
         }
-        _ => return Err(inconsistent()),
+        _ => return Err(DbError::PrivateImportInvariant),
     };
     let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query([batch, id])?;
-    let row = rows.next()?.ok_or_else(inconsistent)?;
+    let row = rows.next()?.ok_or(DbError::PrivateImportHistory)?;
     let mut hash = Sha256::new();
     hash.update(kind.as_bytes());
     for index in 0..row.as_ref().column_count() {
@@ -79,7 +75,7 @@ fn input_binding(
                 hash.update([3]);
                 field(&mut hash, bytes);
             }
-            ValueRef::Real(_) => return Err(inconsistent()),
+            ValueRef::Real(_) => return Err(DbError::PrivateImportHistory),
         }
     }
     Ok(hash.finalize().into())
@@ -111,7 +107,8 @@ impl History {
         match state {
             None => Ok(false),
             Some((phase, false)) if !input || phase == "open" => Ok(true),
-            _ => Err(inconsistent()),
+            Some((_, true)) => Err(DbError::PrivateImportRetired),
+            Some((_, false)) => Err(DbError::PrivateImportClosed),
         }
     }
 
@@ -138,7 +135,7 @@ impl History {
             return if prior.as_slice() == digest {
                 Ok(())
             } else {
-                Err(inconsistent())
+                Err(DbError::PrivateImportHistory)
             };
         }
         let ordinal = self.advance_revision(tx)?;
@@ -210,7 +207,7 @@ pub(super) fn record_command(
             question = authorization
                 .as_ref()
                 .map(|a| (a.question_id, i64::from(a.generation)));
-            (result, qualifies) = match commit.ok_or_else(inconsistent)? {
+            (result, qualifies) = match commit.ok_or(DbError::PrivateImportInvariant)? {
                 CommitResult::NewTransaction => ("new_transaction", true),
                 CommitResult::Merged => ("merged", true),
                 CommitResult::Conflict => ("conflict", false),
@@ -222,7 +219,7 @@ pub(super) fn record_command(
         _ => return Ok(()),
     };
     if lineage(tx)? != vault {
-        return Err(inconsistent());
+        return Err(DbError::PrivateImportHistory);
     }
     let history = History { vault, batch };
     let ordinal = if matches!(&prepared.command, WriteCommand::CreateSourceBatch { .. }) {

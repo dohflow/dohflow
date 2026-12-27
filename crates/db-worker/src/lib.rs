@@ -1813,6 +1813,18 @@ pub enum DbError {
     /// provenance links name the batch, so discarding it would leave them dangling.
     #[error("a batch with committed rows cannot be discarded")]
     BatchHasCommittedRows,
+    /// Evidence needed for a local import write is missing or inconsistent (D.3).
+    #[error("private import history needs recovery")]
+    PrivateImportHistory,
+    /// The local writer supplied an unsupported input kind or omitted its outcome.
+    #[error("private import bookkeeping failed")]
+    PrivateImportInvariant,
+    /// A finished or failed import cannot acquire more inputs.
+    #[error("private import input is closed")]
+    PrivateImportClosed,
+    /// A retired local incarnation cannot acquire any more members.
+    #[error("private import has been retired")]
+    PrivateImportRetired,
     /// The worker is not in a state that accepts writes.
     #[error("worker unavailable for writes: {0:?}")]
     WorkerUnavailable(WorkerState),
