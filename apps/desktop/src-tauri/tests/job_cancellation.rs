@@ -38,10 +38,12 @@
 //! The backup export reads the job's cancellation at its checkpoints (personal-cfo-g3m.29): between
 //! blob reads, after the snapshot, between the manifest and frame steps, around the seal, each
 //! megabyte written, and before the read-back, the verification and the receipt. Nothing here times a
-//! cancel with a sleep: the test's thread is released to cancel right after a chosen read, so the
-//! outcome is fixed while the request still overlaps the export's next step. A request released after
-//! the last read is too late, and so is one that arrives once the backup has completed (written,
-//! verified, receipted): it is reported as `Committed` and the job stays succeeded.
+//! cancel with a sleep: the test's thread is released to cancel at the claim, as the export starts, or
+//! right after a chosen read, and the export waits for the request at its next read, so the outcome is
+//! fixed. The request may overlap the export step that follows the release, but nothing guarantees it:
+//! either may finish first. A request released after the last read is too late, and so is one that
+//! arrives once the backup has completed (written, verified, receipted): it is reported as `Committed`
+//! and the job stays succeeded.
 //! (`finance-kernel/tests/backup_cancel.rs` proves the same checkpoints without the job runtime.)
 
 use std::fs;
@@ -353,28 +355,36 @@ fn assert_settled(
 /// How long either thread of a gated run waits for the other before it fails instead of hanging.
 const GATE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// The real backup export, cancelled from the test's thread at one chosen point. A "look" is one read
-/// the export makes of its cancel token, counted from 1.
-struct CancelsAfterALook {
-    /// The request is released right after this look has read the token; 0 is after the claim and
-    /// before the export. The export then runs on into the next step, so the request and the step
-    /// overlap, and stops to wait for it only at the following look (or, after the last look, once
-    /// the export has finished).
-    after: usize,
+/// Where a run releases its cancel request. A "look" is one read the export makes of its cancel token,
+/// counted from 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// After the claim. The handler waits for the request, so the export never starts.
+    AtClaim,
+    /// Right after this look has read the token; 0 is as the export starts, before any of its work.
+    /// The export runs on and waits for the request only at the following look (or, after the last
+    /// look, once it has finished).
+    After(usize),
+}
+
+/// The real backup export, cancelled from the test's thread at its [`Gate`].
+struct CancelsAtAGate {
+    gate: Gate,
     looks: AtomicUsize,
-    /// Tells the test thread to cancel now.
-    release: Mutex<mpsc::Sender<()>>,
+    /// Tells the test thread to cancel now. It carries the time the runner read before going on, so a
+    /// measurement starts before the step after the gate, however late the test thread wakes.
+    release: Mutex<mpsc::Sender<Instant>>,
     /// The test thread's `cancel_job` has returned.
     requested: Mutex<mpsc::Receiver<()>>,
 }
 
-impl CancelsAfterALook {
+impl CancelsAtAGate {
     /// The handler, the receiver that says "cancel now" and the sender that says "done".
-    fn new(after: usize) -> (Arc<Self>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    fn new(gate: Gate) -> (Arc<Self>, mpsc::Receiver<Instant>, mpsc::Sender<()>) {
         let (release, released) = mpsc::channel();
         let (done, requested) = mpsc::channel();
         let handler = Arc::new(Self {
-            after,
+            gate,
             looks: AtomicUsize::new(0),
             release: Mutex::new(release),
             requested: Mutex::new(requested),
@@ -383,7 +393,11 @@ impl CancelsAfterALook {
     }
 
     fn release_the_cancel(&self) {
-        self.release.lock().unwrap().send(()).expect("test thread");
+        self.release
+            .lock()
+            .unwrap()
+            .send(Instant::now())
+            .expect("test thread");
     }
 
     /// Block until the request is durable and the runner's watcher has raised the job's token.
@@ -404,7 +418,7 @@ impl CancelsAfterALook {
     }
 }
 
-impl JobHandler<Kernel> for CancelsAfterALook {
+impl JobHandler<Kernel> for CancelsAtAGate {
     fn kind(&self) -> &'static str {
         BACKUP_JOB_KIND
     }
@@ -419,27 +433,36 @@ impl JobHandler<Kernel> for CancelsAfterALook {
         cancellation: &CancellationToken,
         kernel: &Kernel,
     ) -> JobExecution {
-        if self.after == 0 {
-            self.release_the_cancel();
-            self.wait_for_the_token(cancellation);
-        }
+        let after = match self.gate {
+            Gate::AtClaim => {
+                self.release_the_cancel();
+                self.wait_for_the_token(cancellation);
+                None
+            }
+            Gate::After(look) => Some(look),
+        };
         backup_job_execution_checkpointed(
             job,
             cancellation,
             kernel,
+            &|| {
+                if after == Some(0) {
+                    self.release_the_cancel();
+                }
+            },
             &|look| {
                 let number = self.looks.fetch_add(1, Ordering::SeqCst) + 1;
-                if self.after > 0 && number == self.after.saturating_add(1) {
+                if after == Some(number - 1) {
                     self.wait_for_the_token(cancellation);
                 }
                 let seen = look();
-                if number == self.after {
+                if after == Some(number) {
                     self.release_the_cancel();
                 }
                 seen
             },
             &|| {
-                if self.looks.load(Ordering::SeqCst) == self.after {
+                if after == Some(self.looks.load(Ordering::SeqCst)) {
                     self.wait_for_the_token(cancellation);
                 }
             },
@@ -451,7 +474,7 @@ impl JobHandler<Kernel> for CancelsAfterALook {
 /// before the receipt, which is the commit.
 fn export_looks() -> usize {
     let fixture = backup_fixture();
-    let (handler, _released, _done) = CancelsAfterALook::new(usize::MAX);
+    let (handler, _released, _done) = CancelsAtAGate::new(Gate::After(usize::MAX));
     let dispatcher = JobDispatcher::<Kernel>::new();
     dispatcher.register(handler.clone()).unwrap();
     let guard = fixture.state.lock_controller().unwrap();
@@ -462,21 +485,59 @@ fn export_looks() -> usize {
     looks
 }
 
+/// Every gate whose request lands before the commit: the claim, the start of the export, and each look
+/// but the last.
+fn gates_before_the_commit(last: usize) -> impl Iterator<Item = Gate> {
+    std::iter::once(Gate::AtClaim).chain((0..last).map(Gate::After))
+}
+
 /// One gated run and what it measured.
 struct GatedRun {
     fixture: BackupFixture,
     report: finance_kernel::JobRunReport,
+    gate: Gate,
     /// How long the `cancel_job` call itself took.
     call: Duration,
-    /// How long the runner took to return after the cancel was requested.
+    /// How long the runner took to return from the release of the cancel. It covers the step after
+    /// the gate and the request, and whatever the test thread took to wake and make it.
     to_terminal: Duration,
 }
 
-/// A runner thread executes the real scheduled backup and this thread cancels it right after look
-/// `after` (see [`CancelsAfterALook`]).
-fn cancel_one_backup(after: usize, window: &str) -> GatedRun {
+impl GatedRun {
+    /// The one result the run's gate allows, `last` being the export's last look: succeeded with its
+    /// backup when released there, otherwise cancelled with nothing written. Checked on this run's own
+    /// vault, then again after a reopen.
+    fn assert_settled_as_gated(self, last: usize) {
+        let (counts, state, outcome, artifacts) = if self.gate == Gate::After(last) {
+            (
+                (1, 1, 0, 0),
+                JobState::Succeeded,
+                finance_kernel::JobOutcome::Succeeded,
+                1,
+            )
+        } else {
+            (
+                (1, 0, 0, 1),
+                JobState::Cancelled,
+                finance_kernel::JobOutcome::Cancelled,
+                0,
+            )
+        };
+        assert_settled(
+            self.fixture,
+            &self.report,
+            counts,
+            state,
+            outcome,
+            artifacts,
+        );
+    }
+}
+
+/// A runner thread executes the real scheduled backup and this thread cancels it at `gate`.
+fn cancel_one_backup(gate: Gate, window: &str) -> GatedRun {
     let fixture = backup_fixture();
-    let (handler, released, done) = CancelsAfterALook::new(after);
+    let (handler, released, done) = CancelsAtAGate::new(gate);
     let dispatcher = JobDispatcher::<Kernel>::new();
     dispatcher.register(handler).unwrap();
     let (call, to_terminal, report) = {
@@ -488,9 +549,9 @@ fn cancel_one_backup(after: usize, window: &str) -> GatedRun {
                 let report = run_due(kernel, dispatcher, window);
                 (report, Instant::now())
             });
-            released
+            let released_at = released
                 .recv_timeout(GATE_DEADLINE)
-                .unwrap_or_else(|_| panic!("the export never reached look {after}"));
+                .unwrap_or_else(|_| panic!("the export never reached {gate:?}"));
             let requested_at = Instant::now();
             assert!(
                 kernel.cancel_job(BACKUP_JOB_ID).expect("cancel request"),
@@ -501,7 +562,7 @@ fn cancel_one_backup(after: usize, window: &str) -> GatedRun {
             let (report, finished_at) = runner.join().expect("runner joins");
             (
                 call,
-                finished_at.saturating_duration_since(requested_at),
+                finished_at.saturating_duration_since(released_at),
                 report,
             )
         })
@@ -509,24 +570,19 @@ fn cancel_one_backup(after: usize, window: &str) -> GatedRun {
     GatedRun {
         fixture,
         report,
+        gate,
         call,
         to_terminal,
     }
 }
 
-/// A request released after the claim, or after any look but the last, lands before the commit.
+/// A request released at the claim, as the export starts, or after any look but the last, lands before
+/// the commit.
 #[test]
 fn a_backup_cancelled_at_any_moment_leaves_only_whole_artifacts_and_a_durable_cancelled_job() {
-    for after in 0..export_looks() {
-        let run = cancel_one_backup(after, &format!("race-{after}"));
-        assert_settled(
-            run.fixture,
-            &run.report,
-            (1, 0, 0, 1),
-            JobState::Cancelled,
-            finance_kernel::JobOutcome::Cancelled,
-            0,
-        );
+    let last = export_looks();
+    for (index, gate) in gates_before_the_commit(last).enumerate() {
+        cancel_one_backup(gate, &format!("race-{index}")).assert_settled_as_gated(last);
     }
 }
 
@@ -535,7 +591,7 @@ fn a_backup_cancelled_at_any_moment_leaves_only_whole_artifacts_and_a_durable_ca
 #[test]
 fn a_backup_cancelled_after_the_last_look_is_recorded_succeeded_with_its_bundle_and_receipt() {
     let last = export_looks();
-    let run = cancel_one_backup(last, "after-last-look");
+    let run = cancel_one_backup(Gate::After(last), "after-last-look");
     {
         let guard = run.fixture.state.lock_controller().unwrap();
         assert!(
@@ -547,14 +603,7 @@ fn a_backup_cancelled_after_the_last_look_is_recorded_succeeded_with_its_bundle_
             "the late request is cleared, not left pending"
         );
     }
-    assert_settled(
-        run.fixture,
-        &run.report,
-        (1, 1, 0, 0),
-        JobState::Succeeded,
-        finance_kernel::JobOutcome::Succeeded,
-        1,
-    );
+    run.assert_settled_as_gated(last);
 }
 
 /// A request after the job finished cancels the recurring schedule and leaves the finished backup.
@@ -630,10 +679,12 @@ fn backup_cancel_path_latency_is_under_the_sla_at_p99() {
     let mut to_terminal = Vec::new();
     let last = export_looks();
     for round in 0..3 {
-        for after in 0..=last {
-            let run = cancel_one_backup(after, &format!("perf-{round}-{after}"));
+        let gates = gates_before_the_commit(last).chain([Gate::After(last)]);
+        for (index, gate) in gates.enumerate() {
+            let run = cancel_one_backup(gate, &format!("perf-{round}-{index}"));
             calls.push(run.call);
             to_terminal.push(run.to_terminal);
+            run.assert_settled_as_gated(last);
         }
     }
     assert!(
@@ -982,26 +1033,18 @@ fn a_crash_after_a_failed_backup_receipt_with_a_cancel_pending_recovers_as_faile
 }
 
 /// The contract for a cancel that lands while the backup export is running: the runner returns within
-/// the SLA and nothing was committed. Each request is released as a step of the export begins, so every
-/// step, the seal included, is inside one of the measured spans.
+/// the SLA and nothing was committed. Each measurement starts before the step after its gate can run, so
+/// every step before the commit, the first of the export and the seal included, is inside one of them.
 #[test]
 fn a_backup_cancelled_mid_export_stops_within_the_sla_and_commits_nothing() {
-    for after in 0..export_looks() {
-        let run = cancel_one_backup(after, &format!("mid-{after}"));
-        assert_eq!(run.report.cancelled, 1, "look {after}: {:?}", run.report);
-        {
-            let guard = run.fixture.state.lock_controller().unwrap();
-            let kernel = guard.kernel().unwrap();
-            assert_eq!(
-                assert_whole_or_nothing(kernel, &run.fixture.destination),
-                0,
-                "look {after}: the run was recorded as cancelled but its backup was committed"
-            );
-        }
+    let last = export_looks();
+    for (index, gate) in gates_before_the_commit(last).enumerate() {
+        let run = cancel_one_backup(gate, &format!("mid-{index}"));
+        let to_terminal = run.to_terminal;
+        run.assert_settled_as_gated(last);
         assert!(
-            run.to_terminal < SLA,
-            "look {after}: the cancelled run took {:?} to return",
-            run.to_terminal
+            to_terminal < SLA,
+            "{gate:?}: the cancelled run took {to_terminal:?} to return"
         );
     }
 }
