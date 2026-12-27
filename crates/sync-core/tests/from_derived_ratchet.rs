@@ -30,6 +30,10 @@ const ALLOWED: &[&str] = &[
     // Receiving a delta wraps the ids of the envelope's verified delta manifest as service addresses
     // to fetch (personal-cfo-0g528.2).
     "crates/db-worker/src/sync_receive.rs",
+    // The cycle restores addresses from this device's approved sealed manifest, reads
+    // verified delta addresses back against their mappings, and records produced addresses
+    // from receipted sync_artifacts rows. None is a local storage or logical id.
+    "crates/db-worker/src/sync_delta.rs",
     // The push wraps the idempotency-key tag vault-crypto derives, for the header it seals.
     "crates/db-worker/src/sync_push.rs",
     // The live closure wraps the ids it reads back out of its own table (each was a verified service

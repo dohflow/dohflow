@@ -7,6 +7,8 @@
 
 #![allow(dead_code)]
 
+#[path = "support/artifact_cycle.rs"]
+mod artifact_cycle;
 #[path = "support/artifacts.rs"]
 mod artifacts;
 mod common;
@@ -68,6 +70,7 @@ fn engine() -> EngineVersion {
 /// The founding device: one account, Sync enabled and armed on its genesis.
 struct Founder {
     _dir: tempfile::TempDir,
+    dek: Dek,
     worker: DbWorker,
     secrets: MockSecretStore,
     witness: MockWitness,
@@ -83,12 +86,15 @@ impl Founder {
 
     /// [`Self::armed`], with `earlier` run after the account is made and before Sync is enabled.
     fn armed_after(earlier: Vec<WriteCommand>) -> Self {
+        Self::armed_around(earlier, |_, _| {})
+    }
+
+    /// [`Self::armed_after`], with `gap` run between the genesis export and the arming.
+    fn armed_around(earlier: Vec<WriteCommand>, gap: impl FnOnce(&DbWorker, AccountId)) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let worker = DbWorker::open_with_raw_key(
-            dir.path().join("a.vault"),
-            vault_crypto::generate_dek().unwrap(),
-        )
-        .unwrap();
+        let dek = vault_crypto::generate_dek().unwrap();
+        let worker =
+            DbWorker::open_with_raw_key(dir.path().join("a.vault"), copy_dek(&dek)).unwrap();
         let account = sample_account();
         let id = account.id();
         worker
@@ -105,6 +111,7 @@ impl Founder {
         }
         let founder = Self {
             _dir: dir,
+            dek,
             worker,
             secrets: MockSecretStore::new(),
             witness: MockWitness::new(),
@@ -123,6 +130,7 @@ impl Founder {
         )
         .unwrap();
         assert_eq!(enabled, EnableOutcome::Enabled);
+        gap(&founder.worker, founder.account);
 
         let chain = founder.genesis_chain();
         let key = founder.custody().load_epoch_key(&chain, 1).unwrap();
@@ -517,6 +525,15 @@ impl World {
         std::fs::create_dir_all(base.parent().unwrap()).unwrap();
         std::fs::copy(&inputs.scratch_path, &path).unwrap();
         std::fs::copy(&inputs.new_base_path, &base).unwrap();
+        // The swap leaves the blob directory where it is.
+        if let Ok(blobs) = std::fs::read_dir(self.worker.blobs_dir()) {
+            let kept = dir.path().join("blobs");
+            std::fs::create_dir_all(&kept).unwrap();
+            for blob in blobs {
+                let blob = blob.unwrap();
+                std::fs::copy(blob.path(), kept.join(blob.file_name())).unwrap();
+            }
+        }
         self.worker = DbWorker::open_with_raw_key(&path, copy_dek(&self.dek)).unwrap();
         self.dir = dir;
     }

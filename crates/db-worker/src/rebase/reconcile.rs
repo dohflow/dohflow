@@ -319,7 +319,8 @@ impl Reconciliation {
             .collect()
     }
 
-    fn remap(&self) -> BTreeMap<Uuid, i64> {
+    /// The settled entries the tail holds: command id to the `op_seq` it had locally.
+    pub(crate) fn remap(&self) -> BTreeMap<Uuid, i64> {
         self.settled
             .iter()
             .filter(|s| s.by == SettledBy::Tail)

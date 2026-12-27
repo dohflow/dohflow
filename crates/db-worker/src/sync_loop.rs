@@ -8,19 +8,23 @@
 //! newly sealed entries and their counters, or bound accepted entries before confirming them.
 //! The step leaves that durable retry evidence in place.
 
+use std::cell::Cell;
 use std::path::Path;
 
 use platform_traits::RollbackWitness;
+use sync_core::artifact_transport::ArtifactTransport;
 use sync_core::producer::UploadApproved;
 use uuid::Uuid;
 use vault_crypto::sync_envelope::{Verdict, Wait};
 
 use crate::base_image::BaseImageStatus;
 use crate::rebase::RebaseError;
+use crate::sync_delta::ArtifactAccess;
 use crate::sync_push::{
-    push_pending, Accepted, Confirmed, LogError, LogService, PulledEntry, PushDevice, PushError,
+    push_run, Accepted, Confirmed, LogError, LogService, PulledEntry, PushDevice, PushError,
 };
-use crate::sync_rebase::{prepare_follow, prepare_rebase, PrepareError, PreparedRebase};
+use crate::sync_rebase::{prepare_follow_with, prepare_rebase_with, PrepareError, PreparedRebase};
+use crate::sync_receive::ReceiveError;
 use crate::DbWorker;
 
 /// Why the service did not give the last call a usable answer. Only [`CycleService::take_stop`]
@@ -262,12 +266,14 @@ impl<S: CycleService> Gated<'_, S> {
             }
             PushError::NoUsableBase => Stop::TooFarBehind,
             PushError::Unsupported => Stop::CannotSendYet,
+            PushError::ArtifactUnavailable => Stop::Waiting { retry_after: None },
             PushError::VersionMismatch => Stop::UpdateRequired,
             PushError::LostWrite { command_id, seq } => {
                 Stop::Halted(Evidence::LostWrite { command_id, seq })
             }
             PushError::Fork { command_id, seq } => Stop::Halted(Evidence::Fork { command_id, seq }),
             PushError::Vault
+            | PushError::Artifact
             | PushError::Unsealable
             | PushError::Counter(_)
             | PushError::Seal(_)
@@ -279,6 +285,11 @@ impl<S: CycleService> Gated<'_, S> {
     fn prepare_stop(&mut self, error: PrepareError) -> Stop {
         match error {
             PrepareError::Push(error) => self.push_stop(error),
+            PrepareError::Artifacts { seq, error } => match error {
+                ReceiveError::NotDeterminable(_) => Stop::Waiting { retry_after: None },
+                ReceiveError::Mismatch(_) => Stop::Halted(Evidence::RefusedEnvelope { seq }),
+                ReceiveError::Materialization(_) => Stop::LocalFault,
+            },
             PrepareError::Rebase(error) => rebase_stop(&error),
             PrepareError::Refused { seq, verdict } => match verdict {
                 Verdict::NotDeterminable(Wait::UpdateRequired) => Stop::UpdateRequired,
@@ -358,6 +369,65 @@ pub fn step<S: CycleService, W: RollbackWitness>(
     scratch: &Path,
     permit: &dyn Fn() -> bool,
 ) -> Result<Step, Stop> {
+    step_with(worker, service, None, device, witness, scratch, permit)
+}
+
+/// [`step`] with an artifact service, so that commands naming an import or an attachment are sent
+/// and taken in. Without one they are [`Stop::CannotSendYet`]. `permit` is asked before every call
+/// to it too.
+///
+/// What a pulled envelope names is materialized into the live vault (never a class-1 row) before
+/// the rebuild applies it.
+///
+/// # Errors
+/// The [`Stop`] that ended the cycle.
+pub fn step_with<S: CycleService, W: RollbackWitness>(
+    worker: &DbWorker,
+    service: &mut S,
+    artifacts: Option<&dyn ArtifactTransport>,
+    device: &PushDevice<'_>,
+    witness: &W,
+    scratch: &Path,
+    permit: &dyn Fn() -> bool,
+) -> Result<Step, Stop> {
+    let refused = Cell::new(false);
+    let asked = || {
+        let allowed = permit();
+        if !allowed {
+            refused.set(true);
+        }
+        allowed
+    };
+    let access = artifacts.map(|transport| ArtifactAccess {
+        transport,
+        permit: &asked,
+    });
+    let ended = cycle(
+        worker,
+        service,
+        access.as_ref(),
+        device,
+        witness,
+        scratch,
+        permit,
+    );
+    // A request to the artifact service that was not sent reads as unanswered.
+    if refused.get() {
+        Err(Stop::Off)
+    } else {
+        ended
+    }
+}
+
+fn cycle<S: CycleService, W: RollbackWitness>(
+    worker: &DbWorker,
+    service: &mut S,
+    artifacts: Option<&ArtifactAccess<'_>>,
+    device: &PushDevice<'_>,
+    witness: &W,
+    scratch: &Path,
+    permit: &dyn Fn() -> bool,
+) -> Result<Step, Stop> {
     if !permit() {
         return Err(Stop::Off);
     }
@@ -372,10 +442,10 @@ pub fn step<S: CycleService, W: RollbackWitness>(
     loop {
         let head = base_position(worker)?;
         if has_unsent(worker)? {
-            return match push_pending(worker, &mut log, device, witness) {
+            return match push_run(worker, &mut log, artifacts, device, witness) {
                 Ok(confirmed) => Ok(Step::Confirmed(confirmed)),
                 Err(PushError::Log(LogError::HeadMismatch { head_seq })) => {
-                    match prepare_rebase(worker, &mut log, device, scratch) {
+                    match prepare_rebase_with(worker, &mut log, artifacts, device, scratch) {
                         Ok(Some(prepared)) => Ok(Step::Swap(Box::new(prepared))),
                         Ok(None) => Err(Stop::Halted(Evidence::HeadWithoutEntries { head_seq })),
                         Err(error) => Err(log.prepare_stop(error)),
@@ -384,7 +454,7 @@ pub fn step<S: CycleService, W: RollbackWitness>(
                 Err(error) => Err(log.push_stop(error)),
             };
         }
-        match prepare_follow(worker, &mut log, device, scratch) {
+        match prepare_follow_with(worker, &mut log, artifacts, device, scratch) {
             Ok(Some(prepared)) => return Ok(Step::Swap(Box::new(prepared))),
             Ok(None) => return Ok(Step::Idle { head }),
             Err(PrepareError::UnsentCommands) => {}
