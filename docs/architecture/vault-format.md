@@ -3548,8 +3548,9 @@ voided), `already_present` (the transaction exists and no identity decided it) o
 `stale` (a claim that did not win). Only `new_transaction`, `merged` and `claim`
 qualify. A publication member belongs by foreign key to a unit of its vault,
 whose key epoch is at least 1; its tag is 32 bytes. An artifact member carries the
-16-byte `logical_id` and, once sealed, the 32-byte `sync_artifact_id`, which with
-the unit's key epoch is the primary key of its `sync_artifacts` receipt row.
+16-byte `logical_id` and, once sealed, the 32-byte `artifact_address`. The unit's
+key epoch and this address form the primary key (`key_epoch`, `sync_artifact_id`)
+of its `sync_artifacts` receipt row.
 
 **Recording.** Every writer of import data records each member in the transaction
 of its effect, also while Sync is off or unarmed: file, routed, connector and job

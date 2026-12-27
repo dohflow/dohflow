@@ -3145,10 +3145,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     },
     // Version 82 (personal-cfo-elciw; vault-format D.3). The device-local record of an import
     // that has not been shared: its inventory, its retirement and the publication intent. Every
-    // table starts empty, and an empty table is no evidence that nothing happened before. No
-    // foreign key: nothing here may depend on a deletable staging or source row or on an
-    // `op_seq`, and the rebase overlay drops and replaces rows one table at a time. The down
-    // refuses a row in any of the six.
+    // table starts empty, and an empty table is no evidence that nothing happened before. The
+    // only foreign key, from publication member to unit, is deferred so the overlay can replace
+    // one table at a time. Nothing depends on a deletable staging or source row or an `op_seq`.
+    // The down refuses a row in any of the six.
     Migration {
         version: 82,
         name: "private_import_history",
@@ -3361,10 +3361,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                  logical_id       BLOB
                      CHECK (logical_id IS NULL
                             OR (typeof(logical_id) = 'blob' AND length(logical_id) = 16)),
-                 sync_artifact_id BLOB
-                     CHECK (sync_artifact_id IS NULL
-                            OR (typeof(sync_artifact_id) = 'blob'
-                                AND length(sync_artifact_id) = 32)),
+                 artifact_address BLOB
+                     CHECK (artifact_address IS NULL
+                            OR (typeof(artifact_address) = 'blob'
+                                AND length(artifact_address) = 32)),
                  tag              BLOB
                      CHECK (tag IS NULL OR (typeof(tag) = 'blob' AND length(tag) = 32)),
                  container_sha256 BLOB
@@ -3386,7 +3386,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                      DEFERRABLE INITIALLY DEFERRED,
                  CHECK (command_id IS NOT NULL OR batch_id IS NOT NULL
                         OR logical_id IS NOT NULL),
-                 CHECK (sync_artifact_id IS NULL OR logical_id IS NOT NULL),
+                 CHECK (artifact_address IS NULL OR logical_id IS NOT NULL),
                  CHECK ((part_index IS NULL AND part_count IS NULL)
                         OR (part_index IS NOT NULL AND part_count IS NOT NULL
                             AND part_count >= 1 AND part_index >= 0 AND part_index < part_count))
@@ -6547,15 +6547,15 @@ mod tests {
         let logical = id16(0x0d);
         assert!(member("logical_id = zeroblob(32)").is_err());
         assert!(
-            member("sync_artifact_id = zeroblob(32)").is_err(),
+            member("artifact_address = zeroblob(32)").is_err(),
             "an address without the object it carries"
         );
         assert!(member(&format!(
-            "logical_id = {logical}, sync_artifact_id = zeroblob(16)"
+            "logical_id = {logical}, artifact_address = zeroblob(16)"
         ))
         .is_err());
         member(&format!(
-            "logical_id = {logical}, sync_artifact_id = zeroblob(32)"
+            "logical_id = {logical}, artifact_address = zeroblob(32)"
         ))
         .unwrap();
 
@@ -6577,7 +6577,7 @@ mod tests {
                    FROM sync_publication_members m
                    JOIN sync_publication_units u USING (vault_id, unit_id)
                    JOIN sync_artifacts a
-                     ON a.key_epoch = u.key_epoch AND a.sync_artifact_id = m.sync_artifact_id
+                     ON a.key_epoch = u.key_epoch AND a.sync_artifact_id = m.artifact_address
                     AND a.logical_id = m.logical_id",
             )
             .unwrap()
