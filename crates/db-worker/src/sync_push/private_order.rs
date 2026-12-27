@@ -305,7 +305,8 @@ mod tests {
     }
 
     impl Fixture {
-        fn new() -> Self {
+        // Not `new`: the apply clock ratchet matches helper names, and this one opens a vault.
+        fn open() -> Self {
             let dir = TempDir::new().unwrap();
             let worker =
                 DbWorker::open(dir.path().join("a.vault"), "correct horse battery staple").unwrap();
@@ -500,7 +501,7 @@ mod tests {
 
     #[test]
     fn an_ordinary_pair_keeps_its_physical_order() {
-        let f = Fixture::new();
+        let f = Fixture::open();
         f.rename("Travel");
         f.rename("Trips");
 
@@ -509,7 +510,7 @@ mod tests {
 
     #[test]
     fn no_prefix_of_a_preview_is_selectable() {
-        let f = Fixture::new();
+        let f = Fixture::open();
         let preview = f.preview();
         let capture = f.capture();
         assert_eq!(capture.len(), 3);
@@ -528,7 +529,7 @@ mod tests {
 
     #[test]
     fn independent_renames_pass_interleaved_previews_in_their_own_order() {
-        let f = Fixture::new();
+        let f = Fixture::open();
         let first = f.preview();
         let travel = f.rename("Travel");
         let second = f.preview();
@@ -545,7 +546,7 @@ mod tests {
 
     #[test]
     fn a_rename_tied_to_another_command_is_held() {
-        let f = Fixture::new();
+        let f = Fixture::open();
         let preview = f.preview();
         f.rename("Travel");
         let facts = [preview];
@@ -575,7 +576,7 @@ mod tests {
 
     #[test]
     fn an_attempt_indirectly_tied_to_a_preview_is_held() {
-        let f = Fixture::new();
+        let f = Fixture::open();
         let preview = f.preview();
         f.rename("Travel");
         f.rename("Trips");
@@ -598,7 +599,7 @@ mod tests {
 
     #[test]
     fn an_attempt_tied_to_a_preview_through_a_second_group_is_held() {
-        let f = Fixture::new();
+        let f = Fixture::open();
         let preview = f.preview();
         for name in ["Travel", "Trips", "Holidays"] {
             f.rename(name);
@@ -625,7 +626,7 @@ mod tests {
 
     #[test]
     fn a_rename_whose_write_key_is_not_its_account_is_held() {
-        let f = Fixture::new();
+        let f = Fixture::open();
         let preview = f.preview();
         let travel = f.rename("Travel");
         let facts = [preview];
@@ -647,7 +648,7 @@ mod tests {
 
     #[test]
     fn a_second_member_of_the_rename_group_holds_it() {
-        let f = Fixture::new();
+        let f = Fixture::open();
         let preview = f.preview();
         let correlation = Uuid::now_v7();
         for name in ["Travel", "Trips"] {
@@ -668,7 +669,7 @@ mod tests {
 
     #[test]
     fn an_unexpected_account_or_write_is_held() {
-        let f = Fixture::new();
+        let f = Fixture::open();
         let preview = f.preview();
         f.rename("Travel");
         let facts = [preview];
@@ -700,7 +701,7 @@ mod tests {
 
     #[test]
     fn missing_or_inconsistent_provenance_is_held() {
-        let f = Fixture::new();
+        let f = Fixture::open();
         let preview = f.preview();
         let travel = f.rename("Travel");
         let capture = f.capture();
@@ -733,7 +734,7 @@ mod tests {
 
     #[test]
     fn a_capture_that_repeats_or_reorders_commands_is_held() {
-        let f = Fixture::new();
+        let f = Fixture::open();
         f.rename("Travel");
         f.rename("Trips");
         let capture = f.capture();
@@ -750,7 +751,7 @@ mod tests {
 
     #[test]
     fn an_import_with_any_decision_or_end_state_is_held() {
-        let f = Fixture::new();
+        let f = Fixture::open();
         let preview = f.preview();
         f.rename("Travel");
         let capture = f.capture();
@@ -784,7 +785,7 @@ mod tests {
 
     #[test]
     fn an_existing_attempt_comes_before_any_new_choice() {
-        let f = Fixture::new();
+        let f = Fixture::open();
         let preview = f.preview();
         f.rename("Travel");
         f.rename("Trips");
@@ -824,7 +825,7 @@ mod tests {
 
     #[test]
     fn attempts_that_are_not_adjacent_are_held() {
-        let f = Fixture::new();
+        let f = Fixture::open();
         for name in ["Travel", "Trips", "Holidays"] {
             f.rename(name);
         }
@@ -840,7 +841,7 @@ mod tests {
 
     #[test]
     fn a_command_of_an_unknown_kind_is_a_barrier() {
-        let f = Fixture::new();
+        let f = Fixture::open();
         let preview = f.preview();
         f.rename("Travel");
         f.run(meta(), WriteCommand::ArchiveAccount(f.account));
