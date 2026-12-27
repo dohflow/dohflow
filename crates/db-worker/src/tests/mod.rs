@@ -5953,10 +5953,13 @@ fn apply_keys_every_committed_decision_and_migration_78_gives_the_replayed_state
     {
         let tx = historical.transaction().unwrap();
         tx.pragma_update(None, "defer_foreign_keys", true).unwrap();
+        // As in persist_transaction, insert headers last so the balance trigger
+        // checks each transaction with all its postings present.
         let tables = tx
             .prepare(
                 "SELECT name FROM sqlite_schema WHERE type='table'
-            AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations'",
+                 AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations'
+                 ORDER BY name = 'ledger_transactions', rowid",
             )
             .unwrap()
             .query_map([], |r| r.get::<_, String>(0))
