@@ -268,7 +268,8 @@ mod tests {
         SourceRecordId,
     };
     use core_money::Currency;
-    use rusqlite::types::Value;
+    use rusqlite::types::Value as Sql;
+    use sync_core::row_digest::{primary_key, Kind, Value};
     use tempfile::TempDir;
 
     use super::*;
@@ -370,7 +371,7 @@ mod tests {
             advice
         }
 
-        fn rows(&self) -> Vec<Vec<Value>> {
+        fn rows(&self) -> Vec<Vec<Sql>> {
             let conn = self.worker.read_connection().unwrap();
             let mut out = Vec::new();
             for table in [
@@ -387,7 +388,7 @@ mod tests {
                 let rows = stmt
                     .query_map([], |r| {
                         (0..columns)
-                            .map(|c| r.get::<_, Value>(c))
+                            .map(|c| r.get::<_, Sql>(c))
                             .collect::<rusqlite::Result<Vec<_>>>()
                     })
                     .unwrap();
@@ -449,6 +450,18 @@ mod tests {
             commands: commands.iter().copied().collect(),
             review: Review::NothingDecided,
         }
+    }
+
+    /// Rewrites both copies of a captured command's cause.
+    fn cause(command: &mut LocalCommand, cause: Uuid) {
+        command.meta.causation_id = Some(cause);
+        command.command.causation_id = Some(cause);
+    }
+
+    /// Rewrites both copies of a captured command's group.
+    fn join(command: &mut LocalCommand, group: Uuid) {
+        command.meta.correlation_id = group;
+        command.command.correlation_id = group;
     }
 
     fn approved() -> OutboxEntryState {
@@ -536,6 +549,78 @@ mod tests {
         outside[0].meta.causation_id = cause;
         outside[0].command.causation_id = cause;
         assert_eq!(f.advise(&outside, &facts), Advice::Hold(Reason::Dependency));
+    }
+
+    #[test]
+    fn an_attempt_indirectly_tied_to_a_preview_is_held() {
+        let f = Fixture::new();
+        let preview = f.preview();
+        f.rename("Travel");
+        f.rename("Trips");
+        let facts = [preview];
+        let mut capture = f.capture();
+        let create = capture[0].meta.command_id;
+        let travel = capture[3].meta.command_id;
+        cause(&mut capture[3], create);
+        cause(&mut capture[4], travel);
+
+        for state in [approved(), bound()] {
+            let mut attempted = capture.clone();
+            attempted[4].entry = state;
+            assert_eq!(
+                f.advise(&attempted, &facts),
+                Advice::Hold(Reason::PrivateAttempt)
+            );
+        }
+    }
+
+    #[test]
+    fn an_attempt_tied_to_a_preview_through_a_second_group_is_held() {
+        let f = Fixture::new();
+        let preview = f.preview();
+        for name in ["Travel", "Trips", "Holidays"] {
+            f.rename(name);
+        }
+        let facts = [preview];
+        let mut capture = f.capture();
+        // Holidays is caused by Trips, which shares Travel's group, which the preview caused.
+        let create = capture[0].meta.command_id;
+        let trips = capture[4].meta.command_id;
+        let group = capture[3].meta.correlation_id;
+        cause(&mut capture[3], create);
+        join(&mut capture[4], group);
+        cause(&mut capture[5], trips);
+
+        for state in [approved(), bound()] {
+            let mut attempted = capture.clone();
+            attempted[5].entry = state;
+            assert_eq!(
+                f.advise(&attempted, &facts),
+                Advice::Hold(Reason::PrivateAttempt)
+            );
+        }
+    }
+
+    #[test]
+    fn a_rename_whose_write_key_is_not_its_account_is_held() {
+        let f = Fixture::new();
+        let preview = f.preview();
+        let travel = f.rename("Travel");
+        let facts = [preview];
+        let capture = f.capture();
+        assert_eq!(f.advise(&capture, &facts), Advice::WouldSelect(travel));
+
+        let real = capture[3].command.write_set_keys[0].1.clone();
+        let other = Uuid::now_v7();
+        let other = primary_key(&[(Kind::Uuid, Value::Blob(other.as_bytes()))]).unwrap();
+        let truncated = real[..real.len() - 1].to_vec();
+        let mut extended = real.clone();
+        extended.push(0);
+        for key in [Vec::new(), other, truncated, extended] {
+            let mut wrong = capture.clone();
+            wrong[3].command.write_set_keys[0].1 = key;
+            assert_eq!(f.advise(&wrong, &facts), Advice::Hold(Reason::SharedEffect));
+        }
     }
 
     #[test]
