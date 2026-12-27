@@ -646,7 +646,7 @@ impl DbWorker {
             for (offset, answer) in answers.iter().enumerate() {
                 let index = page * STATUS_PAGE + offset;
                 let (id, hash, ..) = &recorded[index];
-                if answer.artifact_id != *id {
+                if answer.artifact_id != *id || answer.present != answer.receipt.is_some() {
                     return Err(ProduceError::Status);
                 }
                 if !answer.present {
@@ -654,6 +654,13 @@ impl DbWorker {
                     continue;
                 }
                 match &answer.receipt {
+                    Some(receipt)
+                        if receipt.vault_id != *key.vault_id()
+                            || receipt.key_epoch != key.key_epoch()
+                            || receipt.artifact_id != *id =>
+                    {
+                        return Err(ProduceError::Status)
+                    }
                     Some(receipt) if receipt.ciphertext_sha256 == *hash => {}
                     Some(_) => return Err(ProduceError::ServiceHoldsAnotherObject(*id)),
                     None => return Err(ProduceError::Status),

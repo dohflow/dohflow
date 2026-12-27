@@ -156,7 +156,7 @@ pub(crate) fn prepare_rebase_with<L: LogService>(
     scratch_path: &Path,
 ) -> Result<Option<PreparedRebase>, PrepareError> {
     let vault_id = worker.vault_id().map_err(PushError::from)?.into_bytes();
-    if *device.chain.vault_id() != vault_id || *device.epoch_key.vault_id() != vault_id {
+    if !device.matches_vault(vault_id) {
         return Err(PrepareError::OtherVault);
     }
     let local = worker.capture_preservation()?.local().to_vec();
@@ -272,7 +272,7 @@ pub(crate) fn prepare_follow_with<L: LogService>(
     scratch_path: &Path,
 ) -> Result<Option<PreparedRebase>, PrepareError> {
     let vault_id = worker.vault_id().map_err(PushError::from)?.into_bytes();
-    if *device.chain.vault_id() != vault_id || *device.epoch_key.vault_id() != vault_id {
+    if !device.matches_vault(vault_id) {
         return Err(PrepareError::OtherVault);
     }
     // The swap installs what is built here, and nothing below replays a command.

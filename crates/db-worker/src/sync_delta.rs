@@ -14,7 +14,7 @@ use sync_core::artifact_closure::{check_delta, BoundPlaintext, LogicalRef, Paylo
 use sync_core::artifact_transport::{ArtifactTransport, TransportError};
 use sync_core::envelope::{BoundArtifact, BoundManifest};
 use vault_crypto::sync_artifact::{open_artifact, SealedArtifact};
-use vault_crypto::sync_artifact_flow::{put_sealed, PublishError, Published};
+use vault_crypto::sync_artifact_flow::{fetch_container, put_sealed, PublishError, Published};
 use vault_crypto::sync_envelope::EpochKey;
 
 use crate::sync_artifacts::{self, ArtifactKind};
@@ -86,23 +86,32 @@ pub(crate) fn command_delta(
                 PayloadRef::Attachment(id) => LogicalRef::Attachment(*id),
                 PayloadRef::Record(record) => LogicalRef::Batch(batch_of(&conn, record)?),
             };
-            wanted.push((*reference, logical));
+            wanted.push(logical);
         }
         (live, held, wanted)
     };
 
     let mut bound: BTreeMap<[u8; 32], [u8; 32]> = BTreeMap::new();
-    let mut new_references = Vec::new();
-    let mut published = BTreeSet::new();
+    let mut included = BTreeSet::new();
     let mut sealed: Vec<(ArtifactId, [u8; 32], Vec<u8>)> = Vec::new();
-    for (reference, logical) in wanted {
-        let mut already = held.iter().filter(|e| e.logical == logical).peekable();
-        if already.peek().is_some() {
-            bound.extend(already.map(|e| (*e.id.as_bytes(), e.ciphertext_sha256)));
+    for logical in wanted {
+        if !included.insert(logical) {
             continue;
         }
-        new_references.push(reference);
-        if !published.insert(logical) {
+        let mut already = held.iter().filter(|e| e.logical == logical).peekable();
+        if already.peek().is_some() {
+            // Local source_records can grow after publication. Only the original
+            // hash-bound parts prove which records a receiver will actually see.
+            for entry in already {
+                if !(access.permit)() {
+                    return Err(PushError::ArtifactUnavailable);
+                }
+                let container =
+                    fetch_container(access.transport, key, &entry.id, &entry.ciphertext_sha256)
+                        .map_err(|_| PushError::ArtifactUnavailable)?;
+                sealed.push((entry.id, entry.ciphertext_sha256, container));
+                bound.insert(*entry.id.as_bytes(), entry.ciphertext_sha256);
+            }
             continue;
         }
         let mut put =
@@ -133,7 +142,7 @@ pub(crate) fn command_delta(
     }
 
     // C.4 "Push and producer rules" (3): stage 9 against this device's own artifacts.
-    if !new_references.is_empty() {
+    {
         let opened = sealed
             .iter()
             .map(|(id, hash, container)| {
@@ -149,7 +158,7 @@ pub(crate) fn command_delta(
                 ciphertext_sha256: *hash,
             })
             .collect();
-        check_delta(&new_references, &plaintexts, &live).map_err(|_| PushError::Artifact)?;
+        check_delta(&references, &plaintexts, &live).map_err(|_| PushError::Artifact)?;
     }
 
     BoundManifest::new(

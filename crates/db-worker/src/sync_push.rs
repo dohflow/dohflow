@@ -115,6 +115,18 @@ pub struct PushDevice<'a> {
     pub chain: &'a VerifiedState,
 }
 
+impl PushDevice<'_> {
+    /// Validate the independently supplied keys against this vault's chain before
+    /// using them for any service call. Historical epochs remain valid for replay.
+    pub(crate) fn matches_vault(&self, vault_id: [u8; 16]) -> bool {
+        *self.chain.vault_id() == vault_id
+            && *self.epoch_key.vault_id() == vault_id
+            && self.chain.epoch_key_commitment(self.epoch_key.key_epoch())
+                == Some(self.epoch_key.commitment())
+            && self.chain.tag_key_commitment() == Some(self.tag_secret.commitment())
+    }
+}
+
 impl core::fmt::Debug for PushDevice<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PushDevice").finish_non_exhaustive()
@@ -242,6 +254,11 @@ pub(crate) fn push_run<L: LogService, W: RollbackWitness>(
     let Some(oldest) = local.first() else {
         return Ok(Vec::new());
     };
+    // Publication, recovery and confirmation can all touch artifacts before
+    // (or without) seal_pending. Match the follow/rebase boundary here too.
+    if !device.matches_vault(worker.vault_id()?.into_bytes()) {
+        return Err(PushError::Unsealable);
+    }
     let base_seq = ready_base(worker)?;
 
     match &oldest.entry {
@@ -321,6 +338,17 @@ pub(crate) fn push_run<L: LogService, W: RollbackWitness>(
                 return Err(PushError::Unsupported);
             }
             same_recorded_versions(worker, &pending)?;
+            // Only new seals require a current signer. An exact retry can be
+            // acknowledged even after a cutover (C.4 replay lookup).
+            let epoch = device.epoch_key.key_epoch();
+            let signer = device
+                .chain
+                .authorized_member_in_epoch(&device.device_id, epoch);
+            if epoch != device.chain.key_epoch()
+                || signer.map(|member| member.fingerprint) != Some(device.keys.public().fingerprint)
+            {
+                return Err(PushError::Unsealable);
+            }
             // Every artifact of the run is published before the first counter is reserved.
             let deltas = pending
                 .iter()

@@ -29,6 +29,8 @@ const PDF: &[u8] = b"%PDF-1.4\nsynthetic receipt\n%%EOF\n";
 struct Uploads<'a> {
     store: &'a FakeService,
     puts: Cell<usize>,
+    reads: Cell<usize>,
+    foreign_receipt: bool,
     fail_at: Cell<Option<usize>>,
     /// The object is stored and only its receipt is lost.
     stored: bool,
@@ -39,6 +41,8 @@ impl<'a> Uploads<'a> {
         Self {
             store,
             puts: Cell::new(0),
+            reads: Cell::new(0),
+            foreign_receipt: false,
             fail_at: Cell::new(None),
             stored: false,
         }
@@ -78,6 +82,7 @@ impl ArtifactTransport for Uploads<'_> {
         key_epoch: u64,
         artifact_id: &ArtifactId,
     ) -> Result<Vec<u8>, TransportError> {
+        self.reads.set(self.reads.get() + 1);
         self.store.get(vault_id, key_epoch, artifact_id)
     }
 
@@ -87,7 +92,12 @@ impl ArtifactTransport for Uploads<'_> {
         key_epoch: u64,
         ids: &[ArtifactId],
     ) -> Result<Vec<ArtifactStatus>, TransportError> {
-        self.store.status(vault_id, key_epoch, ids)
+        self.reads.set(self.reads.get() + 1);
+        let mut answers = self.store.status(vault_id, key_epoch, ids)?;
+        if self.foreign_receipt {
+            answers[0].receipt.as_mut().unwrap().vault_id[0] ^= 1;
+        }
+        Ok(answers)
     }
 }
 
@@ -434,6 +444,151 @@ fn an_import_an_attachment_its_link_and_a_rename_arrive_and_stay_after_a_reopen(
 }
 
 #[test]
+fn another_vaults_device_key_or_chain_cannot_publish_even_the_first_object() {
+    let mut world = World::new();
+    let other = World::new();
+    assert_ne!(world.founder.vault_id(), other.founder.vault_id());
+    let attachment = import_attach_rename(&world);
+    let worker = &world.founder.worker;
+    let before = super::outbox(worker);
+    let counter = next_envelope_counter(worker);
+    let mappings = "SELECT * FROM sync_artifacts ORDER BY key_epoch, sync_artifact_id";
+    let saved = snapshot(worker, mappings);
+    let transport = Uploads::honest(&world.founder.artifacts);
+    let dir = tempfile::tempdir().unwrap();
+    for device in [
+        other.a.device(),
+        db_worker::sync_push::PushDevice {
+            chain: &other.a.chain,
+            ..world.a.device()
+        },
+        db_worker::sync_push::PushDevice {
+            epoch_key: &other.a.key,
+            ..world.a.device()
+        },
+        db_worker::sync_push::PushDevice {
+            keys: &other.a.keys,
+            ..world.a.device()
+        },
+        db_worker::sync_push::PushDevice {
+            tag_secret: &other.a.secret,
+            ..world.a.device()
+        },
+    ] {
+        let result = step_with(
+            worker,
+            &mut world.service,
+            Some(&transport),
+            &device,
+            &world.founder.witness,
+            &dir.path().join("wrong.scratch"),
+            &|| true,
+        );
+        assert_eq!(result.unwrap_err(), Stop::LocalFault);
+        assert_eq!(transport.puts.get(), 0);
+        assert_eq!(transport.reads.get(), 0);
+        assert!(world.service.calls.is_empty());
+        assert_eq!(snapshot(worker, mappings), saved);
+        assert_eq!(next_envelope_counter(worker), counter);
+        assert_eq!(super::outbox(worker), before);
+    }
+    send_all(&mut world);
+    let calls = world.service.calls.len();
+    let wrong_tag = db_worker::sync_push::PushDevice {
+        tag_secret: &other.b.secret,
+        ..world.b.device()
+    };
+    let result = step_with(
+        &world.worker,
+        &mut world.service,
+        Some(&world.founder.artifacts),
+        &wrong_tag,
+        &world.witness,
+        &dir.path().join("wrong-follow.scratch"),
+        &|| true,
+    );
+    assert_eq!(result.unwrap_err(), Stop::LocalFault);
+    assert_eq!(world.service.calls.len(), calls);
+    assert_nothing_taken_in(&world);
+    follow(&mut world);
+    assert_received(&world, attachment);
+}
+
+fn commit_row(founder: &Founder, batch: SourceBatchId, row: (u32, i64)) {
+    let staged = founder
+        .worker
+        .stage_parsed_batch(
+            batch.as_uuid(),
+            &parsed_rows(&[row]),
+            founder.account.as_uuid(),
+        )
+        .unwrap();
+    assert_eq!(staged.len(), 1);
+    let decision = founder
+        .worker
+        .commit_staged(meta(), StagedTransactionId::from_uuid(staged[0]), false)
+        .unwrap();
+    assert!(matches!(decision, StagedDecision::Committed(_)));
+}
+
+#[test]
+fn appending_a_record_to_a_live_batch_cannot_send_it_or_the_command_behind_it() {
+    let mut world = World::new();
+    let (batch, _) = upload(&world.founder.worker, &[(1, -450)]);
+    commit_row(&world.founder, batch, (1, -450));
+    assert!(!send_all(&mut world).is_empty());
+    commit_row(&world.founder, batch, (2, -900));
+    super::rename(&world.founder.worker, world.founder.account, "Later");
+    let worker = &world.founder.worker;
+    assert_eq!(count(worker, "source_records"), 2);
+    let before = super::outbox(worker);
+    assert!(before.len() >= 2);
+    let counter = next_envelope_counter(worker);
+    let pushes = world.service.pushed.len();
+    let puts = world.founder.artifacts.put_epochs.borrow().len();
+    for _ in 0..2 {
+        assert_eq!(send(&mut world, None).0.unwrap_err(), Stop::LocalFault);
+        assert_eq!(world.service.pushed.len(), pushes);
+        assert_eq!(world.founder.artifacts.put_epochs.borrow().len(), puts);
+        assert_eq!(next_envelope_counter(&world.founder.worker), counter);
+        assert_eq!(super::outbox(&world.founder.worker), before);
+        assert_eq!(count(&world.founder.worker, "source_provenance_links"), 2);
+    }
+}
+
+#[test]
+fn a_later_commit_can_reference_a_record_in_the_original_parts_only_after_verification() {
+    let mut world = World::new();
+    let (batch, _) = upload(&world.founder.worker, &[(1, -450), (2, -900)]);
+    commit_row(&world.founder, batch, (1, -450));
+    let named = send_all(&mut world);
+    assert!(!named.is_empty());
+    commit_row(&world.founder, batch, (2, -900));
+    let before = super::outbox(&world.founder.worker);
+    let counter = next_envelope_counter(&world.founder.worker);
+    let pushes = world.service.pushed.len();
+    let vault = world.founder.vault_id();
+    let bytes = world.founder.artifacts.get(&vault, 1, &named[0]).unwrap();
+    world.founder.artifacts.corrupt_in(vault, 1, &named[0]);
+    assert_eq!(
+        send(&mut world, None).0.unwrap_err(),
+        Stop::Waiting { retry_after: None }
+    );
+    assert_eq!(world.service.pushed.len(), pushes);
+    assert_eq!(super::outbox(&world.founder.worker), before);
+    assert_eq!(next_envelope_counter(&world.founder.worker), counter);
+    world.founder.artifacts.serve_in(vault, 1, &named[0], bytes);
+    assert_eq!(send_all(&mut world), named);
+    follow(&mut world);
+    let links = "SELECT entity_id, source_record_id FROM source_provenance_links ORDER BY 1,2";
+    assert_eq!(count(&world.worker, "source_provenance_links"), 2);
+    assert_eq!(
+        snapshot(&world.worker, links),
+        snapshot(&world.founder.worker, links)
+    );
+}
+
+#[test]
 fn a_dropped_receipt_or_an_interrupted_upload_sends_nothing_and_the_retry_sends_all_in_order() {
     for (at, stored) in [(1, true), (1, false), (3, true), (3, false)] {
         let mut world = World::new();
@@ -610,6 +765,25 @@ fn a_lost_push_reply_resends_the_same_bytes_and_restores_a_missing_object_first(
     assert_eq!(world.service.pushed.len(), 1);
     assert_eq!(super::outbox(&world.founder.worker), saved);
     assert_eq!(store.put_epochs.borrow().len(), puts);
+    // A matching hash in a receipt for a different vault isn't proof of presence.
+    let foreign = Uploads {
+        foreign_receipt: true,
+        ..Uploads::honest(store)
+    };
+    let refused = step_with(
+        &world.founder.worker,
+        &mut world.service,
+        Some(&foreign),
+        &world.a.device(),
+        &world.founder.witness,
+        &dir.path().join("a.scratch"),
+        &|| true,
+    );
+    assert_eq!(refused.unwrap_err(), Stop::Waiting { retry_after: None });
+    assert!(foreign.reads.get() > 0);
+    assert_eq!(foreign.puts.get(), 0);
+    assert_eq!(world.service.pushed.len(), 1);
+    assert_eq!(super::outbox(&world.founder.worker), saved);
     let (result, resent) = send(&mut world, None);
     assert_eq!(resent, named);
     assert_eq!(world.founder.artifacts.put_epochs.borrow().len(), puts + 1);
