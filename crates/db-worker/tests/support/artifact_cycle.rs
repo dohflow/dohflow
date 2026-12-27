@@ -1240,6 +1240,38 @@ fn direct_parser_runs_survive_two_swaps_without_a_review_or_consumer() {
     }
 }
 
+// The peer's empty-delta update of an inherited parent is an internal fixture, as above.
+#[test]
+fn following_a_peer_workflow_update_keeps_it_and_the_direct_run() {
+    let mut world = World::new();
+    let batch = parent(&mut world, true);
+    direct_run(&world.worker, batch, false);
+    let runs = snapshot(&world.worker, RUNS);
+    world
+        .founder
+        .worker
+        .dispatch(
+            meta(),
+            WriteCommand::UpdateBatchState {
+                batch_id: batch,
+                status: "failed".into(),
+                staged_count: 0,
+                committed_count: 0,
+                skipped_count: 0,
+            },
+        )
+        .unwrap();
+    assert!(send_all(&mut world).is_empty());
+    follow(&mut world);
+    world = world.reopen();
+    assert_eq!(snapshot(&world.worker, RUNS), runs);
+    let parents = "SELECT * FROM source_batches ORDER BY id";
+    assert_eq!(
+        snapshot(&world.worker, parents),
+        snapshot(&world.founder.worker, parents)
+    );
+}
+
 #[test]
 fn split_review_replays_only_in_the_working_copy_and_reuses_the_whole_part() {
     for inherited in [false, true] {
