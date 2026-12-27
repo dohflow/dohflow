@@ -1129,6 +1129,28 @@ fn race(world: &mut World, name: &str, inherited: bool) {
     assert!(states(&world.worker).iter().map(|s| s.0).eq(before));
 }
 
+fn confirm_import(world: &mut World) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = Referencing {
+        cycle: &mut world.service,
+        worker: &world.worker,
+        store: &world.founder.artifacts,
+        named: Vec::new(),
+    };
+    let result = step_with(
+        &world.worker,
+        &mut service,
+        Some(&world.founder.artifacts),
+        &world.b.device(),
+        &world.witness,
+        &dir.path().join("confirm.scratch"),
+        &|| true,
+    );
+    assert!(matches!(&result, Ok(Step::Confirmed(_))), "{result:?}");
+    assert!(!service.named.is_empty());
+    assert!(states(&world.worker).is_empty());
+}
+
 fn founder_follows(world: &mut World) {
     let dir = tempfile::tempdir().unwrap();
     let a = &mut world.founder;
@@ -1149,8 +1171,16 @@ fn founder_follows(world: &mut World) {
     std::fs::create_dir_all(base.parent().unwrap()).unwrap();
     std::fs::copy(&p.inputs.scratch_path, &file).unwrap();
     std::fs::copy(&p.inputs.new_base_path, base).unwrap();
+    if let Ok(blobs) = std::fs::read_dir(a.worker.blobs_dir()) {
+        let kept = dir.path().join("blobs");
+        std::fs::create_dir_all(&kept).unwrap();
+        for blob in blobs {
+            let blob = blob.unwrap();
+            std::fs::copy(blob.path(), kept.join(blob.file_name())).unwrap();
+        }
+    }
     a.worker = DbWorker::open_with_raw_key(&file, super::copy_dek(&a.dek)).unwrap();
-    a.dir = dir;
+    a._dir = dir;
     assert_eq!(count(&a.worker, "staged_transactions"), 0);
     for sql in [RUNS, RECORDS, LINKS, PARTS] {
         assert_eq!(snapshot(&a.worker, sql), snapshot(&world.worker, sql));
@@ -1201,7 +1231,7 @@ fn direct_parser_runs_survive_two_swaps_without_a_review_or_consumer() {
                 let staged = stage_pair(&world, batch);
                 decide(&world, staged[0]);
                 finish_batch(&world.worker, batch);
-                assert!(matches!(receive(&mut world), Ok(Step::Confirmed(_))));
+                confirm_import(&mut world);
                 founder_follows(&mut world);
                 assert_eq!(snapshot(&world.founder.worker, RUNS), runs);
                 assert_eq!(snapshot(&world.worker, PARTS).len(), 1);
@@ -1251,7 +1281,7 @@ fn split_review(inherited: bool, pending: bool) {
         [RUNS, RECORDS, STAGING, LINKS].map(|sql| snapshot(&world.worker, sql)),
         expected
     );
-    assert!(matches!(receive(&mut world), Ok(Step::Confirmed(_))));
+    confirm_import(&mut world);
     let parts = snapshot(&world.worker, PARTS);
     assert_eq!(parts.len(), 1);
     founder_follows(&mut world);
@@ -1264,7 +1294,7 @@ fn split_review(inherited: bool, pending: bool) {
         expected
     );
     decide(&world, staged[1]);
-    assert!(matches!(receive(&mut world), Ok(Step::Confirmed(_))));
+    confirm_import(&mut world);
     founder_follows(&mut world);
     assert_eq!(snapshot(&world.worker, PARTS), parts);
     assert_eq!(snapshot(&world.worker, LINKS).len(), 2);
@@ -1275,11 +1305,17 @@ fn split_review(inherited: bool, pending: bool) {
 
 #[test]
 fn changing_only_a_run_or_staging_before_freeze_invalidates_the_copy() {
-    for staging in [false, true] {
+    for (sql, runs) in [
+        ("UPDATE staged_transactions SET description='new'",1),
+        ("UPDATE parser_runs SET limit_hit='timeout'",1),
+        ("DELETE FROM parser_runs",0),
+        ("INSERT INTO parser_runs SELECT randomblob(16),source_batch_id,parser_name,
+            parser_version,bytes_in,records_out,status,limit_hit,started_at,finished_at FROM parser_runs",2),
+    ] {
         let mut world = World::new();
         let batch = parent(&mut world, false);
         direct_run(&world.worker, batch, false);
-        if staging {
+        if sql.contains("staged_transactions") {
             stage_pair(&world, batch);
         }
         world.founder_pushes(&["Remote"]);
@@ -1287,14 +1323,40 @@ fn changing_only_a_run_or_staging_before_freeze_invalidates_the_copy() {
             panic!("no swap")
         };
         let outbox = super::outbox(&world.worker);
-        world.tamper(if staging {
-            "UPDATE staged_transactions SET description='new'"
-        } else {
-            "UPDATE parser_runs SET limit_hit='timeout'"
-        });
+        world.tamper(sql);
         assert!(world.worker.begin_swap(&p.captured).is_err());
         assert_eq!(super::outbox(&world.worker), outbox);
-        assert_eq!(count(&world.worker, "parser_runs"), 1);
+        assert_eq!(count(&world.worker, "parser_runs"), runs);
+    }
+}
+
+#[test]
+fn abandoning_a_prepared_import_before_the_journal_keeps_the_old_pair() {
+    for freeze in [false, true] {
+        let mut world = World::new();
+        let batch = parent(&mut world, false);
+        direct_run(&world.worker, batch, false);
+        let rows = stage_pair(&world, batch);
+        decide(&world, rows[0]);
+        finish_batch(&world.worker, batch);
+        let old = super::base_row(&world.worker);
+        let expected = [RUNS, RECORDS, STAGING, LINKS].map(|sql| snapshot(&world.worker, sql));
+        world.founder_pushes(&["Remote"]);
+        let Ok(Step::Swap(p)) = receive(&mut world) else {
+            panic!("no prepared import")
+        };
+        let pending = super::outbox(&world.worker);
+        if freeze {
+            world.worker.begin_swap(&p.captured).unwrap();
+        }
+        drop(p);
+        world = world.reopen();
+        assert_eq!(super::base_row(&world.worker), old);
+        assert_eq!(super::outbox(&world.worker), pending);
+        assert_eq!(
+            [RUNS, RECORDS, STAGING, LINKS].map(|sql| snapshot(&world.worker, sql)),
+            expected
+        );
     }
 }
 

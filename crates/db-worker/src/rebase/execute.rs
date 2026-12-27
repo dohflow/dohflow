@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::sync::Arc;
 
+use super::sources::{self, TrialSources};
 use chrono::Utc;
 use rusqlite::params;
 use sync_core::envelope::{EnvelopePlaintext, IdempotencyKey, ImmutableMeta};
@@ -168,7 +169,7 @@ impl Scratch<'_> {
         let outbox: Vec<OutboxCommand> = local.iter().map(|c| c.command.clone()).collect();
         let mut invalid: BTreeSet<Uuid> = BTreeSet::new();
         let result = self.run_trials(local, &outbox, &post_pull, &mut invalid, batches);
-        let (trial_path, trial, executed) = match result {
+        let (trial_path, trial, executed, sources) = match result {
             Ok(done) => done,
             Err(error) => {
                 fs::remove_file(&post_pull).ok();
@@ -200,6 +201,7 @@ impl Scratch<'_> {
         // The trial becomes the scratch vault; the pre-trial copy is no longer needed.
         let old_path = std::mem::replace(&mut self.path, trial_path);
         drop(std::mem::replace(&mut self.worker, trial));
+        self.trial_sources = sources;
         fs::remove_file(&old_path).ok();
         self.rebased = true;
         Ok(executed)
@@ -212,7 +214,7 @@ impl Scratch<'_> {
         post_pull: &std::path::Path,
         invalid: &mut BTreeSet<Uuid>,
         batches: &BTreeMap<Uuid, Arc<SourceBatch>>,
-    ) -> Result<(std::path::PathBuf, DbWorker, Executed), RebaseError> {
+    ) -> Result<(std::path::PathBuf, DbWorker, Executed, TrialSources), RebaseError> {
         let mut attempt = 0_u32;
         loop {
             attempt += 1;
@@ -222,7 +224,7 @@ impl Scratch<'_> {
             copy_file_synced(post_pull, &trial_path)?;
             let trial = self.live.open_scratch(&trial_path)?;
             match self.replay_planned(&trial, local, &planned, batches) {
-                Ok(replayed) => {
+                Ok((replayed, sources)) => {
                     queue_planned(&trial, local, &planned, self.base_seq, self.head_seq)?;
                     rebuild_class_2(&trial)?;
                     return Ok((
@@ -232,6 +234,7 @@ impl Scratch<'_> {
                             plan: planned,
                             replayed,
                         },
+                        sources,
                     ));
                 }
                 Err(Refused::Command(command_id)) => {
@@ -256,9 +259,13 @@ impl Scratch<'_> {
         local: &[LocalCommand],
         planned: &Plan,
         batches: &BTreeMap<Uuid, Arc<SourceBatch>>,
-    ) -> Result<Vec<Replayed>, Refused> {
+    ) -> Result<(Vec<Replayed>, TrialSources), Refused> {
         let mut replayed = Vec::new();
-        let mut carried = BTreeSet::new();
+        let mut sources = TrialSources::default();
+        let reserved = local
+            .iter()
+            .filter_map(|c| sources::writer(&c.cmd))
+            .collect();
         for entry in &planned.commands {
             if entry.disposition != Disposition::Replay {
                 continue;
@@ -274,9 +281,9 @@ impl Scratch<'_> {
             // Never seed the post-pull image or a queued-only group. A new
             // trial starts from scratch and must prove equality again.
             if let Some(batch) = batches.get(&command.meta.command_id) {
-                if carried.insert(batch.batch.id) {
-                    carry_replay_batch(trial, batch).map_err(Refused::Abort)?;
-                }
+                sources
+                    .carry(trial, command, batch, &reserved)
+                    .map_err(Refused::Abort)?;
             }
             let step = StepContext {
                 applied_base_seq: Some(self.head_seq),
@@ -290,6 +297,22 @@ impl Scratch<'_> {
                             command_id: command.meta.command_id,
                         }));
                     };
+                    let id = command.meta.command_id;
+                    sources.replayed.insert(id);
+                    if let Some(key) = sources::writer(&command.cmd) {
+                        sources::check_attach(trial, &command.meta, &command.cmd)
+                            .map_err(Refused::Abort)?;
+                        if self.base_sources.contains(&key)
+                            || self.accepted_sources.contains_key(&key)
+                            || self
+                                .pulled_commands
+                                .iter()
+                                .any(|p| sources::writer(&p.cmd) == Some(key))
+                            || sources.writers.insert(key, id).is_some()
+                        {
+                            return Err(Refused::Abort(RebaseError::LiveMovedOn));
+                        }
+                    }
                     replayed.push(Replayed {
                         command_id: command.meta.command_id,
                         old_op_seq: command.old_op_seq,
@@ -302,23 +325,8 @@ impl Scratch<'_> {
                 Err(other) => return Err(Refused::Abort(other)),
             }
         }
-        Ok(replayed)
+        Ok((replayed, sources))
     }
-}
-
-fn carry_replay_batch(trial: &DbWorker, batch: &SourceBatch) -> Result<(), RebaseError> {
-    let guard = trial.lock();
-    let tx = guard.conn.unchecked_transaction()?;
-    // Do not recreate a batch whose creation was queued or refused.
-    if crate::sync_materialize::load_batch(&tx, &batch.batch.id)
-        .map_err(|_| RebaseError::LiveMovedOn)?
-        .is_none()
-    {
-        return Err(RebaseError::LiveMovedOn);
-    }
-    crate::sync_materialize::write_rows(&tx, batch).map_err(|_| RebaseError::LiveMovedOn)?;
-    tx.commit()?;
-    Ok(())
 }
 
 /// Why a trial stopped: the new base refused a command (the plan moves), or the rebase cannot go on.

@@ -161,8 +161,8 @@ pub(crate) fn prepare_rebase_with<L: LogService>(
     if !device.matches_vault(vault_id) {
         return Err(PrepareError::OtherVault);
     }
-    let local = worker.capture_preservation()?.local().to_vec();
-    let local = local.as_slice();
+    let before = worker.capture_preservation()?;
+    let local = before.local();
     if local.is_empty() {
         return Ok(None);
     }
@@ -209,6 +209,12 @@ pub(crate) fn prepare_rebase_with<L: LogService>(
         });
     }
     let reconciliation = reconcile(&pulled, local, &evidence)?;
+    let unsettled = reconciliation.unsettled(local);
+    let batches = if artifacts.is_some() {
+        replay_batches(worker, device, &unsettled, &before)?
+    } else {
+        BTreeMap::new()
+    };
     let envelopes: Vec<PulledEnvelope<'_>> = pulled.iter().map(|entry| entry.envelope).collect();
 
     let base = i64::try_from(base_seq).map_err(|_| PushError::NoUsableBase)?;
@@ -223,24 +229,22 @@ pub(crate) fn prepare_rebase_with<L: LogService>(
         &reconciliation,
         &own,
     )?;
-    let unsettled = reconciliation.unsettled(local);
-    let executed = if artifacts.is_some() {
-        let batches = replay_batches(worker, device, &unsettled)?;
-        scratch.rebase_local_with(&unsettled, &batches)?
-    } else {
-        scratch.rebase_local(&unsettled)?
-    };
+    let executed = scratch.rebase_local_with(&unsettled, &batches)?;
     // Taken now: receiving the tail's artifacts wrote class-3 rows to the live vault, which the
     // overlay carries and the swap compares.
     let captured = worker.capture_preservation()?;
-    if !captured
-        .local()
-        .iter()
-        .map(|command| command.meta.command_id)
-        .eq(local.iter().map(|command| command.meta.command_id))
-    {
-        return Err(RebaseError::LiveMovedOn.into());
-    }
+    scratch.check_arrivals(
+        &before,
+        &captured,
+        device.epoch_key.key_epoch(),
+        opened.iter().flat_map(|o| {
+            o.plaintext
+                .delta_manifest
+                .entries()
+                .iter()
+                .map(|e| (e.id, e.ciphertext_sha256))
+        }),
+    )?;
     scratch.overlay_class3(&captured)?;
     scratch.apply_pulled_class3_effects()?;
     let inputs = scratch.into_swap()?;
@@ -285,7 +289,8 @@ pub(crate) fn prepare_follow_with<L: LogService>(
         return Err(PrepareError::OtherVault);
     }
     // The swap installs what is built here, and nothing below replays a command.
-    if !worker.capture_preservation()?.local().is_empty() {
+    let before = worker.capture_preservation()?;
+    if !before.local().is_empty() {
         return Err(PrepareError::UnsentCommands);
     }
     let base_seq = ready_base(worker)?;
@@ -340,6 +345,18 @@ pub(crate) fn prepare_follow_with<L: LogService>(
     if !captured.local().is_empty() {
         return Err(PrepareError::UnsentCommands);
     }
+    scratch.check_arrivals(
+        &before,
+        &captured,
+        device.epoch_key.key_epoch(),
+        opened.iter().flat_map(|o| {
+            o.plaintext
+                .delta_manifest
+                .entries()
+                .iter()
+                .map(|e| (e.id, e.ciphertext_sha256))
+        }),
+    )?;
     scratch.overlay_class3(&captured)?;
     scratch.apply_pulled_class3_effects()?;
     let inputs = scratch.into_swap()?;
@@ -358,18 +375,13 @@ fn replay_batches(
     worker: &DbWorker,
     device: &PushDevice<'_>,
     local: &[LocalCommand],
+    before: &Preservation,
 ) -> Result<BTreeMap<Uuid, Arc<SourceBatch>>, PushError> {
     let mut by_command = BTreeMap::new();
     let mut batches = BTreeMap::new();
     let conn = worker.read_connection()?;
     let tx = conn.unchecked_transaction().map_err(DbError::from)?;
-    let attached: BTreeSet<_> = local
-        .iter()
-        .filter_map(|c| match &c.cmd {
-            crate::WriteCommand::AttachSourceRecord { id, .. } => Some(*id.as_uuid().as_bytes()),
-            _ => None,
-        })
-        .collect();
+    before.check_snapshot(&tx).map_err(|_| PushError::Vault)?;
     for command in local {
         for reference in closure_references(&command.cmd) {
             let PayloadRef::Record(record) = reference else {
@@ -399,7 +411,7 @@ fn replay_batches(
             };
             let batch = match batches.entry(id) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
-                    let mut batch = if ids.is_empty() {
+                    let batch = if ids.is_empty() {
                         // Behind an Approved prefix a Pending import may never
                         // have been sealed. Validate the local snapshot without
                         // publishing it; the next push still requires stage 9.
@@ -411,8 +423,6 @@ fn replay_batches(
                         crate::sync_produce::verified_batch(&tx, epoch, &id, &ids)
                             .map_err(|_| PushError::Artifact)?
                     };
-                    // Let each explicit attach replay in its original order.
-                    batch.records.retain(|r| !attached.contains(&r.id));
                     slot.insert((ids.clone(), Arc::new(batch)))
                 }
                 std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
@@ -465,7 +475,6 @@ fn apply_tail(
     let mut remap = reconciliation.remap();
     remap.extend(own.iter().map(|(&id, &op_seq)| (id, op_seq)));
     let epoch = device.epoch_key.key_epoch();
-    let mut new_batches = BTreeSet::new();
     for (envelope, one) in envelopes.iter().zip(opened) {
         let live = {
             let conn = scratch
@@ -485,6 +494,7 @@ fn apply_tail(
                 delta,
                 &one.references,
                 &live,
+                &scratch.base_sources,
             )
             .map_err(|error| PrepareError::Artifacts {
                 seq: one.seq,
@@ -500,20 +510,26 @@ fn apply_tail(
             for entry in &entries {
                 if let LogicalRef::Batch(batch) = entry.logical {
                     batches.insert(batch);
-                    if live.get(&entry.logical).is_none() {
-                        new_batches.insert(batch);
-                    }
                 }
             }
-            let records: Vec<[u8; 16]> = one
-                .references
-                .iter()
-                .filter_map(|reference| match reference {
-                    PayloadRef::Record(record) => Some(*record),
-                    PayloadRef::Attachment(_) => None,
-                })
-                .collect();
-            scratch.carry_received(&batches, Some(&records))?;
+            for id in batches {
+                let ids: Vec<_> = entries
+                    .iter()
+                    .filter(|e| e.logical == LogicalRef::Batch(id))
+                    .map(|e| *e.id.as_bytes())
+                    .collect();
+                let conn = worker.read_connection().map_err(PushError::from)?;
+                let tx = conn
+                    .unchecked_transaction()
+                    .map_err(DbError::from)
+                    .map_err(PushError::from)?;
+                let batch = crate::sync_produce::verified_batch(&tx, epoch, &id, &ids)
+                    .map_err(|_| PushError::Artifact)?;
+                scratch.carry_received(
+                    &batch,
+                    remap.contains_key(&Uuid::from_bytes(one.header.object_id)),
+                )?;
+            }
             if entries
                 .iter()
                 .any(|entry| matches!(entry.logical, LogicalRef::Attachment(_)))
@@ -524,7 +540,6 @@ fn apply_tail(
         scratch.apply_pulled_remapping(std::slice::from_ref(envelope), &remap)?;
         add_to_live_closure(scratch.worker(), epoch, &entries)?;
     }
-    scratch.carry_received(&new_batches, None)?;
     scratch.apply_reconciled_with_own(&[], reconciliation, own)?;
     Ok(())
 }

@@ -260,7 +260,11 @@ pub(crate) fn verified_batch(
 ) -> Result<SourceBatch, ProduceError> {
     let batch = local_batch(conn, batch_id)?;
     let parts = batch.split()?;
-    if parts.len() != ids.len() {
+    let held = sync_artifacts::lookup_logical(conn, epoch, false, batch_id)?;
+    if parts.len() != ids.len()
+        || held.len() != ids.len()
+        || held.windows(2).any(|pair| pair[0].origin != pair[1].origin)
+    {
         return Err(ProduceError::BadMetadata);
     }
     let mut seen = std::collections::BTreeSet::new();

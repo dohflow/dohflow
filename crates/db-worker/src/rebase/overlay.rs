@@ -46,8 +46,10 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use super::execute::read_local_commands_on;
+use super::sources;
 use super::{LocalCommand, RebaseError, Scratch};
 use crate::base_image::SECRET_BEARING_TABLES;
+use crate::sync_materialize::SourceKey;
 use crate::{DbError, DbWorker, WorkerState};
 
 /// What a missing reference does to a row.
@@ -264,19 +266,11 @@ const OVERLAID: &[Spec] = &[
     },
 ];
 
-/// The class-1b rows of an import still in progress (bxsbz.6 AC5): its batch, the batch's records and
-/// parser runs. An import is in progress while a staged row of it is `staged` or `flagged`, or it has
-/// staged accounts or balances; its already-decided rows travel with it, as one local unit. They are carried only under the
-/// rules of `carry_sources`.
+/// Full preservation inventory, not an insert list. A direct parser run
+/// can precede all staging, and even a decided row needs its record.
 const SRC_BATCHES: Spec = Spec {
     table: "source_batches",
-    filter: Some(
-        "id IN (SELECT source_batch_id FROM staged_accounts
-                       UNION SELECT source_batch_id FROM source_records
-                              WHERE id IN (SELECT source_record_id FROM staged_transactions
-                                            WHERE commit_status IN ('staged', 'flagged')
-                                            UNION SELECT source_record_id FROM staged_balances))",
-    ),
+    filter: None,
     kind: Kind::Keyed,
     refs: &[Ref {
         column: "connector_connection_id",
@@ -287,13 +281,7 @@ const SRC_BATCHES: Spec = Spec {
 };
 const SRC_RECORDS: Spec = Spec {
     table: "source_records",
-    filter: Some(
-        "source_batch_id IN (SELECT source_batch_id FROM staged_accounts
-                       UNION SELECT source_batch_id FROM source_records
-                              WHERE id IN (SELECT source_record_id FROM staged_transactions
-                                            WHERE commit_status IN ('staged', 'flagged')
-                                            UNION SELECT source_record_id FROM staged_balances))",
-    ),
+    filter: None,
     kind: Kind::Keyed,
     refs: &[Ref {
         column: "source_batch_id",
@@ -304,13 +292,7 @@ const SRC_RECORDS: Spec = Spec {
 };
 const SRC_RUNS: Spec = Spec {
     table: "parser_runs",
-    filter: Some(
-        "source_batch_id IN (SELECT source_batch_id FROM staged_accounts
-                       UNION SELECT source_batch_id FROM source_records
-                              WHERE id IN (SELECT source_record_id FROM staged_transactions
-                                            WHERE commit_status IN ('staged', 'flagged')
-                                            UNION SELECT source_record_id FROM staged_balances))",
-    ),
+    filter: None,
     kind: Kind::Keyed,
     refs: &[Ref {
         column: "source_batch_id",
@@ -604,8 +586,10 @@ pub struct Preservation {
     /// The void ledger and the applied cursor, which the overlay carries by their own rules.
     voids: TableImage,
     position: TableImage,
-    /// The in-flight import's batch, records and parser runs, in that order.
+    /// All batches, records and parser runs, in that order.
     sources: Vec<TableImage>,
+    required: BTreeSet<[u8; 16]>,
+    inputs: Vec<TableImage>,
     digest: [u8; 32],
 }
 
@@ -688,6 +672,40 @@ pub(super) fn capture_in(conn: &Connection) -> Result<Preservation, RebaseError>
             .into_iter()
             .map(|spec| read_table(&tx, spec))
             .collect::<Result<Vec<_>, _>>()?;
+        let mut stmt = tx.prepare(
+            "SELECT source_batch_id FROM parser_runs
+             UNION SELECT source_batch_id FROM staged_accounts
+             UNION SELECT source_batch_id FROM source_records WHERE id IN
+               (SELECT source_record_id FROM staged_transactions
+                UNION SELECT source_record_id FROM staged_balances)",
+        )?;
+        let required = stmt
+            .query_map([], |r| {
+                r.get::<_, uuid::Uuid>(0).map(uuid::Uuid::into_bytes)
+            })?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+        let inputs = [
+            ("sync_outbox", None),
+            ("sync_live_closure", None),
+            (
+                "operation_log",
+                Some("command_id IN (SELECT command_id FROM sync_outbox)"),
+            ),
+        ]
+        .into_iter()
+        .map(|(table, filter)| {
+            read_table(
+                &tx,
+                &Spec {
+                    table,
+                    filter,
+                    kind: Kind::Keyed,
+                    refs: &[],
+                },
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
         drop(tx);
         let mut hasher = Sha256::new();
         for command in &local {
@@ -697,6 +715,7 @@ pub(super) fn capture_in(conn: &Connection) -> Result<Preservation, RebaseError>
             .iter()
             .chain([&audit, &memos, &migrations, &voids, &position])
             .chain(&sources)
+            .chain(&inputs)
         {
             hasher.update(table.table.as_bytes());
             for row in &table.rows {
@@ -717,6 +736,8 @@ pub(super) fn capture_in(conn: &Connection) -> Result<Preservation, RebaseError>
             voids,
             position,
             sources,
+            required,
+            inputs,
             digest: hasher.finalize().into(),
         })
     }
@@ -734,34 +755,26 @@ pub(super) fn inherited_keys(worker: &DbWorker) -> Result<Inherited, RebaseError
     Ok(out)
 }
 
-/// The ids of every source batch and source record the base image carries: a row of an in-flight
-/// import is carried only if the base does not already have it.
-pub(super) fn base_source_ids(worker: &DbWorker) -> Result<BTreeSet<Vec<u8>>, RebaseError> {
-    let guard = worker.lock();
-    let mut stmt = guard
-        .conn
-        .prepare("SELECT id FROM source_batches UNION ALL SELECT id FROM source_records")?;
-    let ids = stmt
-        .query_map([], |r| r.get::<_, Vec<u8>>(0))?
-        .collect::<Result<BTreeSet<_>, _>>()?;
+pub(super) fn base_source_ids(worker: &DbWorker) -> Result<BTreeSet<SourceKey>, RebaseError> {
+    source_keys(&worker.lock().conn)
+}
+
+fn source_keys(conn: &Connection) -> Result<BTreeSet<SourceKey>, RebaseError> {
+    let mut ids = BTreeSet::new();
+    for spec in [&SRC_BATCHES, &SRC_RECORDS, &SRC_RUNS] {
+        let mut stmt = conn.prepare(&format!("SELECT id FROM {}", quote(spec.table)))?;
+        for id in stmt.query_map([], |r| r.get::<_, uuid::Uuid>(0))? {
+            ids.insert(source_key(spec.table, id?.into_bytes()));
+        }
+    }
     Ok(ids)
 }
 
-/// The source batch and record ids a command names. A command that is not listed here names none;
-/// a pulled one that names a row of an in-flight import is caught as a collision instead.
-fn source_ids_of(cmd: &crate::WriteCommand) -> Vec<Vec<u8>> {
-    use crate::WriteCommand as W;
-    match cmd {
-        W::CreateSourceBatch { id, .. } => vec![id.as_uuid().as_bytes().to_vec()],
-        W::AttachSourceRecord { id, batch_id, .. } => vec![
-            id.as_uuid().as_bytes().to_vec(),
-            batch_id.as_uuid().as_bytes().to_vec(),
-        ],
-        W::UpdateBatchState { batch_id, .. } => vec![batch_id.as_uuid().as_bytes().to_vec()],
-        W::CommitImportedTransaction {
-            source_record_id, ..
-        } => vec![source_record_id.as_uuid().as_bytes().to_vec()],
-        _ => Vec::new(),
+fn source_key(table: &str, id: [u8; 16]) -> SourceKey {
+    match table {
+        "source_batches" => SourceKey::Batch(id),
+        "source_records" => SourceKey::Record(id),
+        _ => SourceKey::Run(id),
     }
 }
 
@@ -931,91 +944,6 @@ impl Scratch<'_> {
         Ok(count)
     }
 
-    /// Carry what was materialized in the live vault for a pulled envelope onto the scratch
-    /// vault (`vault-format.md` C.9): the rows of `batches`, with only `records` of them, or
-    /// with every record and parser run when `records` is `None`. A later envelope of the tail
-    /// may still create a record that no envelope applied so far names, so all of a batch is
-    /// carried only once the whole tail has applied.
-    ///
-    /// A carried id counts as held by the base: the scratch vault has the live row, so
-    /// [`Scratch::overlay_class3`] does not add it a second time.
-    pub(crate) fn carry_received(
-        &mut self,
-        batches: &BTreeSet<[u8; 16]>,
-        records: Option<&[[u8; 16]]>,
-    ) -> Result<(), RebaseError> {
-        let mut wanted: Vec<(&'static str, &'static str, [u8; 16])> = batches
-            .iter()
-            .map(|batch| ("source_batches", "id", *batch))
-            .collect();
-        match records {
-            Some(records) => wanted.extend(
-                records
-                    .iter()
-                    .map(|record| ("source_records", "id", *record)),
-            ),
-            None => {
-                for table in ["parser_runs", "source_records"] {
-                    wanted.extend(
-                        batches
-                            .iter()
-                            .map(|batch| (table, "source_batch_id", *batch)),
-                    );
-                }
-            }
-        }
-        let mut found: Vec<(&'static str, Vec<String>, Vec<Value>)> = Vec::new();
-        {
-            let live = self.live.read_connection()?;
-            for (table, column, id) in wanted {
-                let columns = columns_of(&live, table)?;
-                let mut statement = live.prepare(&format!(
-                    "SELECT * FROM {} WHERE {} = ?1",
-                    quote(table),
-                    quote(column)
-                ))?;
-                let rows = statement
-                    .query_map([id.as_slice()], |r| {
-                        (0..columns.len())
-                            .map(|i| r.get::<_, Value>(i))
-                            .collect::<Result<Vec<_>, _>>()
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                found.extend(rows.into_iter().map(|row| (table, columns.clone(), row)));
-            }
-        }
-        {
-            let guard = self.worker.lock();
-            let tx = guard.conn.unchecked_transaction()?;
-            for (table, columns, row) in &found {
-                let names: Vec<String> = columns.iter().map(|c| quote(c)).collect();
-                let marks: Vec<String> = (1..=columns.len()).map(|i| format!("?{i}")).collect();
-                let updates: Vec<String> = names
-                    .iter()
-                    .map(|name| format!("{name} = excluded.{name}"))
-                    .collect();
-                tx.execute(
-                    &format!(
-                        "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT (id) DO UPDATE SET {}",
-                        quote(table),
-                        names.join(", "),
-                        marks.join(", "),
-                        updates.join(", ")
-                    ),
-                    params_from_iter(row.iter()),
-                )?;
-            }
-            tx.commit()?;
-        }
-        for (_, columns, row) in found {
-            let id = columns.iter().position(|c| c == "id").map(|i| &row[i]);
-            if let Some(Value::Blob(id)) = id {
-                self.base_sources.insert(id.clone());
-            }
-        }
-        Ok(())
-    }
-
     /// Have the next apply carry the live vault's attachment staging again: an attachment was
     /// received since the last time.
     pub(crate) fn recarry_attachment_staging(&mut self) {
@@ -1038,21 +966,6 @@ impl Scratch<'_> {
         }
         let report = {
             let guard = self.worker.lock();
-            let local: BTreeSet<Vec<u8>> = image
-                .local
-                .iter()
-                .flat_map(|c| source_ids_of(&c.cmd))
-                .collect();
-            let pulled: BTreeSet<Vec<u8>> = self
-                .pulled_commands
-                .iter()
-                .flat_map(|p| source_ids_of(&p.cmd))
-                .collect();
-            let carry = Carry {
-                base: &self.base_sources,
-                local: &local,
-                pulled: &pulled,
-            };
             // The device's own commands the tail applied here, whether still in the outbox or
             // already confirmed and removed from it: the scratch vault holds its own memo of each.
             let own: BTreeSet<Vec<u8>> = self
@@ -1061,35 +974,18 @@ impl Scratch<'_> {
                 .filter(|p| p.own)
                 .map(|p| p.meta.command_id.as_bytes().to_vec())
                 .collect();
-            overlay_in(
-                &guard.conn,
-                image,
-                &self.inherited,
-                &carry,
-                &own,
-                &self.path,
-            )?
+            overlay_in(&guard.conn, image, &self.inherited, self, &own, &self.path)?
         };
         self.overlaid = true;
         Ok(report)
     }
 }
 
-/// What decides whether a source row of an in-flight import is carried.
-struct Carry<'a> {
-    /// The ids the base image already holds.
-    base: &'a BTreeSet<Vec<u8>>,
-    /// The ids an outbox command names: its replay or queue owns them.
-    local: &'a BTreeSet<Vec<u8>>,
-    /// The ids a pulled envelope names.
-    pulled: &'a BTreeSet<Vec<u8>>,
-}
-
 fn overlay_in(
     conn: &Connection,
     image: &Preservation,
     inherited: &Inherited,
-    carry: &Carry<'_>,
+    carry: &Scratch<'_>,
     own: &BTreeSet<Vec<u8>>,
     scratch: &Path,
 ) -> Result<OverlayReport, RebaseError> {
@@ -1438,26 +1334,22 @@ fn overlay_position(
     Ok(())
 }
 
-/// Carry the class-1b rows of an import still in progress, with its staging rows, as one local unit
-/// (bxsbz.6 AC5). A row is carried only if the base image does not hold it and no envelope or outbox
-/// command names it, so it has never left this device; a row such a command names is not carried
-/// here (its command replays or queues on its own). A candidate whose id the scratch vault already
-/// holds was written by a pulled envelope or the replay: the same file was imported elsewhere, and
-/// the rebase blocks with a typed cause until bxsbz.8's AlreadyPresent rule.
+mod imports;
+
+/// Prove every owner, then carry only residual local dependencies, parent first.
 fn carry_sources(
     tx: &Connection,
     image: &Preservation,
-    carry: &Carry<'_>,
+    carry: &Scratch<'_>,
     report: &mut OverlayReport,
     blocked: &dyn Fn(&'static str, BlockCause) -> RebaseError,
 ) -> Result<(), RebaseError> {
     let specs = [&SRC_BATCHES, &SRC_RECORDS, &SRC_RUNS];
-    let mut carried_batches: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let proof = imports::Proof::check(tx, image, carry, blocked)?;
     for (spec, table) in specs.into_iter().zip(&image.sources) {
-        let Some(id_column) = table.column("id") else {
+        if columns_of(tx, spec.table)? != table.columns {
             return Err(blocked(spec.table, BlockCause::SchemaDiffers));
-        };
-        let batch_column = table.column("source_batch_id");
+        }
         let mut entry = OverlayTable {
             table: spec.table,
             ..OverlayTable::default()
@@ -1465,34 +1357,11 @@ fn carry_sources(
         let mut rows: Vec<&Vec<Value>> = Vec::new();
         let mut collisions = Vec::new();
         for row in &table.rows {
-            let Value::Blob(id) = &row[id_column] else {
-                continue;
-            };
-            if carry.base.contains(id) {
-                continue;
+            match proof.placement(tx, table, row)? {
+                imports::Placement::Insert => rows.push(row),
+                imports::Placement::Collision => collisions.push(key_bytes(&table.key_of(row))),
+                imports::Placement::Keep => (),
             }
-            // A pulled envelope names this id: the same file was imported elsewhere.
-            let exists = row_by_key(tx, table, &table.key_of(row))?.is_some();
-            if exists && carry.pulled.contains(id) {
-                collisions.push(key_bytes(&table.key_of(row)));
-                continue;
-            }
-            if carry.local.contains(id) || carry.pulled.contains(id) {
-                continue;
-            }
-            // A record or run is carried only with its batch (or the base's).
-            if let Some(batch_column) = batch_column {
-                if let Value::Blob(batch) = &row[batch_column] {
-                    if !carry.base.contains(batch) && !carried_batches.contains(batch) {
-                        continue;
-                    }
-                }
-            }
-            if exists {
-                collisions.push(key_bytes(&table.key_of(row)));
-                continue;
-            }
-            rows.push(row);
         }
         if !collisions.is_empty() {
             return Err(blocked(
@@ -1502,13 +1371,6 @@ fn carry_sources(
                     rows: Offending::from_keys(&collisions),
                 },
             ));
-        }
-        if spec.table == "source_batches" {
-            for row in &rows {
-                if let Value::Blob(id) = &row[id_column] {
-                    carried_batches.insert(id.clone());
-                }
-            }
         }
         place(tx, spec, table, &rows, &mut entry, blocked)?;
         report.tables.push(entry);

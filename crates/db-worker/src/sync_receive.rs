@@ -82,7 +82,7 @@ pub fn receive_delta(
         transport,
         permit: &|| true,
     };
-    receive_delta_with(worker, &access, key, delta, refs, live, false)
+    receive_delta_with(worker, &access, key, delta, refs, live, None)
 }
 
 /// A cycle must preserve staging until installation, even if a later fetch fails.
@@ -93,8 +93,9 @@ pub(crate) fn receive_delta_permitted(
     delta: &BoundManifest,
     refs: &[PayloadRef],
     live: &LiveClosure,
+    inherited: &std::collections::BTreeSet<crate::sync_materialize::SourceKey>,
 ) -> Result<Received, ReceiveError> {
-    receive_delta_with(worker, access, key, delta, refs, live, true)
+    receive_delta_with(worker, access, key, delta, refs, live, Some(inherited))
 }
 
 fn receive_delta_with(
@@ -104,7 +105,7 @@ fn receive_delta_with(
     delta: &BoundManifest,
     refs: &[PayloadRef],
     live: &LiveClosure,
-    keep_staging: bool,
+    inherited: Option<&std::collections::BTreeSet<crate::sync_materialize::SourceKey>>,
 ) -> Result<Received, ReceiveError> {
     // 1. The live-hash rule, before any request.
     for entry in delta.entries() {
@@ -191,7 +192,7 @@ fn receive_delta_with(
             .map_err(|_| ReceiveError::Mismatch(Mismatch::BatchNotCanonical(*batch_id)))?;
         let refs: Vec<BatchPartRef> = parts.iter().map(|(part, _)| part.clone()).collect();
         let discarded =
-            worker.materialize_batch_with(key.key_epoch(), &refs, &batch, live, keep_staging)?;
+            worker.materialize_batch_with(key.key_epoch(), &refs, &batch, live, inherited)?;
         received.discarded_imports += discarded.len();
         received.batches += 1;
     }

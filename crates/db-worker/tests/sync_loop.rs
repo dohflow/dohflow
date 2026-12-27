@@ -69,7 +69,7 @@ fn engine() -> EngineVersion {
 
 /// The founding device: one account, Sync enabled and armed on its genesis.
 struct Founder {
-    dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
     dek: Dek,
     worker: DbWorker,
     secrets: MockSecretStore,
@@ -110,7 +110,7 @@ impl Founder {
             worker.dispatch(meta(), command).unwrap();
         }
         let founder = Self {
-            dir,
+            _dir: dir,
             dek,
             worker,
             secrets: MockSecretStore::new(),

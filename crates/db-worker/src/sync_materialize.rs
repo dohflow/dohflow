@@ -459,7 +459,7 @@ impl DbWorker {
         batch: &SourceBatch,
         live: &LiveClosure,
     ) -> Result<Vec<DiscardedImport>, MaterializeError> {
-        self.materialize_batch_with(key_epoch, parts, batch, live, false)
+        self.materialize_batch_with(key_epoch, parts, batch, live, None)
     }
 
     pub(crate) fn materialize_batch_with(
@@ -468,7 +468,7 @@ impl DbWorker {
         parts: &[BatchPartRef],
         batch: &SourceBatch,
         live: &LiveClosure,
-        keep_staging: bool,
+        inherited: Option<&std::collections::BTreeSet<SourceKey>>,
     ) -> Result<Vec<DiscardedImport>, MaterializeError> {
         let mut guard = self.lock();
         if guard.state != WorkerState::Healthy {
@@ -477,14 +477,70 @@ impl DbWorker {
         let tx = guard.conn.transaction()?;
         let b = &batch.batch;
         let mut discarded = Vec::new();
-        if live.get(&LogicalRef::Batch(b.id)).is_none() {
-            discarded = replace_not_live(&tx, batch, live)?;
-            // A cycle prepares against the live vault before the entire tail is known
-            // to apply. Roll back the source rows and all affected batches' staging
-            // together, including any batch that would lose a record to this one.
-            if keep_staging && !discarded.is_empty() {
+        if let Some(inherited) = inherited {
+            // Preparing a cycle is not an installed replacement. Permit a
+            // cache fill, never a displaced source, run or part (even with
+            // no open review). A later failure must leave those usable.
+            let held = crate::sync_artifacts::lookup_logical(&tx, key_epoch, false, &b.id)?;
+            if !held.is_empty() && held.len() != parts.len() {
                 return Err(MaterializeError::ImportInProgress);
             }
+            // Don't turn a local collision into a trusted cache hit on retry.
+            // Only a complete, previously received set can explain equal
+            // pre-existing rows outside the physical rollback image.
+            let cached = !held.is_empty()
+                && held
+                    .iter()
+                    .all(|m| m.origin == crate::sync_artifacts::Origin::Received);
+            if !cached
+                && (load_batch(&tx, &b.id)?.is_some()
+                    && !inherited.contains(&SourceKey::Batch(b.id))
+                    || load_records(&tx, &b.id)?
+                        .iter()
+                        .any(|r| !inherited.contains(&SourceKey::Record(r.id)))
+                    || load_runs(&tx, &b.id)?
+                        .iter()
+                        .any(|r| !inherited.contains(&SourceKey::Run(r.id))))
+            {
+                return Err(MaterializeError::ImportInProgress);
+            }
+            if held.iter().any(|old| {
+                !parts.iter().any(|p| {
+                    p.artifact_id == old.mapping.artifact_id
+                        && p.ciphertext_sha256 == old.mapping.ciphertext_sha256
+                })
+            }) {
+                return Err(MaterializeError::ImportInProgress);
+            }
+            for p in parts {
+                if let Some(old) = crate::sync_artifacts::lookup(&tx, key_epoch, &p.artifact_id)? {
+                    if old.mapping.logical_id != b.id
+                        || old.mapping.ciphertext_sha256 != p.ciphertext_sha256
+                        || old.mapping.kind
+                            != (ArtifactKind::BatchPart {
+                                index: p.index,
+                                count: p.count,
+                            })
+                        || old.descriptor.as_ref().is_none_or(|d| {
+                            d.transport_plaintext_sha256 != p.plaintext_sha256
+                                || d.logical_metadata != p.logical_metadata
+                        })
+                    {
+                        return Err(MaterializeError::ImportInProgress);
+                    }
+                }
+            }
+            write_rows(&tx, batch).map_err(|error| match error {
+                MaterializeError::RowsDiffer => MaterializeError::ImportInProgress,
+                other => other,
+            })?;
+            if load_runs(&tx, &b.id)?.len() != batch.runs.len()
+                || load_records(&tx, &b.id)?.len() != batch.records.len()
+            {
+                return Err(MaterializeError::ImportInProgress);
+            }
+        } else if live.get(&LogicalRef::Batch(b.id)).is_none() {
+            discarded = replace_not_live(&tx, batch, live)?;
             // The old parts' addresses no longer name this batch's artifacts; the ones that stay keep
             // their receipts.
             let keep: Vec<[u8; 32]> = parts.iter().map(|p| p.artifact_id).collect();
@@ -944,11 +1000,19 @@ fn replace_not_live(
     Ok(discarded)
 }
 
-/// Write the rows of `batch`; a row already present must equal the one being written.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SourceKey {
+    Batch([u8; 16]),
+    Record([u8; 16]),
+    Run([u8; 16]),
+}
+
+/// Only actual inserts, usable only after the enclosing transaction commits.
 pub(crate) fn write_rows(
     tx: &rusqlite::Transaction<'_>,
     batch: &SourceBatch,
-) -> Result<(), MaterializeError> {
+) -> Result<Vec<SourceKey>, MaterializeError> {
+    let mut inserted = Vec::new();
     let b = &batch.batch;
     let batch_changed = tx.execute(
         "INSERT INTO source_batches
@@ -992,7 +1056,13 @@ pub(crate) fn write_rows(
             return Err(MaterializeError::RowsDiffer);
         }
     }
+    if batch_changed != 0 {
+        inserted.push(SourceKey::Batch(b.id));
+    }
     for run in &batch.runs {
+        if run.source_batch_id != b.id {
+            return Err(MaterializeError::RowsDiffer);
+        }
         let changed = tx.execute(
             "INSERT INTO parser_runs
                  (id, source_batch_id, parser_name, parser_version, bytes_in, records_out,
@@ -1012,7 +1082,9 @@ pub(crate) fn write_rows(
                 run.finished_at,
             ],
         )?;
-        if changed == 0 {
+        if changed != 0 {
+            inserted.push(SourceKey::Run(run.id));
+        } else {
             let same: bool = tx.query_row(
                 "SELECT source_batch_id IS ?2 AND parser_name IS ?3 AND parser_version IS ?4
                         AND bytes_in IS ?5 AND records_out IS ?6 AND status IS ?7
@@ -1038,6 +1110,9 @@ pub(crate) fn write_rows(
         }
     }
     for rec in &batch.records {
+        if rec.source_batch_id != b.id {
+            return Err(MaterializeError::RowsDiffer);
+        }
         let changed = tx.execute(
             "INSERT INTO source_records
                  (id, source_batch_id, external_id, source_hash, normalized_json,
@@ -1054,7 +1129,9 @@ pub(crate) fn write_rows(
                 rec.created_at,
             ],
         )?;
-        if changed == 0 {
+        if changed != 0 {
+            inserted.push(SourceKey::Record(rec.id));
+        } else {
             let same: bool = tx.query_row(
                 "SELECT source_batch_id IS ?2 AND external_id IS ?3 AND source_hash IS ?4
                         AND normalized_json IS ?5 AND parse_confidence_bps IS ?6
@@ -1076,5 +1153,5 @@ pub(crate) fn write_rows(
             }
         }
     }
-    Ok(())
+    Ok(inserted)
 }

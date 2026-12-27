@@ -41,6 +41,7 @@ mod execute;
 mod overlay;
 mod plan;
 mod reconcile;
+mod sources;
 mod swap;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -350,8 +351,9 @@ pub struct Scratch<'a> {
     rebased: bool,
     /// The keys of the class-3 rows the base image itself carries: the only rows the overlay drops.
     inherited: overlay::Inherited,
-    /// The ids of the source batches and records the base image holds.
-    base_sources: BTreeSet<Vec<u8>>,
+    pub(crate) base_sources: BTreeSet<crate::sync_materialize::SourceKey>,
+    accepted_sources: BTreeMap<crate::sync_materialize::SourceKey, bool>,
+    trial_sources: sources::TrialSources,
     /// Whether the class-3 overlay was carried onto this scratch vault.
     overlaid: bool,
     /// The commands the scratch vault applied from the server's tail, in seq order.
@@ -531,6 +533,8 @@ impl DbWorker {
             rebased: false,
             inherited,
             base_sources,
+            accepted_sources: BTreeMap::new(),
+            trial_sources: sources::TrialSources::default(),
             overlaid: false,
             pulled_commands: Vec::new(),
             effects_applied: false,
@@ -690,7 +694,10 @@ impl Scratch<'_> {
                 own: own.contains_key(&command_id),
             };
             match self.worker.dispatch_rebase_step(meta, &command, step) {
-                Ok(_) => self.pulled_commands.push(applied),
+                Ok(_) => {
+                    sources::check_attach(&self.worker, &applied.meta, &command)?;
+                    self.pulled_commands.push(applied);
+                }
                 Err(RebaseError::Db(error)) if is_command_refusal(&error) => {
                     return Err(RebaseError::PulledEnvelopeRefused { seq, error });
                 }
