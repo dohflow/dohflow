@@ -945,7 +945,10 @@ fn replace_not_live(
 }
 
 /// Write the rows of `batch`; a row already present must equal the one being written.
-fn write_rows(tx: &rusqlite::Transaction<'_>, batch: &SourceBatch) -> Result<(), MaterializeError> {
+pub(crate) fn write_rows(
+    tx: &rusqlite::Transaction<'_>,
+    batch: &SourceBatch,
+) -> Result<(), MaterializeError> {
     let b = &batch.batch;
     let batch_changed = tx.execute(
         "INSERT INTO source_batches

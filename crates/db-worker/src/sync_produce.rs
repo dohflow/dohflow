@@ -46,8 +46,8 @@ use sync_core::source_batch::{SourceBatch, SourceBatchError};
 use thiserror::Error;
 use vault_crypto::batch_part_storage_id_raw;
 use vault_crypto::sync_artifact::{
-    first_artifact_id, first_attachment_artifact_id, seal_artifact, Fixity, SealArtifactError,
-    SealedArtifact,
+    first_artifact_id, first_attachment_artifact_id, plaintext_has_digest, seal_artifact, Fixity,
+    SealArtifactError, SealedArtifact,
 };
 use vault_crypto::sync_artifact_flow::{put_sealed, PublishError, Published};
 use vault_crypto::sync_envelope::EpochKey;
@@ -78,6 +78,9 @@ pub struct ProducedArtifact {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ProduceError {
+    /// The importer has not finished constructing this batch.
+    #[error("the source batch is still being parsed")]
+    Parsing,
     /// This vault holds no batch with that id.
     #[error("the vault holds no such source batch")]
     NotFound,
@@ -227,6 +230,72 @@ fn sealed_by_this_device(
     )
 }
 
+/// The standalone snapshot pipeline has its own source selection. Envelope
+/// publication must check the parser state in the very snapshot it seals.
+#[derive(Clone, Copy)]
+pub(crate) enum BatchUse {
+    Snapshot,
+    Envelope,
+    Restore(ArtifactId),
+}
+
+pub(crate) fn local_batch(
+    conn: &rusqlite::Connection,
+    batch_id: &[u8; 16],
+) -> Result<SourceBatch, ProduceError> {
+    Ok(SourceBatch {
+        batch: load_batch(conn, batch_id)?.ok_or(ProduceError::NotFound)?,
+        runs: load_runs(conn, batch_id)?,
+        records: load_records(conn, batch_id)?,
+    })
+}
+
+/// A local batch may stand in for published parts only when the canonical
+/// split still matches every recorded address and plaintext descriptor.
+pub(crate) fn verified_batch(
+    conn: &rusqlite::Connection,
+    epoch: u64,
+    batch_id: &[u8; 16],
+    ids: &[[u8; 32]],
+) -> Result<SourceBatch, ProduceError> {
+    let batch = local_batch(conn, batch_id)?;
+    let parts = batch.split()?;
+    if parts.len() != ids.len() {
+        return Err(ProduceError::BadMetadata);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for raw in ids {
+        let id = ArtifactId::from_derived(*raw);
+        let stored =
+            sync_artifacts::lookup(conn, epoch, raw)?.ok_or(ProduceError::NotMapped(id))?;
+        let MappedKind::BatchPart { index, count } = stored.mapping.kind else {
+            return Err(ProduceError::Changed(id));
+        };
+        let part = parts
+            .get(usize::try_from(index).map_err(|_| ProduceError::Changed(id))?)
+            .ok_or(ProduceError::Changed(id))?;
+        let descriptor = stored.descriptor.ok_or(ProduceError::Changed(id))?;
+        if stored.mapping.logical_id != *batch_id
+            || descriptor.logical_metadata != part.logical_metadata
+            || part.index != index
+            || part.count != count
+            || !seen.insert(index)
+            || !plaintext_has_digest(
+                &TransportPlaintext {
+                    artifact_id: id,
+                    kind: ArtifactKind::SourceBatchPart,
+                    logical_metadata: &descriptor.logical_metadata,
+                    blob: &part.blob,
+                },
+                &descriptor.transport_plaintext_sha256,
+            )
+        {
+            return Err(ProduceError::Changed(id));
+        }
+    }
+    Ok(batch)
+}
+
 /// An attachment's logical metadata as canonical JSON, keys ascending (C.9): its id, and its media
 /// type if it has one. The one place that writes it: a first seal and a cutover's local-copy check
 /// both build it here.
@@ -276,6 +345,16 @@ impl DbWorker {
         batch_id: &[u8; 16],
         put: PutSealed<'_>,
     ) -> Result<Vec<ProducedArtifact>, ProduceError> {
+        self.produce_batch_for(key, batch_id, BatchUse::Snapshot, put)
+    }
+
+    pub(crate) fn produce_batch_for(
+        &self,
+        key: &EpochKey,
+        batch_id: &[u8; 16],
+        usage: BatchUse,
+        put: PutSealed<'_>,
+    ) -> Result<Vec<ProducedArtifact>, ProduceError> {
         self.require_healthy()?;
         let dek = self.dek().map_err(ProduceError::Key)?;
         let (batch, stored) = {
@@ -285,13 +364,30 @@ impl DbWorker {
             let tx = conn
                 .unchecked_transaction()
                 .map_err(|e| ProduceError::Db(e.into()))?;
-            let row = load_batch(&tx, batch_id)?.ok_or(ProduceError::NotFound)?;
-            let batch = SourceBatch {
-                batch: row,
-                runs: load_runs(&tx, batch_id)?,
-                records: load_records(&tx, batch_id)?,
+            if !matches!(usage, BatchUse::Snapshot) {
+                let parsing: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM source_batches
+                     WHERE id = ?1 AND status = 'parsing')",
+                        [batch_id.as_slice()],
+                        |r| r.get(0),
+                    )
+                    .map_err(DbError::from)?;
+                if parsing {
+                    return Err(ProduceError::Parsing);
+                }
+            }
+            let stored = sealed_by_this_device(&tx, key, false, batch_id)?;
+            let batch = if let BatchUse::Restore(missing) = usage {
+                let ids: Vec<_> = stored.iter().map(|row| row.mapping.artifact_id).collect();
+                if !ids.contains(missing.as_bytes()) {
+                    return Err(ProduceError::Changed(missing));
+                }
+                verified_batch(&tx, key.key_epoch(), batch_id, &ids)?
+            } else {
+                local_batch(&tx, batch_id)?
             };
-            (batch, sealed_by_this_device(&tx, key, false, batch_id)?)
+            (batch, stored)
         };
         let mut produced = Vec::new();
         for part in batch.split()? {
@@ -597,7 +693,7 @@ impl DbWorker {
         key: &EpochKey,
         ids: &[ArtifactId],
     ) -> Result<(), ProduceError> {
-        self.reput_closure_permitted(transport, key, ids, &|| true)
+        self.reput_closure_with(transport, key, ids, &|| true, false)
     }
 
     /// [`Self::reput_closure`], asking `permit` before every call to the service. A refusal reads
@@ -608,6 +704,17 @@ impl DbWorker {
         key: &EpochKey,
         ids: &[ArtifactId],
         permit: &dyn Fn() -> bool,
+    ) -> Result<(), ProduceError> {
+        self.reput_closure_with(transport, key, ids, permit, true)
+    }
+
+    fn reput_closure_with(
+        &self,
+        transport: &dyn ArtifactTransport,
+        key: &EpochKey,
+        ids: &[ArtifactId],
+        permit: &dyn Fn() -> bool,
+        envelope: bool,
     ) -> Result<(), ProduceError> {
         let mut put = |id: &ArtifactId, sealed: &SealedArtifact| {
             if !permit() {
@@ -672,6 +779,15 @@ impl DbWorker {
             std::collections::BTreeMap::new();
         for index in &missing {
             let (id, _, logical_id, is_attachment) = &recorded[*index];
+            // A receiver cannot derive a producer's address from its own storage.
+            if envelope {
+                let conn = self.read_connection()?;
+                let stored = sync_artifacts::lookup(&conn, key.key_epoch(), id.as_bytes())?
+                    .ok_or(ProduceError::NotMapped(*id))?;
+                if stored.origin != Origin::Produced || stored.descriptor.is_none() {
+                    return Err(ProduceError::Status);
+                }
+            }
             logical.entry(*logical_id).or_insert((*is_attachment, *id));
         }
         let mut again: Vec<ProducedArtifact> = Vec::new();
@@ -680,7 +796,12 @@ impl DbWorker {
                 self.produce_attachment_with(key, &logical_id, &mut put)
                     .map(|one| vec![one])
             } else {
-                self.produce_batch_with(key, &logical_id, &mut put)
+                let usage = if envelope {
+                    BatchUse::Restore(first_missing)
+                } else {
+                    BatchUse::Snapshot
+                };
+                self.produce_batch_for(key, &logical_id, usage, &mut put)
             };
             match produced {
                 Ok(parts) => again.extend(parts),

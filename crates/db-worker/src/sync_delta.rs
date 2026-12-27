@@ -14,12 +14,14 @@ use sync_core::artifact_closure::{check_delta, BoundPlaintext, LogicalRef, Paylo
 use sync_core::artifact_transport::{ArtifactTransport, TransportError};
 use sync_core::envelope::{BoundArtifact, BoundManifest};
 use vault_crypto::sync_artifact::{open_artifact, SealedArtifact};
-use vault_crypto::sync_artifact_flow::{fetch_container, put_sealed, PublishError, Published};
+use vault_crypto::sync_artifact_flow::{
+    fetch_container, put_sealed, FetchError, PublishError, Published,
+};
 use vault_crypto::sync_envelope::EpochKey;
 
 use crate::sync_artifacts::{self, ArtifactKind};
 use crate::sync_live_closure::{self, LiveEntry};
-use crate::sync_produce::{ProduceError, ProducedArtifact};
+use crate::sync_produce::{BatchUse, ProduceError, ProducedArtifact};
 use crate::sync_push::PushError;
 use crate::sync_references::closure_references;
 use crate::{DbError, DbWorker, WriteCommand};
@@ -48,10 +50,11 @@ fn push_error(error: ProduceError) -> PushError {
     }
 }
 
-fn batch_of(conn: &Connection, record: &[u8; 16]) -> Result<[u8; 16], PushError> {
+pub(crate) fn batch_of(conn: &Connection, record: &[u8; 16]) -> Result<[u8; 16], PushError> {
     let batch: Option<Vec<u8>> = conn
         .query_row(
-            "SELECT source_batch_id FROM source_records WHERE id = ?1",
+            "SELECT r.source_batch_id FROM source_records r JOIN source_batches b
+             ON b.id = r.source_batch_id WHERE r.id = ?1 AND b.status <> 'parsing'",
             [record.as_slice()],
             |r| r.get(0),
         )
@@ -60,6 +63,60 @@ fn batch_of(conn: &Connection, record: &[u8; 16]) -> Result<[u8; 16], PushError>
     batch
         .and_then(|batch| <[u8; 16]>::try_from(batch).ok())
         .ok_or(PushError::Unsealable)
+}
+
+pub(crate) fn check_batches<'a>(
+    worker: &DbWorker,
+    commands: impl Iterator<Item = &'a WriteCommand>,
+) -> Result<(), PushError> {
+    let conn = worker.read_connection()?;
+    for reference in commands.flat_map(closure_references) {
+        if let PayloadRef::Record(record) = reference {
+            batch_of(&conn, &record)?;
+        }
+    }
+    Ok(())
+}
+
+/// Restore only this producer's recorded bytes, and prove membership from
+/// the service response even after a successful re-put. Corruption is not loss.
+fn fetch_held(
+    worker: &DbWorker,
+    access: &ArtifactAccess<'_>,
+    key: &EpochKey,
+    entry: &LiveEntry,
+) -> Result<Vec<u8>, PushError> {
+    let fetch = || {
+        if !(access.permit)() {
+            return Err(FetchError::Unavailable);
+        }
+        fetch_container(access.transport, key, &entry.id, &entry.ciphertext_sha256)
+    };
+    match fetch() {
+        Ok(bytes) => Ok(bytes),
+        Err(FetchError::Missing) => {
+            let stored = sync_artifacts::lookup(
+                &worker.read_connection()?,
+                key.key_epoch(),
+                entry.id.as_bytes(),
+            )
+            .map_err(vault)?
+            .ok_or(PushError::Artifact)?;
+            if stored.origin != sync_artifacts::Origin::Produced {
+                return Err(PushError::ArtifactUnavailable);
+            }
+            if stored.mapping.ciphertext_sha256 != entry.ciphertext_sha256
+                || stored.descriptor.is_none()
+            {
+                return Err(PushError::Artifact);
+            }
+            worker
+                .reput_closure_permitted(access.transport, key, &[entry.id], access.permit)
+                .map_err(push_error)?;
+            fetch().map_err(|_| PushError::ArtifactUnavailable)
+        }
+        Err(_) => Err(PushError::ArtifactUnavailable),
+    }
 }
 
 /// The delta of `command` under `key`'s epoch. An object the live closure holds is named by the
@@ -103,12 +160,7 @@ pub(crate) fn command_delta(
             // Local source_records can grow after publication. Only the original
             // hash-bound parts prove which records a receiver will actually see.
             for entry in already {
-                if !(access.permit)() {
-                    return Err(PushError::ArtifactUnavailable);
-                }
-                let container =
-                    fetch_container(access.transport, key, &entry.id, &entry.ciphertext_sha256)
-                        .map_err(|_| PushError::ArtifactUnavailable)?;
+                let container = fetch_held(worker, access, key, entry)?;
                 sealed.push((entry.id, entry.ciphertext_sha256, container));
                 bound.insert(*entry.id.as_bytes(), entry.ciphertext_sha256);
             }
@@ -131,7 +183,9 @@ pub(crate) fn command_delta(
             LogicalRef::Attachment(id) => worker
                 .produce_attachment_with(key, &id, &mut put)
                 .map(|one| vec![one]),
-            LogicalRef::Batch(id) => worker.produce_batch_with(key, &id, &mut put),
+            LogicalRef::Batch(id) => {
+                worker.produce_batch_for(key, &id, BatchUse::Envelope, &mut put)
+            }
         }
         .map_err(push_error)?;
         bound.extend(

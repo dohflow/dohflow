@@ -24,6 +24,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use rusqlite::{params, OptionalExtension};
 use sync_core::artifact_closure::{LogicalRef, PayloadRef};
@@ -31,6 +32,7 @@ use sync_core::envelope::{check_envelope, BoundManifest, EnvelopePlaintext, Idem
 use sync_core::header::{parse_container, ClearHeader};
 use sync_core::membership::EpochAtPosition;
 use sync_core::producer::EnvelopeOpener;
+use sync_core::source_batch::SourceBatch;
 use thiserror::Error;
 use uuid::Uuid;
 use vault_crypto::sync_envelope::{approve_for_upload, classify_envelope, ReceiverOpener, Verdict};
@@ -174,6 +176,7 @@ pub(crate) fn prepare_rebase_with<L: LogService>(
     same_recorded_versions(worker, &local.iter().collect::<Vec<_>>())?;
 
     let page = log.pull(base_seq).map_err(PushError::from)?;
+    check_sequence(base_seq, &page)?;
     let Some(head) = page.last().map(|entry| entry.seq) else {
         return Ok(None);
     };
@@ -220,7 +223,13 @@ pub(crate) fn prepare_rebase_with<L: LogService>(
         &reconciliation,
         &own,
     )?;
-    let executed = scratch.rebase_local(&reconciliation.unsettled(local))?;
+    let unsettled = reconciliation.unsettled(local);
+    let executed = if artifacts.is_some() {
+        let batches = replay_batches(worker, device, &unsettled)?;
+        scratch.rebase_local_with(&unsettled, &batches)?
+    } else {
+        scratch.rebase_local(&unsettled)?
+    };
     // Taken now: receiving the tail's artifacts wrote class-3 rows to the live vault, which the
     // overlay carries and the swap compares.
     let captured = worker.capture_preservation()?;
@@ -282,6 +291,7 @@ pub(crate) fn prepare_follow_with<L: LogService>(
     let base_seq = ready_base(worker)?;
 
     let page = log.pull(base_seq).map_err(PushError::from)?;
+    check_sequence(base_seq, &page)?;
     if page.is_empty() {
         return Ok(None);
     }
@@ -339,6 +349,97 @@ pub(crate) fn prepare_follow_with<L: LogService>(
         reconciliation,
         executed,
     }))
+}
+
+/// Staging can create records without an AttachSourceRecord command. Bind
+/// those dependencies to the original approved manifest, not just to a batch
+/// id. Keep them out of the accepted image and share one copy across commits.
+fn replay_batches(
+    worker: &DbWorker,
+    device: &PushDevice<'_>,
+    local: &[LocalCommand],
+) -> Result<BTreeMap<Uuid, Arc<SourceBatch>>, PushError> {
+    let mut by_command = BTreeMap::new();
+    let mut batches = BTreeMap::new();
+    let conn = worker.read_connection()?;
+    let tx = conn.unchecked_transaction().map_err(DbError::from)?;
+    let attached: BTreeSet<_> = local
+        .iter()
+        .filter_map(|c| match &c.cmd {
+            crate::WriteCommand::AttachSourceRecord { id, .. } => Some(*id.as_uuid().as_bytes()),
+            _ => None,
+        })
+        .collect();
+    for command in local {
+        for reference in closure_references(&command.cmd) {
+            let PayloadRef::Record(record) = reference else {
+                continue;
+            };
+            let id = sync_delta::batch_of(&tx, &record)?;
+            let epoch = device.epoch_key.key_epoch();
+            let ids = match &command.entry {
+                OutboxEntryState::Approved { sealed } => {
+                    let approved =
+                        approve_for_upload(sealed, device.epoch_key, device.chain, |key| {
+                            tag_of(device, key)
+                        })?;
+                    if approved.artifact_manifest().is_empty() {
+                        return Err(PushError::Artifact);
+                    }
+                    approved.artifact_manifest().to_vec()
+                }
+                OutboxEntryState::Pending => {
+                    crate::sync_artifacts::lookup_logical(&tx, epoch, false, &id)
+                        .map_err(|_| PushError::Vault)?
+                        .into_iter()
+                        .map(|s| s.mapping.artifact_id)
+                        .collect()
+                }
+                OutboxEntryState::Bound { .. } => return Err(PushError::Unsupported),
+            };
+            let batch = match batches.entry(id) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    let mut batch = if ids.is_empty() {
+                        // Behind an Approved prefix a Pending import may never
+                        // have been sealed. Validate the local snapshot without
+                        // publishing it; the next push still requires stage 9.
+                        let local = crate::sync_produce::local_batch(&tx, &id)
+                            .map_err(|_| PushError::Artifact)?;
+                        local.split().map_err(|_| PushError::Artifact)?;
+                        local
+                    } else {
+                        crate::sync_produce::verified_batch(&tx, epoch, &id, &ids)
+                            .map_err(|_| PushError::Artifact)?
+                    };
+                    // Let each explicit attach replay in its original order.
+                    batch.records.retain(|r| !attached.contains(&r.id));
+                    slot.insert((ids.clone(), Arc::new(batch)))
+                }
+                std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            };
+            if batch.0 != ids {
+                return Err(PushError::Artifact);
+            }
+            by_command.insert(command.meta.command_id, Arc::clone(&batch.1));
+        }
+    }
+    Ok(by_command)
+}
+
+/// A tail is evidence for probes and artifact reads only if every position is
+/// accounted for. The per-apply order check remains the final guard.
+fn check_sequence(mut previous: u64, page: &[PulledEntry]) -> Result<(), RebaseError> {
+    for entry in page {
+        let expected = previous.saturating_add(1);
+        if entry.seq != expected || entry.seq <= previous || i64::try_from(entry.seq).is_err() {
+            return Err(RebaseError::OutOfOrder {
+                expected,
+                got: entry.seq,
+            });
+        }
+        previous = entry.seq;
+    }
+    Ok(())
 }
 
 /// Apply the pulled tail to the scratch vault and bind the device's accepted commands. With an

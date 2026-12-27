@@ -349,6 +349,11 @@ pub(crate) fn push_run<L: LogService, W: RollbackWitness>(
             {
                 return Err(PushError::Unsealable);
             }
+            // Preflight the whole run: a later unfinished import must not even
+            // let an earlier attachment create a mapping or reach the service.
+            if artifacts.is_some() {
+                sync_delta::check_batches(worker, pending.iter().map(|c| &c.cmd))?;
+            }
             // Every artifact of the run is published before the first counter is reserved.
             let deltas = pending
                 .iter()

@@ -319,6 +319,22 @@ fn upload(worker: &DbWorker, rows: &[(u32, i64)]) -> (SourceBatchId, Vec<SourceR
     (batch, records)
 }
 
+fn finish_batch(worker: &DbWorker, batch_id: SourceBatchId) {
+    let (total, committed, flagged) = worker.staged_commit_tally(batch_id.as_uuid()).unwrap();
+    worker
+        .dispatch(
+            meta(),
+            WriteCommand::UpdateBatchState {
+                batch_id,
+                status: "committed".to_owned(),
+                staged_count: i64::from(total),
+                committed_count: i64::from(committed),
+                skipped_count: i64::from(flagged),
+            },
+        )
+        .unwrap();
+}
+
 /// [`upload`] with every row committed.
 fn import(worker: &DbWorker, account: AccountId) {
     let rows = [(1_u32, -450_i64), (2, -900)];
@@ -333,6 +349,7 @@ fn import(worker: &DbWorker, account: AccountId) {
             .unwrap();
         assert!(matches!(committed, StagedDecision::Committed(_)));
     }
+    finish_batch(worker, batch);
 }
 
 fn parsed_rows(rows: &[(u32, i64)]) -> ParsedBatch {
@@ -532,11 +549,38 @@ fn commit_row(founder: &Founder, batch: SourceBatchId, row: (u32, i64)) {
 }
 
 #[test]
+fn parsing_blocks_the_whole_run_before_publication_until_the_import_finishes() {
+    let mut world = World::new();
+    let worker = &world.founder.worker;
+    worker.import_attachment(PDF, None, None).unwrap();
+    let (batch, _) = upload(worker, &[]);
+    commit_row(&world.founder, batch, (1, -450));
+    let before = super::outbox(worker);
+    let counter = next_envelope_counter(worker);
+    let mappings = "SELECT * FROM sync_artifacts ORDER BY key_epoch, sync_artifact_id";
+    let saved = snapshot(worker, mappings);
+    let puts = world.founder.artifacts.put_epochs.borrow().len();
+    assert_eq!(send(&mut world, None).0.unwrap_err(), Stop::LocalFault);
+    assert_eq!(world.founder.artifacts.put_epochs.borrow().len(), puts);
+    assert!(world.service.calls.is_empty());
+    let worker = &world.founder.worker;
+    assert_eq!(snapshot(worker, mappings), saved);
+    assert_eq!(next_envelope_counter(worker), counter);
+    assert_eq!(super::outbox(worker), before);
+    finish_batch(worker, batch);
+    assert_eq!(send_all(&mut world).len(), 2);
+    follow(&mut world);
+    assert_eq!(count(&world.worker, "source_provenance_links"), 1);
+}
+
+#[test]
 fn appending_a_record_to_a_live_batch_cannot_send_it_or_the_command_behind_it() {
     let mut world = World::new();
     let (batch, _) = upload(&world.founder.worker, &[(1, -450)]);
     commit_row(&world.founder, batch, (1, -450));
-    assert!(!send_all(&mut world).is_empty());
+    finish_batch(&world.founder.worker, batch);
+    let named = send_all(&mut world);
+    assert!(!named.is_empty());
     commit_row(&world.founder, batch, (2, -900));
     super::rename(&world.founder.worker, world.founder.account, "Later");
     let worker = &world.founder.worker;
@@ -554,6 +598,16 @@ fn appending_a_record_to_a_live_batch_cannot_send_it_or_the_command_behind_it() 
         assert_eq!(super::outbox(&world.founder.worker), before);
         assert_eq!(count(&world.founder.worker, "source_provenance_links"), 2);
     }
+    // Losing the object is not permission to replace it with the enlarged batch.
+    world
+        .founder
+        .artifacts
+        .lose_in(world.founder.vault_id(), 1, &named[0]);
+    assert_eq!(send(&mut world, None).0.unwrap_err(), Stop::LocalFault);
+    assert_eq!(world.service.pushed.len(), pushes);
+    assert_eq!(world.founder.artifacts.put_epochs.borrow().len(), puts);
+    assert_eq!(next_envelope_counter(&world.founder.worker), counter);
+    assert_eq!(super::outbox(&world.founder.worker), before);
 }
 
 #[test]
@@ -561,6 +615,7 @@ fn a_later_commit_can_reference_a_record_in_the_original_parts_only_after_verifi
     let mut world = World::new();
     let (batch, _) = upload(&world.founder.worker, &[(1, -450), (2, -900)]);
     commit_row(&world.founder, batch, (1, -450));
+    finish_batch(&world.founder.worker, batch);
     let named = send_all(&mut world);
     assert!(!named.is_empty());
     commit_row(&world.founder, batch, (2, -900));
@@ -586,6 +641,76 @@ fn a_later_commit_can_reference_a_record_in_the_original_parts_only_after_verifi
         snapshot(&world.worker, links),
         snapshot(&world.founder.worker, links)
     );
+}
+
+#[test]
+fn a_peer_cannot_replace_a_missing_part_with_a_new_local_address() {
+    let mut world = World::new();
+    let (batch, _) = upload(&world.founder.worker, &[(1, -450), (2, -900)]);
+    commit_row(&world.founder, batch, (1, -450));
+    finish_batch(&world.founder.worker, batch);
+    let named = send_all(&mut world);
+    follow(&mut world);
+    let staged = world
+        .worker
+        .stage_parsed_batch(
+            batch.as_uuid(),
+            &parsed_rows(&[(2, -900)]),
+            world.founder.account.as_uuid(),
+        )
+        .unwrap();
+    assert_eq!(staged.len(), 1);
+    let decision = world
+        .worker
+        .commit_staged(meta(), StagedTransactionId::from_uuid(staged[0]), false)
+        .unwrap();
+    assert!(matches!(decision, StagedDecision::Committed(_)));
+    let vault = world.founder.vault_id();
+    let store = &world.founder.artifacts;
+    let bytes = store.get(&vault, 1, &named[0]).unwrap();
+    store.lose_in(vault, 1, &named[0]);
+    let puts = store.put_epochs.borrow().len();
+    let before = super::outbox(&world.worker);
+    let counter = next_envelope_counter(&world.worker);
+    let pushes = world.service.pushed.len();
+    assert_eq!(
+        receive(&mut world).unwrap_err(),
+        Stop::Waiting { retry_after: None }
+    );
+    assert_eq!(world.service.pushed.len(), pushes);
+    assert_eq!(world.founder.artifacts.put_epochs.borrow().len(), puts);
+    assert_eq!(next_envelope_counter(&world.worker), counter);
+    assert_eq!(super::outbox(&world.worker), before);
+    world.founder.artifacts.serve_in(vault, 1, &named[0], bytes);
+    assert!(matches!(receive(&mut world), Ok(Step::Confirmed(_))));
+    assert_eq!(world.founder.artifacts.put_epochs.borrow().len(), puts);
+}
+
+#[test]
+fn a_pending_reference_restores_the_original_part_then_fetches_it_again() {
+    let mut world = World::new();
+    let (batch, _) = upload(&world.founder.worker, &[(1, -450), (2, -900)]);
+    commit_row(&world.founder, batch, (1, -450));
+    finish_batch(&world.founder.worker, batch);
+    let named = send_all(&mut world);
+    commit_row(&world.founder, batch, (2, -900));
+    let vault = world.founder.vault_id();
+    let store = &world.founder.artifacts;
+    let original = store.get(&vault, 1, &named[0]).unwrap();
+    store.lose_in(vault, 1, &named[0]);
+    assert!(matches!(
+        store.get(&vault, 1, &named[0]),
+        Err(TransportError::NotFound)
+    ));
+    let puts = store.put_epochs.borrow().len();
+    let gets = store.gets.get();
+    assert_eq!(send_all(&mut world), named);
+    let store = &world.founder.artifacts;
+    assert!(store.gets.get() >= gets + 2);
+    assert_eq!(store.put_epochs.borrow().len(), puts + 1);
+    assert_eq!(store.get(&vault, 1, &named[0]).unwrap(), original);
+    follow(&mut world);
+    assert_eq!(count(&world.worker, "source_provenance_links"), 2);
 }
 
 #[test]
@@ -806,6 +931,125 @@ fn a_lost_push_reply_resends_the_same_bytes_and_restores_a_missing_object_first(
 }
 
 #[test]
+fn a_gap_precedes_probes_and_artifact_reads_on_follow_and_rebase() {
+    for stale in [false, true] {
+        let mut world = World::new();
+        super::rename(&world.founder.worker, world.founder.account, "A");
+        let id = world
+            .founder
+            .worker
+            .import_attachment(PDF, Some("application/pdf"), None)
+            .unwrap();
+        let named = send_all(&mut world);
+        assert_eq!(world.service.log.head_seq(), 2);
+        if stale {
+            world.rename("B");
+        }
+        let vault = world.founder.vault_id();
+        let bytes = world.founder.artifacts.get(&vault, 1, &named[0]).unwrap();
+        world.service.faults.omit = Some(1);
+        let mappings = "SELECT * FROM sync_artifacts ORDER BY key_epoch, sync_artifact_id";
+        let saved = snapshot(&world.worker, mappings);
+        let initial = std::fs::read_dir(world.worker.blobs_dir()).map_or(0, Iterator::count);
+        for missing in [false, true] {
+            if missing {
+                world.founder.artifacts.lose_in(vault, 1, &named[0]);
+            }
+            let gets = world.founder.artifacts.gets.get();
+            world.service.calls.clear();
+            assert_eq!(
+                receive(&mut world).unwrap_err(),
+                Stop::Halted(super::Evidence::BadAnswer)
+            );
+            assert_eq!(world.service.calls.last(), Some(&Call::Pull(0)));
+            assert_eq!(world.founder.artifacts.gets.get(), gets);
+            assert_eq!(snapshot(&world.worker, mappings), saved);
+            assert_eq!(
+                std::fs::read_dir(world.worker.blobs_dir()).map_or(0, Iterator::count),
+                initial
+            );
+            assert_nothing_taken_in(&world);
+        }
+        world.service.faults = Faults::default();
+        world.founder.artifacts.serve_in(vault, 1, &named[0], bytes);
+        follow(&mut world);
+        assert_eq!(world.worker.read_attachment_bytes(id).unwrap(), PDF);
+    }
+}
+
+#[test]
+fn a_stale_staging_only_record_replays_in_the_trial_and_survives_resend_and_reopen() {
+    for behind_approved in [false, true] {
+        stale_staged_import(behind_approved);
+    }
+}
+
+fn stale_staged_import(behind_approved: bool) {
+    let mut world = World::new();
+    if behind_approved {
+        // A refusal before acceptance leaves an Approved prefix. The new
+        // import behind it will still be Pending at replay time.
+        world
+            .worker
+            .import_attachment(PDF, Some("application/pdf"), None)
+            .unwrap();
+        world.service.faults.push = Some(ServiceStop::Waiting { retry_after: None });
+        assert_eq!(
+            receive(&mut world).unwrap_err(),
+            Stop::Waiting { retry_after: None }
+        );
+        world.service.faults = Faults::default();
+        assert_eq!(states(&world.worker)[0].1, "Approved");
+    }
+    let (batch, _) = upload(&world.worker, &[]);
+    let staged = world
+        .worker
+        .stage_parsed_batch(
+            batch.as_uuid(),
+            &parsed_rows(&[(1, -450)]),
+            world.founder.account.as_uuid(),
+        )
+        .unwrap();
+    assert_eq!(staged.len(), 1);
+    let decision = world
+        .worker
+        .commit_staged(meta(), StagedTransactionId::from_uuid(staged[0]), false)
+        .unwrap();
+    assert!(matches!(decision, StagedDecision::Committed(_)));
+    finish_batch(&world.worker, batch);
+    let commands = states(&world.worker).len();
+    let links = "SELECT entity_type, entity_id, source_record_id, relationship FROM source_provenance_links";
+    let expected = snapshot(&world.worker, links);
+    assert_eq!(expected.len(), 1);
+    let records = "SELECT * FROM source_records";
+    let source = snapshot(&world.worker, records);
+    world.founder_pushes(&["Remote"]);
+    let Ok(Step::Swap(prepared)) = receive(&mut world) else {
+        panic!("stale import did not rebase")
+    };
+    let inspect = tempfile::tempdir().unwrap();
+    let copy = inspect.path().join("accepted.db");
+    std::fs::copy(&prepared.inputs.new_base_path, &copy).unwrap();
+    let base = DbWorker::open_with_raw_key(&copy, super::copy_dek(&world.dek)).unwrap();
+    assert_eq!(count(&base, "source_records"), 0);
+    drop(base);
+    world.worker.begin_swap(&prepared.captured).unwrap();
+    world.continue_on_copy(&prepared.inputs);
+    assert_eq!(account_name(&world.worker, world.founder.account), "Remote");
+    assert_eq!(snapshot(&world.worker, links), expected);
+    assert_eq!(snapshot(&world.worker, records), source);
+    assert_eq!(states(&world.worker).len(), commands);
+    let Ok(Step::Confirmed(sent)) = receive(&mut world) else {
+        panic!("import was not resent")
+    };
+    assert_eq!(sent.len(), commands);
+    let world = world.reopen();
+    assert!(states(&world.worker).is_empty());
+    assert_eq!(snapshot(&world.worker, links), expected);
+    assert_eq!(snapshot(&world.worker, records), source);
+}
+
+#[test]
 fn a_stale_attachment_is_replayed_on_the_import_that_arrived_first_and_then_sent() {
     let mut world = World::new();
     import(&world.founder.worker, world.founder.account);
@@ -853,7 +1097,8 @@ fn a_claimed_upload_carries_its_batch_to_the_second_device() {
         )
         .unwrap();
     let question = founder.worker.restore_questions().unwrap().remove(0);
-    let (_, records) = upload(&founder.worker, &[(1, -450)]);
+    let (batch, records) = upload(&founder.worker, &[(1, -450)]);
+    finish_batch(&founder.worker, batch);
     founder
         .worker
         .dispatch(
