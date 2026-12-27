@@ -4537,7 +4537,8 @@ mod overlay {
                 live,
                 "INSERT INTO private_imports
                      (vault_id, batch_id, local_origin, create_command_id, phase, revision)
-                 VALUES (zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16), 'open', 1)",
+                 SELECT vault_id, zeroblob(16), zeroblob(16), zeroblob(16), 'open', 1
+                   FROM vault_metadata",
                 [],
             );
         });
@@ -4546,23 +4547,26 @@ mod overlay {
             "UPDATE private_imports SET revision = 2, oversize_record = 1",
             "INSERT INTO private_import_members
                  (vault_id, batch_id, kind, member_id, ordinal, direct_writer, content_digest)
-             VALUES (zeroblob(16), zeroblob(16), 'record', zeroblob(16), 1, 'importer',
-                     zeroblob(32))",
+             SELECT vault_id, zeroblob(16), 'record', zeroblob(16), 1, 'stage_parsed_batch',
+                    zeroblob(32)
+               FROM vault_metadata",
             "INSERT INTO private_import_discards
                  (vault_id, local_origin, batch_id, action_id, cause, captured_revision,
                   member_digest, command_count, record_count, run_count, staged_count,
                   removed_count, discarded_at)
-             VALUES (zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16), 'explicit', 2,
-                     zeroblob(32), 0, 1, 0, 0, 1, 't')",
+             SELECT vault_id, zeroblob(16), zeroblob(16), zeroblob(16), 'explicit', 2,
+                    zeroblob(32), 0, 1, 0, 0, 1, 't'
+               FROM vault_metadata",
             "INSERT INTO sync_publication_units
                  (vault_id, unit_id, kind, state, device_id, key_epoch, engine_version,
                   schema_version, capture_digest, created_at, updated_at)
-             VALUES (zeroblob(16), zeroblob(16), 'log', 'Settled', zeroblob(16), 0, 'e', 82,
-                     zeroblob(32), 't', 't')",
+             SELECT vault_id, zeroblob(16), 'log', 'Settled', zeroblob(16), 1, 'e', 82,
+                    zeroblob(32), 't', 't'
+               FROM vault_metadata",
             "INSERT INTO sync_publication_members (vault_id, unit_id, ordinal, command_id)
-             VALUES (zeroblob(16), zeroblob(16), 1, zeroblob(16))",
+             SELECT vault_id, zeroblob(16), 1, zeroblob(16) FROM vault_metadata",
             "INSERT INTO private_import_epoch (singleton, vault_id, boundary_op_seq, recorded_at)
-             VALUES (1, zeroblob(16), 0, 't')",
+             SELECT 1, vault_id, 0, 't' FROM vault_metadata",
         ] {
             exec(&w.live, sql, []);
         }
@@ -4591,6 +4595,77 @@ mod overlay {
             21,
             "the live row, not the base's"
         );
+    }
+
+    const PUBLICATION_UNIT: &str = "INSERT INTO sync_publication_units
+             (vault_id, unit_id, kind, state, device_id, key_epoch, engine_version,
+              schema_version, capture_digest, created_at, updated_at)
+         SELECT vault_id, zeroblob(16), 'log', 'Prepared', zeroblob(16), 1, 'e', 82,
+                zeroblob(32), 't', 't'
+           FROM vault_metadata";
+
+    const PUBLICATION_MEMBER: &str = "INSERT INTO sync_publication_members
+             (vault_id, unit_id, ordinal, command_id)
+         SELECT vault_id, zeroblob(16), 1, zeroblob(16) FROM vault_metadata";
+
+    /// A unit the base already held, with its member, is replaced by the live rows.
+    #[test]
+    fn a_publication_unit_the_base_held_is_replaced_with_its_members() {
+        let w = world_with(|live| {
+            exec(live, PUBLICATION_UNIT, []);
+            exec(live, PUBLICATION_MEMBER, []);
+        });
+        drift(&w);
+        exec(
+            &w.live,
+            "UPDATE sync_publication_units SET state = 'Settled'",
+            [],
+        );
+        let (mut scratch, image, _executed, _local) =
+            rebase(&w, other_account(), &rename(w.account, "From device B"));
+        scratch.overlay_class3(&image).unwrap();
+        assert_eq!(
+            count(
+                scratch.worker(),
+                "SELECT COUNT(*) FROM sync_publication_members m
+                   JOIN sync_publication_units u USING (vault_id, unit_id)
+                  WHERE u.state = 'Settled'"
+            ),
+            1
+        );
+    }
+
+    /// A member with no unit, or a row naming another vault, never crosses a swap.
+    #[test]
+    fn a_dangling_or_foreign_private_record_blocks_the_rebase() {
+        for (table, sql) in [
+            ("sync_publication_members", PUBLICATION_MEMBER),
+            (
+                "private_import_epoch",
+                "INSERT INTO private_import_epoch
+                     (singleton, vault_id, boundary_op_seq, recorded_at)
+                 VALUES (1, zeroblob(16), 0, 't')",
+            ),
+        ] {
+            let w = world();
+            drift(&w);
+            exec(&w.live, "PRAGMA foreign_keys = OFF", []);
+            exec(&w.live, sql, []);
+            exec(&w.live, "PRAGMA foreign_keys = ON", []);
+            let (mut scratch, image, _executed, _local) =
+                rebase(&w, other_account(), &rename(w.account, "From device B"));
+            let blocked = blocked(scratch.overlay_class3(&image).unwrap_err());
+            assert_eq!(blocked.table, table);
+            assert!(
+                matches!(blocked.cause, BlockCause::UnownedPrivateRecord { rows } if rows.count == 1),
+                "{table}"
+            );
+            assert_eq!(
+                count(scratch.worker(), &format!("SELECT COUNT(*) FROM {table}")),
+                0,
+                "nothing was overlaid"
+            );
+        }
     }
 
     #[test]

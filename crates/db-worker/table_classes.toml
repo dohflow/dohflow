@@ -462,7 +462,7 @@ owner_bead = "personal-cfo-elciw"
 note = "Device-local ordered members of a publication unit: command identities, tags, container bindings, batches, parts and attachments, with per-member evidence (vault-format D.3). Never replicated, exported or snapshotted."
 rebase_phase = "stable"
 rebase_preservation = "preserve every row byte for byte across the swap with its unit"
-reference_validation = "no foreign key: ownership is checked by the code that reads a unit"
+reference_validation = "foreign key to its unit, deferred so the swap can replace both; a row with no unit or another vault's id blocks the swap"
 
 [[table]]
 table = "private_import_epoch"

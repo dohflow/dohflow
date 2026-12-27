@@ -613,7 +613,7 @@ name = "sync_publication_members"
 class = "3"
 write_set = "none"
 primary_key = ["vault_id", "unit_id", "ordinal"]
-columns = ["vault_id:uuid", "unit_id:uuid", "ordinal:int", "command_id:uuid", "batch_id:uuid", "artifact_id:uuid", "tag:bytes", "container_sha256:bytes", "bound_seq:int", "part_index:int", "part_count:int", "evidence:bytes"]
+columns = ["vault_id:uuid", "unit_id:uuid", "ordinal:int", "command_id:uuid", "batch_id:uuid", "logical_id:uuid", "sync_artifact_id:bytes", "tag:bytes", "container_sha256:bytes", "bound_seq:int", "part_index:int", "part_count:int", "evidence:bytes"]
 
 [[table]]
 name = "sync_publication_units"

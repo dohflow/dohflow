@@ -3539,6 +3539,18 @@ fixed.
 | `sync_publication_units` / `unit_id` and `sync_publication_members` / `unit_id`, `ordinal` | Durable local intent recorded before the first external effect: the kind (log, genesis, snapshot, cutover, artifact repair), vault and device, epoch, verified base and head, engine and schema, capture binding, state; the ordered command identities, tags, exact container references and bindings, and the frozen set of batches, parts and attachments, with the saved snapshot's identity where it applies. It links the existing sealed outbox, mapping, receipt and saved-file storage and duplicates no secret. At most one log unit is outstanding per vault. Prepared and unsent, `Approved`, `Bound` and settled are distinct states. Approval and membership are bound atomically; evidence is recorded per member, and the history of exposure is kept after the active unit is retired. No ownership is ambiguous or dangling. |
 | `private_import_epoch` / singleton | The migration's local log boundary and the vault lineage, set on the first bound vault use before any new import write, also on new and installed vaults. A rebuild keeps the original lineage; it is not compared with a later, renumbered sequence. |
 
+**Closed values.** A member written without a command names its writer:
+`record_parser_run`, `record_connector_run`, `stage_parsed_batch` or
+`stage_sync_batch`. A command member, and no other kind, carries a result:
+`applied` (it decides no match), `new_transaction`, `merged`, `claim`, `conflict`
+(the identity exists with other fields), `voided` (the identity's transaction is
+voided), `already_present` (the transaction exists and no identity decided it) or
+`stale` (a claim that did not win). Only `new_transaction`, `merged` and `claim`
+qualify. A publication member belongs by foreign key to a unit of its vault,
+whose key epoch is at least 1; its tag is 32 bytes. An artifact member carries the
+16-byte `logical_id` and, once sealed, the 32-byte `sync_artifact_id`, which with
+the unit's key epoch is the primary key of its `sync_artifacts` receipt row.
+
 **Recording.** Every writer of import data records each member in the transaction
 of its effect, also while Sync is off or unarmed: file, routed, connector and job
 imports, resumed held rows, manual, forced and automatic paths, direct record and

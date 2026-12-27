@@ -3242,14 +3242,16 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                             OR (typeof(originating_command_id) = 'blob'
                                 AND length(originating_command_id) = 16)),
                  direct_writer          TEXT
-                     CHECK (direct_writer IS NULL OR length(direct_writer) > 0),
+                     CHECK (direct_writer IN ('record_parser_run', 'record_connector_run',
+                                              'stage_parsed_batch', 'stage_sync_batch')),
                  requested_id           BLOB
                      CHECK (requested_id IS NULL
                             OR (typeof(requested_id) = 'blob' AND length(requested_id) = 16)),
                  content_digest         BLOB    NOT NULL
                      CHECK (typeof(content_digest) = 'blob' AND length(content_digest) = 32),
                  result                 TEXT
-                     CHECK (result IS NULL OR length(result) > 0),
+                     CHECK (result IN ('applied', 'new_transaction', 'merged', 'claim',
+                                       'conflict', 'voided', 'already_present', 'stale')),
                  question_id            BLOB
                      CHECK (question_id IS NULL
                             OR (typeof(question_id) = 'blob' AND length(question_id) = 16)),
@@ -3267,6 +3269,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                      CHECK (pre_effect_image IS NULL OR typeof(pre_effect_image) = 'blob'),
                  PRIMARY KEY (vault_id, batch_id, kind, member_id),
                  CHECK ((originating_command_id IS NULL) <> (direct_writer IS NULL)),
+                 CHECK ((kind = 'command') = (result IS NOT NULL)),
                  CHECK ((question_id IS NULL) = (question_generation IS NULL))
              ) WITHOUT ROWID;
              CREATE INDEX private_import_members_by_member
@@ -3315,7 +3318,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                  device_id         BLOB    NOT NULL
                      CHECK (typeof(device_id) = 'blob' AND length(device_id) = 16),
                  key_epoch         INTEGER NOT NULL
-                     CHECK (typeof(key_epoch) = 'integer' AND key_epoch >= 0),
+                     CHECK (typeof(key_epoch) = 'integer' AND key_epoch >= 1),
                  base_seq          INTEGER
                      CHECK (base_seq IS NULL
                             OR (typeof(base_seq) = 'integer' AND base_seq >= 0)),
@@ -3355,11 +3358,15 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                  batch_id         BLOB
                      CHECK (batch_id IS NULL
                             OR (typeof(batch_id) = 'blob' AND length(batch_id) = 16)),
-                 artifact_id      BLOB
-                     CHECK (artifact_id IS NULL
-                            OR (typeof(artifact_id) = 'blob' AND length(artifact_id) = 16)),
+                 logical_id       BLOB
+                     CHECK (logical_id IS NULL
+                            OR (typeof(logical_id) = 'blob' AND length(logical_id) = 16)),
+                 sync_artifact_id BLOB
+                     CHECK (sync_artifact_id IS NULL
+                            OR (typeof(sync_artifact_id) = 'blob'
+                                AND length(sync_artifact_id) = 32)),
                  tag              BLOB
-                     CHECK (tag IS NULL OR (typeof(tag) = 'blob' AND length(tag) > 0)),
+                     CHECK (tag IS NULL OR (typeof(tag) = 'blob' AND length(tag) = 32)),
                  container_sha256 BLOB
                      CHECK (container_sha256 IS NULL
                             OR (typeof(container_sha256) = 'blob'
@@ -3374,8 +3381,12 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                  evidence         BLOB
                      CHECK (evidence IS NULL OR typeof(evidence) = 'blob'),
                  PRIMARY KEY (vault_id, unit_id, ordinal),
+                 FOREIGN KEY (vault_id, unit_id)
+                     REFERENCES sync_publication_units (vault_id, unit_id)
+                     DEFERRABLE INITIALLY DEFERRED,
                  CHECK (command_id IS NOT NULL OR batch_id IS NOT NULL
-                        OR artifact_id IS NOT NULL),
+                        OR logical_id IS NOT NULL),
+                 CHECK (sync_artifact_id IS NULL OR logical_id IS NOT NULL),
                  CHECK ((part_index IS NULL AND part_count IS NULL)
                         OR (part_index IS NOT NULL AND part_count IS NOT NULL
                             AND part_count >= 1 AND part_index >= 0 AND part_index < part_count))
@@ -6269,7 +6280,7 @@ mod tests {
                     "INSERT INTO private_import_members
                          (vault_id, batch_id, kind, member_id, ordinal, direct_writer,
                           content_digest)
-                     VALUES ({v}, {a}, 'record', {b}, 1, 'importer', {digest})"
+                     VALUES ({v}, {a}, 'record', {b}, 1, 'stage_parsed_batch', {digest})"
                 ),
             ),
             (
@@ -6288,7 +6299,7 @@ mod tests {
                     "INSERT INTO sync_publication_units
                          (vault_id, unit_id, kind, state, device_id, key_epoch, engine_version,
                           schema_version, capture_digest, created_at, updated_at)
-                     VALUES ({v}, {a}, 'log', 'Prepared', {b}, 0, 'e', 82, {digest}, 't', 't')"
+                     VALUES ({v}, {a}, 'log', 'Prepared', {b}, 1, 'e', 82, {digest}, 't', 't')"
                 ),
             ),
             (
@@ -6353,7 +6364,11 @@ mod tests {
         for (table, insert) in private_import_rows() {
             let mut conn = Connection::open_in_memory().unwrap();
             super::run_migrations_to(&mut conn, 82).unwrap();
+            // A member cannot be written without its unit. Enforcement off leaves the orphan a
+            // damaged vault could hold, so this row alone must stop the down.
+            conn.pragma_update(None, "foreign_keys", false).unwrap();
             conn.execute_batch(&insert).unwrap();
+            conn.pragma_update(None, "foreign_keys", true).unwrap();
             let objects = schema_objects(&conn);
             let rows = all_rows(&conn);
 
@@ -6427,17 +6442,25 @@ mod tests {
 
         // One source child has one owner; a command may belong to several batches.
         let member = |batch: &str, kind: &str, id: &str| {
+            let (writer, command, result) = if kind == "command" {
+                ("NULL", id, "'applied'")
+            } else {
+                ("'stage_parsed_batch'", "NULL", "NULL")
+            };
             format!(
                 "INSERT INTO private_import_members
-                     (vault_id, batch_id, kind, member_id, ordinal, direct_writer, content_digest)
-                 VALUES ({v}, {batch}, '{kind}', {id}, 2, 'importer', zeroblob(32))"
+                     (vault_id, batch_id, kind, member_id, ordinal, direct_writer,
+                      originating_command_id, result, content_digest)
+                 VALUES ({v}, {batch}, '{kind}', {id}, 2, {writer}, {command}, {result},
+                         zeroblob(32))"
             )
         };
         refused(&member(&c, "record", &b));
         accepted(&member(&a, "command", &c));
         accepted(&member(&c, "command", &c));
         refused(&format!(
-            "UPDATE private_import_members SET originating_command_id = {c}"
+            "UPDATE private_import_members SET originating_command_id = {c}
+              WHERE direct_writer IS NOT NULL"
         ));
 
         // At most one log unit is outstanding.
@@ -6446,12 +6469,147 @@ mod tests {
                 "INSERT INTO sync_publication_units
                      (vault_id, unit_id, kind, state, device_id, key_epoch, engine_version,
                       schema_version, capture_digest, created_at, updated_at)
-                 VALUES ({v}, {id}, '{kind}', 'Prepared', {b}, 0, 'e', 82, zeroblob(32), 't', 't')"
+                 VALUES ({v}, {id}, '{kind}', 'Prepared', {b}, 1, 'e', 82, zeroblob(32), 't', 't')"
             )
         };
         refused(&unit(&b, "log"));
         accepted(&unit(&b, "snapshot"));
         accepted("UPDATE sync_publication_units SET state = 'Settled' WHERE kind = 'log'");
         accepted(&unit(&c, "log"));
+    }
+
+    /// A vault at 82 holding the valid row of every table, with foreign keys enforced.
+    fn private_import_vault() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        super::run_migrations_to(&mut conn, 82).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for (table, insert) in private_import_rows() {
+            conn.execute_batch(&insert).expect(table);
+        }
+        conn
+    }
+
+    /// D.3: writers and results are closed sets, and a command always says what it did.
+    #[test]
+    fn v82_closes_the_writer_and_result_vocabularies() {
+        let conn = private_import_vault();
+        let set = |set: &str| conn.execute(&format!("UPDATE private_import_members SET {set}"), []);
+        for writer in [
+            "record_parser_run",
+            "record_connector_run",
+            "stage_parsed_batch",
+            "stage_sync_batch",
+        ] {
+            set(&format!("direct_writer = '{writer}'")).expect(writer);
+        }
+        assert!(set("direct_writer = 'unknown'").is_err());
+        assert!(set("result = 'applied'").is_err(), "not a command");
+
+        let command = format!(
+            "kind = 'command', direct_writer = NULL, originating_command_id = {}",
+            id16(0x0c)
+        );
+        assert!(set(&command).is_err(), "a command with no result");
+        for result in [
+            "applied",
+            "new_transaction",
+            "merged",
+            "claim",
+            "conflict",
+            "voided",
+            "already_present",
+            "stale",
+        ] {
+            set(&format!("{command}, result = '{result}'")).expect(result);
+        }
+        assert!(set("result = 'unknown'").is_err());
+        assert!(set("result = NULL").is_err());
+    }
+
+    /// Epochs start at 1, a tag is 32 bytes, and an artifact member names its receipt by the
+    /// primary key of `sync_artifacts`: the unit's epoch and the 32-byte address. The 16-byte
+    /// logical id is a different column.
+    #[test]
+    fn v82_checks_publication_widths_and_binds_a_member_to_one_receipt() {
+        let conn = private_import_vault();
+        let unit =
+            |set: &str| conn.execute(&format!("UPDATE sync_publication_units SET {set}"), []);
+        let member =
+            |set: &str| conn.execute(&format!("UPDATE sync_publication_members SET {set}"), []);
+        assert!(unit("key_epoch = 0").is_err());
+        unit("key_epoch = 2").unwrap();
+
+        assert!(member("tag = x'01'").is_err());
+        assert!(member("tag = zeroblob(31)").is_err());
+        assert!(member("tag = zeroblob(33)").is_err());
+        member("tag = zeroblob(32)").unwrap();
+
+        let logical = id16(0x0d);
+        assert!(member("logical_id = zeroblob(32)").is_err());
+        assert!(
+            member("sync_artifact_id = zeroblob(32)").is_err(),
+            "an address without the object it carries"
+        );
+        assert!(member(&format!(
+            "logical_id = {logical}, sync_artifact_id = zeroblob(16)"
+        ))
+        .is_err());
+        member(&format!(
+            "logical_id = {logical}, sync_artifact_id = zeroblob(32)"
+        ))
+        .unwrap();
+
+        for epoch in [1, 2] {
+            conn.execute(
+                &format!(
+                    "INSERT INTO sync_artifacts
+                         (key_epoch, sync_artifact_id, ciphertext_sha256, kind, logical_id,
+                          receipt_at)
+                     VALUES ({epoch}, zeroblob(32), zeroblob(32), 1, {logical}, 'epoch {epoch}')"
+                ),
+                [],
+            )
+            .unwrap();
+        }
+        let receipts: Vec<String> = conn
+            .prepare(
+                "SELECT a.receipt_at
+                   FROM sync_publication_members m
+                   JOIN sync_publication_units u USING (vault_id, unit_id)
+                   JOIN sync_artifacts a
+                     ON a.key_epoch = u.key_epoch AND a.sync_artifact_id = m.sync_artifact_id
+                    AND a.logical_id = m.logical_id",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(receipts, ["epoch 2"]);
+    }
+
+    /// No publication member without a unit of its own vault.
+    #[test]
+    fn v82_refuses_a_member_without_its_unit() {
+        let conn = private_import_vault();
+        let (v, other, a, b) = (id16(0x0a), id16(0x0e), id16(0x0b), id16(0x0c));
+        let member = |vault: &str, unit: &str| {
+            conn.execute(
+                &format!(
+                    "INSERT INTO sync_publication_members
+                         (vault_id, unit_id, ordinal, command_id)
+                     VALUES ({vault}, {unit}, 2, {b})"
+                ),
+                [],
+            )
+        };
+        assert!(member(&v, &b).is_err(), "no such unit");
+        assert!(member(&other, &a).is_err(), "another vault's unit");
+        assert!(
+            conn.execute("DELETE FROM sync_publication_units", [])
+                .is_err(),
+            "a unit with members"
+        );
+        member(&v, &a).unwrap();
     }
 }
