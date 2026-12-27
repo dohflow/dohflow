@@ -265,6 +265,67 @@ pub(super) struct Proof<'a> {
     reserved: BTreeSet<SourceKey>,
     received: BTreeSet<Id>,
     queued_updates: BTreeSet<Id>,
+    peer_updates: BTreeSet<Id>,
+}
+
+/// A committed row must not outlive a commit this rebase did not apply. One
+/// that was replayed and no-opped is the settled lost-claim state instead.
+fn check_commit_targets(
+    tx: &Connection,
+    image: &Preservation,
+    s: &Scratch<'_>,
+    block: &Block<'_>,
+) -> Result<(), RebaseError> {
+    let unapplied: BTreeSet<Id> = image
+        .local
+        .iter()
+        .filter(|c| {
+            let id = c.meta.command_id;
+            !s.trial_sources.replayed.contains(&id)
+                && !s
+                    .pulled_commands
+                    .iter()
+                    .any(|p| p.own && p.meta.command_id == id)
+        })
+        .filter_map(|c| match &c.cmd {
+            WriteCommand::CommitImportedTransaction { transaction_id, .. } => {
+                Some(transaction_id.as_uuid().into_bytes())
+            }
+            _ => None,
+        })
+        .collect();
+    let staged = image
+        .tables
+        .iter()
+        .find(|t| t.table == "staged_transactions")
+        .ok_or(RebaseError::LiveMovedOn)?;
+    let mut orphans = Vec::new();
+    for row in &staged.rows {
+        let target = field(staged, row, "committed_transaction_id")?;
+        if matches!(target, Value::Null) || !unapplied.contains(&bytes(target)?) {
+            continue;
+        }
+        let found: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ledger_transactions WHERE id=?1)",
+            [target],
+            |r| r.get(0),
+        )?;
+        if !found {
+            orphans.push(key_bytes(&staged.key_of(row)));
+        }
+    }
+    if orphans.is_empty() {
+        Ok(())
+    } else {
+        Err(block(
+            "staged_transactions",
+            BlockCause::MissingReference {
+                column: "committed_transaction_id",
+                target: "ledger_transactions",
+                rows: Offending::from_keys(&orphans),
+            },
+        ))
+    }
 }
 
 impl<'a> Proof<'a> {
@@ -274,6 +335,7 @@ impl<'a> Proof<'a> {
         s: &Scratch<'_>,
         block: &Block<'_>,
     ) -> Result<Self, RebaseError> {
+        check_commit_targets(tx, image, s, block)?;
         let trial = &s.trial_sources;
         let mut frozen = BTreeSet::new();
         for table in &image.sources {
@@ -283,6 +345,7 @@ impl<'a> Proof<'a> {
         }
         let mut owned = s.base_sources.clone();
         let mut peer = BTreeSet::new();
+        let mut peer_updates = BTreeSet::new();
         for table in &image.sources {
             for row in &table.rows {
                 let (key, parent) = identity(table, row)?;
@@ -293,6 +356,9 @@ impl<'a> Proof<'a> {
         }
         owned.extend(s.accepted_sources.keys().copied());
         for p in &s.pulled_commands {
+            if let (false, WriteCommand::UpdateBatchState { batch_id, .. }) = (p.own, &p.cmd) {
+                peer_updates.insert(batch_id.as_uuid().into_bytes());
+            }
             if let Some(key) = sources::writer(&p.cmd) {
                 if p.own {
                     owned.insert(key);
@@ -378,6 +444,7 @@ impl<'a> Proof<'a> {
             reserved,
             received: image.received()?,
             queued_updates,
+            peer_updates,
         })
     }
 
@@ -431,17 +498,35 @@ impl<'a> Proof<'a> {
             if self.queued_updates.contains(&parent) {
                 return Ok(Placement::Collision);
             }
-            tx.execute(
-                "UPDATE source_batches SET status=?1, staged_count=?2, committed_count=?3,
-                    skipped_count=?4, updated_at=?5 WHERE id=?6",
-                rusqlite::params![
-                    field(table, row, "status")?,
-                    field(table, row, "staged_count")?,
-                    field(table, row, "committed_count")?,
-                    field(table, row, "skipped_count")?,
-                    field(table, row, "updated_at")?,
-                    parent.as_slice()
-                ],
+            // Holding the batch is not owning its workflow. A peer's accepted
+            // update stands, unless a review here is still continuing it.
+            if self.peer_updates.contains(&parent) {
+                return Ok(if self.image.reviewing.contains(&parent) {
+                    Placement::Collision
+                } else {
+                    Placement::Keep
+                });
+            }
+            let (Value::Text(status), Value::Text(at)) = (
+                field(table, row, "status")?,
+                field(table, row, "updated_at")?,
+            ) else {
+                return Err(RebaseError::LiveMovedOn);
+            };
+            let count = |column: &str| -> Result<i64, RebaseError> {
+                match field(table, row, column)? {
+                    Value::Integer(n) => Ok(*n),
+                    _ => Err(RebaseError::LiveMovedOn),
+                }
+            };
+            crate::ingestion::update_batch_status(
+                tx,
+                uuid::Uuid::from_bytes(parent),
+                status,
+                count("staged_count")?,
+                count("committed_count")?,
+                count("skipped_count")?,
+                at,
             )?;
         }
         Ok(Placement::Keep)

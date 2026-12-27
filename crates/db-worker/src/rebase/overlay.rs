@@ -589,6 +589,8 @@ pub struct Preservation {
     /// All batches, records and parser runs, in that order.
     sources: Vec<TableImage>,
     required: BTreeSet<[u8; 16]>,
+    /// The batches with a review still open on this device.
+    reviewing: BTreeSet<[u8; 16]>,
     inputs: Vec<TableImage>,
     digest: [u8; 32],
 }
@@ -685,6 +687,19 @@ pub(super) fn capture_in(conn: &Connection) -> Result<Preservation, RebaseError>
             })?
             .collect::<Result<_, _>>()?;
         drop(stmt);
+        let mut stmt = tx.prepare(
+            "SELECT source_batch_id FROM staged_accounts
+             UNION SELECT source_batch_id FROM source_records WHERE id IN
+               (SELECT source_record_id FROM staged_transactions
+                 WHERE commit_status IN ('staged', 'flagged')
+                UNION SELECT source_record_id FROM staged_balances)",
+        )?;
+        let reviewing = stmt
+            .query_map([], |r| {
+                r.get::<_, uuid::Uuid>(0).map(uuid::Uuid::into_bytes)
+            })?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
         let inputs = [
             ("sync_outbox", None),
             ("sync_live_closure", None),
@@ -737,6 +752,7 @@ pub(super) fn capture_in(conn: &Connection) -> Result<Preservation, RebaseError>
             position,
             sources,
             required,
+            reviewing,
             inputs,
             digest: hasher.finalize().into(),
         })
