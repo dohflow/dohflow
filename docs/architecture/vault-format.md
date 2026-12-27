@@ -294,6 +294,7 @@ synthetic no-app recovery test before any such public claim.
   door, and that a client MUST run the receiver checks on the exact bytes it uploads), binds the
   receiver-check rule set to `engine_version`, and adds the typed failure
   `AuthenticatedEnvelopeInvalid` to C.11. No wire layout or vector changes.
+- `spec-version = 65` (personal-cfo-elciw, no schema change; provisional: it settles at merge, in merge order with 55 to 64) records owner Decision 64 in C.9 "Publication and immutability": an imported batch is disclosed to other devices only once a finished import has its first durable local record-referencing commit or claim (a transaction added, or a match to an existing transaction confirmed); preview, parsing or an unfinished import shares nothing. The C.9 member-denial-of-service note now names the same point. Progress of later unrelated edits past an import that never qualifies is still to be designed. No wire layout, format, vector, write-set rule, `engine_version` or schema change.
 - `spec-version = 64` (personal-cfo-elciw, schema version 81; provisional: it settles at merge, in merge order with 55 to 63, and `spec-version = 58` names schema version 81 provisionally too, so whichever merges second renumbers) adds the device-local class-3 table `sync_epoch_map` (B.2), the durable home of the per-position record map of C.6 freshness rule 5 after the genesis row. The table starts empty on every vault and no existing row moves. No host calls the code that reads or extends it yet. No wire layout, write-set rule, vector or `engine_version` change, and no change to any check or rollback claim of C.6.
 - `spec-version = 63` (personal-cfo-elciw, no schema change; provisional: it settles at merge, in merge order with 55 to 62) amends C.6 freshness rule 5: a device may fetch the membership chain and the epoch chain again in every Sync cycle instead of persisting them, on four conditions. (a) It verifies both chains again in full, from the genesis it has accepted and with every check of C.6, before it seals, opens or installs anything in that cycle. (b) Rule 4 is applied first to every record it is shown, whether or not the fetch completes: a second genesis record signed by the accepted founding device, or a different record in the place of one the device holds or its witness mark names in a chain that verifies up to that place, is the fork of rule 4. (c) A fetched chain is used only if it holds every epoch record of the device's per-position record map and the two records the mark names, and the mark is raised before a newly verified state is used; a chain that only ends earlier is the older view of the "Residual" and is fetched again. (d) The per-position record map stays persisted under the witness and is judged by rule 5's table as before, by what the device holds and whatever the service shows: a lost or older map is still `StateRolledBack`. Unchanged: every check of C.6, rules 1 to 4, the witness and its birth mark, `StateRolledBack` for restored state, and every sentence rule 5 held before. No wire layout, vector, write-set rule, schema or `engine_version` change.
 - `spec-version = 62` (personal-cfo-d0utf, no schema change; provisional: it settles at merge) binds the receiver-local attachment fields of the base that the genesis-gap arming places to this device's blobs (C.8 "Arming after the export"), and adds the refusal `BlobUnreadable`. A base placed before this change could hold a row that decrypts no file on the device. No wire layout, write-set rule, vector, `engine_version` or schema changes.
@@ -2552,8 +2553,15 @@ fails it is `ArtifactClosureMismatch` at stage 9(b) of C.4: a producer that foll
 cannot produce one, so it is the producer's fault and voidable. The decoder's acceptance set is part of
 what the engine version names (C.13).
 
-**Publication and immutability.** A batch is published at the first commit that references one of its
-records, as all its parts, with a durable receipt for each before the envelope is sealed. From then on
+**Publication and immutability.** A batch is disclosed to other devices only once a **finished**
+import has its first durable local commit **or claim** that references one of its records: a
+transaction added, or a match to an existing transaction confirmed. Preview, parsing and an unfinished
+import share nothing: until then no artifact of the batch is published and no envelope names the batch
+or its records, including the commands that reference no artifact (`CreateSourceBatch`,
+`AttachSourceRecord`, `UpdateBatchState`). This is a rule about when the producer sends, with no wire
+or format change (Decision 64). How later, unrelated edits make progress past an import that never
+qualifies is **still to be designed**. The batch is then published as all its parts, with a durable
+receipt for each before the envelope that references it is sealed. From then on
 it is immutable: adding a record to it, changing a carried column, and deleting any of its rows (or
 the provenance links that name its records) are refused on every local path that is **not a command**
 (for example the staging cleanup `discard_batch` and the link deletion it performs) with a typed error,
@@ -2643,7 +2651,7 @@ the mapping with a recorded hash equal to the bound one counts as verified, and 
 residual of C.6's malicious-member class for artifacts. What it does not close: a member that holds
 `K_e` and can predict the blob an honest device will publish can squat that artifact's id with other
 bytes first, and so block that device's command. That is a member denial of service in C.6's residual
-class, with no data revealed and no replica corrupted; revoking the member (C.7) is the remedy. The same class holds a second case: a member that learns the random id of a batch a peer is still importing (an id that does not leave the peer's device before the batch's first commit) can publish a batch under it, which replaces the peer's uncommitted source rows and discards its staged import for that batch, so the import must be re-run and the user is told; nothing replicated is affected, and revoking the member is the remedy.
+class, with no data revealed and no replica corrupted; revoking the member (C.7) is the remedy. The same class holds a second case: a member that learns the random id of a batch a peer is still importing (an id that does not leave the peer's device before a finished import's first durable local commit or claim that references one of its records, "Publication and immutability" above) can publish a batch under it, which replaces the peer's uncommitted source rows and discards its staged import for that batch, so the import must be re-run and the user is told; nothing replicated is affected, and revoking the member is the remedy.
 
 **Plaintext (`SyncArtifactTransportV1`).** `label
 "dohflow/sync-artifact-transport/v1" ‖ digest sync_artifact_id ‖ u8

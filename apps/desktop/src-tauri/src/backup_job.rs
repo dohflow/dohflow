@@ -43,6 +43,29 @@ pub fn backup_job_execution_observed(
     context: &Kernel,
     after_export: &dyn Fn(),
 ) -> JobExecution {
+    backup_job_execution_checkpointed(
+        job,
+        cancellation,
+        context,
+        &|| {},
+        &|look| look(),
+        after_export,
+    )
+}
+
+/// [`backup_job_execution_observed`] with seams as the export starts and around each read it makes of its
+/// cancel token (personal-cfo-56w.11). `before_export` runs after the check made at the claim and before
+/// any export work; `at_look` is given the read and must return its answer. A test uses them to land a
+/// cancel at a chosen point of the export instead of after a sleep.
+#[doc(hidden)]
+pub fn backup_job_execution_checkpointed(
+    job: &JobRecord,
+    cancellation: &CancellationToken,
+    context: &Kernel,
+    before_export: &dyn Fn(),
+    at_look: &dyn Fn(&dyn Fn() -> bool) -> bool,
+    after_export: &dyn Fn(),
+) -> JobExecution {
     if cancellation.is_cancelled() {
         return JobExecution::Cancelled;
     }
@@ -52,10 +75,12 @@ pub fn backup_job_execution_observed(
         ));
     }
 
+    before_export();
+
     // The export reads the token at its checkpoints, so a cancel stops it within the budget and
     // leaves the destination as it was.
     match context.run_scheduled_backup_cancellable(env!("CARGO_PKG_VERSION"), &|| {
-        cancellation.is_cancelled()
+        at_look(&|| cancellation.is_cancelled())
     }) {
         Ok(BackupRun::Cancelled) => JobExecution::Cancelled,
         Ok(BackupRun::Done(_)) => {
