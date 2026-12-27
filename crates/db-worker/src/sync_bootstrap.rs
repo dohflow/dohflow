@@ -365,11 +365,12 @@ fn to_i64(value: u64) -> Result<i64, BootstrapError> {
 
 /// Write the void ledger and the applied cursor of a replica rooted at `root`, in ONE transaction:
 /// the recorded voids as `seeded` entries in ascending order with dense ordinals, and
-/// `next_to_apply = root + 1`.
+/// `next_to_apply = root + 1`. An `origin`'s cursor records no `snapshot_root`.
 fn write_ledger(
     conn: &mut Connection,
     ledger: &VoidLedger,
     root: u64,
+    origin: bool,
 ) -> Result<(), BootstrapError> {
     let root = to_i64(root)?;
     let tx = conn.transaction()?;
@@ -389,7 +390,7 @@ fn write_ledger(
         "INSERT INTO sync_position (singleton, snapshot_root, next_to_apply)
          VALUES (1, ?1, ?2)",
         params![
-            root,
+            (!origin).then_some(root),
             root.checked_add(1).ok_or(BootstrapError::NotAValidRoot)?
         ],
     )?;
@@ -410,6 +411,25 @@ pub fn bootstrap_replica(
     path: &Path,
     dek: &Arc<Dek>,
     source: &ReplicaSource<'_>,
+) -> Result<Bootstrapped, BootstrapError> {
+    build(path, dek, source, false)
+}
+
+/// [`bootstrap_replica`] for the founding device's own genesis image (genesis-gap arming): the
+/// same build, with the cursor of an origin, which was never bootstrapped.
+pub(crate) fn bootstrap_origin(
+    path: &Path,
+    dek: &Arc<Dek>,
+    source: &ReplicaSource<'_>,
+) -> Result<Bootstrapped, BootstrapError> {
+    build(path, dek, source, true)
+}
+
+fn build(
+    path: &Path,
+    dek: &Arc<Dek>,
+    source: &ReplicaSource<'_>,
+    origin: bool,
 ) -> Result<Bootstrapped, BootstrapError> {
     let lease = VaultLease::acquire(path)?;
     if path.try_exists()? {
@@ -507,7 +527,7 @@ pub fn bootstrap_replica(
 
     // 2. This build's schema over the installed rows; the ledger and the cursor, together.
     migrations::run_migrations(&mut conn)?;
-    write_ledger(&mut conn, &ledger, source.root)?;
+    write_ledger(&mut conn, &ledger, source.root, origin)?;
     conn.pragma_update(None, "foreign_keys", !needs_artifacts)?;
     #[cfg(test)]
     reached(Step::Ledger)?;

@@ -25,6 +25,12 @@ pay-schedule = { path = "../pay-schedule" }
 # Vault lifecycle (personal-cfo-vhv): KEK derivation + DEK envelope wrap/unwrap.
 # Pure crypto crate (no rusqlite), so it stays out of the persistence boundary.
 vault-crypto = { path = "../vault-crypto" }
+# The Sync wire client and the protocol types its adapter names (personal-cfo-elciw).
+# Neither opens a connection.
+sync-client = { path = "../sync-client" }
+sync-core = { path = "../sync-core" }
+# The witness the Sync cycle's caller supplies (personal-cfo-elciw). Traits only.
+platform-traits = { path = "../platform-traits" }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
@@ -40,6 +46,10 @@ subtle = { workspace = true }
 [dev-dependencies]
 base64 = "=0.22.1" # Frozen encrypted cross-version fixtures (text only).
 tempfile = "3"
+# Signs the synthetic membership chain of the Sync adapter tests (personal-cfo-elciw).
+ed25519-dalek = { workspace = true }
+# The mock secret store and witness of the two-vault Sync test (personal-cfo-elciw).
+platform-mock = { path = "../platform-mock" }
 tracing-test = "0.2"
 # Build a test ImporterPlugin's version in the ingest-pipeline e2e (personal-cfo-cmx).
 semver = { workspace = true }

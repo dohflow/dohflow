@@ -44,6 +44,7 @@ A new mint is therefore a deliberate row here, in the same change.
 | `lib.rs` | `snooze_inbox_item` | 1 | keep-class-3 | The id of a device-local `change_journal_entries` row (class 3); the soft action is a worker method, not a command (personal-cfo-5ymg8.6). A retired command's replay derives its own id in apply. |
 | `lib.rs` | `dismiss_inbox_item` | 1 | keep-class-3 | The same, for a dismiss. |
 | `lib.rs` | `ensure_vault_metadata` | 1 | keep-seeder | The vault id, minted once at creation (genesis). |
+| `lib.rs` | `bootstrap_with` | 1 | keep-device | An in-memory session id lets the worker reject an epoch map from an earlier open. It is never persisted or replayed, and `apply_command` does not reach `bootstrap_with`. |
 
 ## Mints reachable from apply (exceptions)
 

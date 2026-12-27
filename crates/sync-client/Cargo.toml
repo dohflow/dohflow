@@ -1,0 +1,18 @@
+[package]
+name = "sync-client"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "The request and response layer of the published DohFlow Sync service protocol (personal-cfo-elciw): typed operations over a small transport trait the host supplies. It names no host, opens no connection and depends on no account code."
+
+[dependencies]
+sync-core = { path = "../sync-core" }
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }

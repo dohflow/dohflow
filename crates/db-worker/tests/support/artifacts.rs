@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sync_core::artifact::{
     parse_container, ArtifactId, ArtifactKind, ArtifactReceipt, TransportPlaintext,
@@ -33,6 +33,7 @@ type ObjectKey = ([u8; 16], u64, [u8; 32]);
 #[derive(Default)]
 pub struct FakeService {
     objects: RefCell<BTreeMap<ObjectKey, Vec<u8>>>,
+    pins: RefCell<BTreeSet<ObjectKey>>,
     bound: RefCell<BTreeMap<ObjectKey, [u8; 32]>>,
     pub gets: Cell<usize>,
     /// The epoch of every put, in order: how a test shows which epochs a call wrote to.
@@ -46,20 +47,38 @@ impl FakeService {
     }
 
     pub fn lose(&self, epoch: u64, id: &ArtifactId) {
+        self.lose_in(VAULT, epoch, id);
+    }
+
+    pub fn pin(&self, vault: [u8; 16], epoch: u64, id: &ArtifactId) {
+        let key = (vault, epoch, *id.as_bytes());
+        assert!(self.objects.borrow().contains_key(&key));
+        self.pins.borrow_mut().insert(key);
+    }
+
+    pub fn lose_in(&self, vault: [u8; 16], epoch: u64, id: &ArtifactId) {
         self.objects
             .borrow_mut()
-            .remove(&(VAULT, epoch, *id.as_bytes()));
+            .remove(&(vault, epoch, *id.as_bytes()));
     }
 
     pub fn serve(&self, epoch: u64, id: &ArtifactId, bytes: Vec<u8>) {
+        self.serve_in(VAULT, epoch, id, bytes);
+    }
+
+    pub fn serve_in(&self, vault: [u8; 16], epoch: u64, id: &ArtifactId, bytes: Vec<u8>) {
         self.objects
             .borrow_mut()
-            .insert((VAULT, epoch, *id.as_bytes()), bytes);
+            .insert((vault, epoch, *id.as_bytes()), bytes);
     }
 
     pub fn corrupt(&self, epoch: u64, id: &ArtifactId) {
+        self.corrupt_in(VAULT, epoch, id);
+    }
+
+    pub fn corrupt_in(&self, vault: [u8; 16], epoch: u64, id: &ArtifactId) {
         let mut objects = self.objects.borrow_mut();
-        let bytes = objects.get_mut(&(VAULT, epoch, *id.as_bytes())).unwrap();
+        let bytes = objects.get_mut(&(vault, epoch, *id.as_bytes())).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 1;
     }
@@ -119,7 +138,10 @@ impl ArtifactTransport for FakeService {
                 ArtifactStatus {
                     artifact_id: *id,
                     present: stored.is_some(),
-                    pinned: false,
+                    pinned: self
+                        .pins
+                        .borrow()
+                        .contains(&(*vault_id, key_epoch, *id.as_bytes())),
                     receipt: stored.map(|container| {
                         let ciphertext =
                             parse_container(container, MAX_ARTIFACT_CONTAINER).unwrap();

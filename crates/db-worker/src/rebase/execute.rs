@@ -12,12 +12,15 @@
 //! the plan is recomputed with it (its group now queues), and the trial starts again from the
 //! post-pull copy. Each restart queues at least one more command, so it ends.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::sync::Arc;
 
+use super::sources::{self, TrialSources};
 use chrono::Utc;
 use rusqlite::params;
 use sync_core::envelope::{EnvelopePlaintext, IdempotencyKey, ImmutableMeta};
+use sync_core::source_batch::SourceBatch;
 use uuid::Uuid;
 
 use super::{
@@ -133,6 +136,14 @@ impl Scratch<'_> {
     /// for a command whose metadata cannot be recorded, or [`RebaseError::Db`] for a failure of
     /// the database or the filesystem. A command the new base refuses is not an error: it queues.
     pub fn rebase_local(&mut self, local: &[LocalCommand]) -> Result<Executed, RebaseError> {
+        self.rebase_local_with(local, &BTreeMap::new())
+    }
+
+    pub(crate) fn rebase_local_with(
+        &mut self,
+        local: &[LocalCommand],
+        batches: &BTreeMap<Uuid, Arc<SourceBatch>>,
+    ) -> Result<Executed, RebaseError> {
         if self.rebased {
             return Err(RebaseError::AlreadyRebased);
         }
@@ -157,21 +168,40 @@ impl Scratch<'_> {
 
         let outbox: Vec<OutboxCommand> = local.iter().map(|c| c.command.clone()).collect();
         let mut invalid: BTreeSet<Uuid> = BTreeSet::new();
-        let result = self.run_trials(local, &outbox, &post_pull, &mut invalid);
-        let (trial_path, trial, executed) = match result {
+        let result = self.run_trials(local, &outbox, &post_pull, &mut invalid, batches);
+        let (trial_path, trial, executed, sources) = match result {
             Ok(done) => done,
             Err(error) => {
                 fs::remove_file(&post_pull).ok();
                 return Err(error);
             }
         };
-        // The copy is the vault at the new head, before the local commands: it becomes the new base
-        // image (`Scratch::into_swap` strips and hashes it).
+        // Every trial needs the bindings from apply_reconciled until the next push confirms
+        // them. Only now, after the winning trial has its own copy, remove them from the
+        // rollback image. Otherwise a later rollback resurrects already confirmed entries.
+        // As in ordinary base capture, no other outbox state belongs in a base either.
+        {
+            let image = self
+                .live
+                .key
+                .open_image(&post_pull, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            image.pragma_update(None, "journal_mode", "DELETE")?;
+            image.execute("DELETE FROM sync_outbox WHERE state = 'Bound'", [])?;
+            let remaining: bool =
+                image.query_row("SELECT EXISTS(SELECT 1 FROM sync_outbox)", [], |r| r.get(0))?;
+            if remaining {
+                return Err(DbError::SelfTestFailed(
+                    "the post-pull base contains an unsettled command".to_owned(),
+                )
+                .into());
+            }
+        }
         self.new_base = Some(post_pull);
 
         // The trial becomes the scratch vault; the pre-trial copy is no longer needed.
         let old_path = std::mem::replace(&mut self.path, trial_path);
         drop(std::mem::replace(&mut self.worker, trial));
+        self.trial_sources = sources;
         fs::remove_file(&old_path).ok();
         self.rebased = true;
         Ok(executed)
@@ -183,7 +213,8 @@ impl Scratch<'_> {
         outbox: &[OutboxCommand],
         post_pull: &std::path::Path,
         invalid: &mut BTreeSet<Uuid>,
-    ) -> Result<(std::path::PathBuf, DbWorker, Executed), RebaseError> {
+        batches: &BTreeMap<Uuid, Arc<SourceBatch>>,
+    ) -> Result<(std::path::PathBuf, DbWorker, Executed, TrialSources), RebaseError> {
         let mut attempt = 0_u32;
         loop {
             attempt += 1;
@@ -192,8 +223,8 @@ impl Scratch<'_> {
             fs::remove_file(&trial_path).ok();
             copy_file_synced(post_pull, &trial_path)?;
             let trial = self.live.open_scratch(&trial_path)?;
-            match self.replay_planned(&trial, local, &planned) {
-                Ok(replayed) => {
+            match self.replay_planned(&trial, local, &planned, batches) {
+                Ok((replayed, sources)) => {
                     queue_planned(&trial, local, &planned, self.base_seq, self.head_seq)?;
                     rebuild_class_2(&trial)?;
                     return Ok((
@@ -203,6 +234,7 @@ impl Scratch<'_> {
                             plan: planned,
                             replayed,
                         },
+                        sources,
                     ));
                 }
                 Err(Refused::Command(command_id)) => {
@@ -226,8 +258,14 @@ impl Scratch<'_> {
         trial: &DbWorker,
         local: &[LocalCommand],
         planned: &Plan,
-    ) -> Result<Vec<Replayed>, Refused> {
+        batches: &BTreeMap<Uuid, Arc<SourceBatch>>,
+    ) -> Result<(Vec<Replayed>, TrialSources), Refused> {
         let mut replayed = Vec::new();
+        let mut sources = TrialSources::default();
+        let reserved = local
+            .iter()
+            .filter_map(|c| sources::writer(&c.cmd))
+            .collect();
         for entry in &planned.commands {
             if entry.disposition != Disposition::Replay {
                 continue;
@@ -240,6 +278,13 @@ impl Scratch<'_> {
                     "a planned command is not in the outbox".to_owned(),
                 ))));
             };
+            // Never seed the post-pull image or a queued-only group. A new
+            // trial starts from scratch and must prove equality again.
+            if let Some(batch) = batches.get(&command.meta.command_id) {
+                sources
+                    .carry(trial, command, batch, &reserved)
+                    .map_err(Refused::Abort)?;
+            }
             let step = StepContext {
                 applied_base_seq: Some(self.head_seq),
                 rebased_from: Some(command.old_op_seq),
@@ -252,6 +297,22 @@ impl Scratch<'_> {
                             command_id: command.meta.command_id,
                         }));
                     };
+                    let id = command.meta.command_id;
+                    sources.replayed.insert(id);
+                    if let Some(key) = sources::writer(&command.cmd) {
+                        sources::check_attach(trial, &command.meta, &command.cmd)
+                            .map_err(Refused::Abort)?;
+                        if self.base_sources.contains(&key)
+                            || self.accepted_sources.contains_key(&key)
+                            || self
+                                .pulled_commands
+                                .iter()
+                                .any(|p| sources::writer(&p.cmd) == Some(key))
+                            || sources.writers.insert(key, id).is_some()
+                        {
+                            return Err(Refused::Abort(RebaseError::LiveMovedOn));
+                        }
+                    }
                     replayed.push(Replayed {
                         command_id: command.meta.command_id,
                         old_op_seq: command.old_op_seq,
@@ -264,7 +325,7 @@ impl Scratch<'_> {
                 Err(other) => return Err(Refused::Abort(other)),
             }
         }
-        Ok(replayed)
+        Ok((replayed, sources))
     }
 }
 
@@ -354,6 +415,23 @@ pub(crate) fn command_envelope(
     payload: Vec<u8>,
     node: Uuid,
 ) -> Option<Vec<u8>> {
+    command_envelope_with(
+        meta,
+        write_set_hash,
+        payload,
+        node,
+        sync_core::envelope::BoundManifest::empty(),
+    )
+}
+
+/// [`command_envelope`] for a command that names artifacts: `delta_manifest` is what it binds.
+pub(crate) fn command_envelope_with(
+    meta: &CommandMeta,
+    write_set_hash: [u8; 32],
+    payload: Vec<u8>,
+    node: Uuid,
+    delta_manifest: sync_core::envelope::BoundManifest,
+) -> Option<Vec<u8>> {
     let actor_type = match meta.actor_type {
         ActorType::User => 1,
         ActorType::System => 2,
@@ -372,7 +450,7 @@ pub(crate) fn command_envelope(
             device_id: *node.as_bytes(),
         },
         write_set_hash,
-        delta_manifest: sync_core::envelope::BoundManifest::empty(),
+        delta_manifest,
         payload,
     };
     plaintext.encode().ok()

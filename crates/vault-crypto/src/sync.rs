@@ -86,6 +86,12 @@ impl TagSecret {
         Ok(Self(secret))
     }
 
+    /// The public commitment to compare with the destination vault's verified chain.
+    #[must_use]
+    pub fn commitment(&self) -> [u8; 32] {
+        tag_key_commitment(&self.0)
+    }
+
     /// The protected bytes, for the sealer of a key set and the custody module only.
     pub(crate) const fn secret(&self) -> &SecretBytes<32> {
         &self.0

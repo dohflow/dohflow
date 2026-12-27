@@ -319,7 +319,8 @@ impl Reconciliation {
             .collect()
     }
 
-    fn remap(&self) -> BTreeMap<Uuid, i64> {
+    /// The settled entries the tail holds: command id to the `op_seq` it had locally.
+    pub(crate) fn remap(&self) -> BTreeMap<Uuid, i64> {
         self.settled
             .iter()
             .filter(|s| s.by == SettledBy::Tail)
@@ -611,7 +612,21 @@ impl Scratch<'_> {
         envelopes: &[PulledEnvelope<'_>],
         reconciliation: &Reconciliation,
     ) -> Result<(), RebaseError> {
-        self.apply_pulled_remapping(envelopes, &reconciliation.remap())?;
+        self.apply_reconciled_with_own(envelopes, reconciliation, &BTreeMap::new())
+    }
+
+    /// [`Self::apply_reconciled`], where `confirmed` also names the device's own commands that a
+    /// push already confirmed and removed from the outbox (command id to local `op_seq`). The
+    /// caller has matched each envelope with what the device recorded.
+    pub(crate) fn apply_reconciled_with_own(
+        &mut self,
+        envelopes: &[PulledEnvelope<'_>],
+        reconciliation: &Reconciliation,
+        confirmed: &BTreeMap<Uuid, i64>,
+    ) -> Result<(), RebaseError> {
+        let mut own = reconciliation.remap();
+        own.extend(confirmed.iter().map(|(&id, &op_seq)| (id, op_seq)));
+        self.apply_pulled_remapping(envelopes, &own)?;
         self.bind_settled(&reconciliation.settled)?;
         self.cleared.extend(reconciliation.unknown.iter().copied());
         Ok(())

@@ -439,6 +439,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sync-client",
  "sync-core",
  "tempfile",
  "thiserror",
@@ -538,15 +539,20 @@ dependencies = [
  "core-ledger",
  "core-money",
  "db-worker",
+ "ed25519-dalek",
  "importer-core",
  "job-runtime",
  "observability",
  "pay-schedule",
+ "platform-mock",
+ "platform-traits",
  "semver",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
+ "sync-client",
+ "sync-core",
  "tempfile",
  "thiserror",
  "tracing",
@@ -1668,6 +1674,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "sync-client"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "sync-core",
+ "thiserror",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

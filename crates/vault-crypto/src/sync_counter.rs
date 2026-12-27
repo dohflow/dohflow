@@ -410,6 +410,36 @@ impl<'a, W: RollbackWitness> VerifiedStateGuard<'a, W> {
         Ok(())
     }
 
+    /// Raise the mark of a vault the witness already knows, from `prior`, the value the state was
+    /// judged against. Unlike [`Self::record`] it never births a mark: a witness that no longer
+    /// holds `prior` has lost or changed it, and nothing is written. Confirms the new value before
+    /// returning. Not a compare-and-set: the witness offers none.
+    ///
+    /// # Errors
+    /// [`VerifiedStateError`].
+    pub fn advance_from(
+        &self,
+        vault_id: &[u8; 16],
+        prior: &VerifiedMark,
+        mark: &VerifiedMark,
+    ) -> Result<(), VerifiedStateError> {
+        if self.witness.verified_mark(vault_id)?.as_ref() != Some(prior) {
+            return Err(VerifiedStateError::StateRolledBack);
+        }
+        if mark == prior {
+            return Ok(());
+        }
+        match self.witness.advance_verified_mark(vault_id, mark) {
+            Ok(()) => {}
+            Err(WitnessError::WouldRegress) => return Err(VerifiedStateError::StateRolledBack),
+            Err(error) => return Err(VerifiedStateError::Witness(error)),
+        }
+        if self.witness.verified_mark(vault_id)?.as_ref() != Some(mark) {
+            return Err(VerifiedStateError::StateRolledBack);
+        }
+        Ok(())
+    }
+
     /// Record that the vault has persisted `mark`. Call it **after** the state is durable, and
     /// before relying on it. Marks only move forward, and a vault the witness has never seen is
     /// born first, so a real mark is never the first value the witness holds.

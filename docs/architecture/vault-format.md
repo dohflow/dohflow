@@ -24,7 +24,7 @@ and its real-SQLCipher test are the exhaustive table and field inventory; this
 document defines the meaning and compatibility of those bytes.
 
 <!-- vault-format: spec-version=57 -->
-<!-- vault-format: schema-version=80 -->
+<!-- vault-format: schema-version=81 -->
 <!-- vault-format: envelope-version=1 -->
 <!-- vault-format: backup-write-version=2 -->
 <!-- vault-format: backup-read-versions=1,2 -->
@@ -294,6 +294,9 @@ synthetic no-app recovery test before any such public claim.
   door, and that a client MUST run the receiver checks on the exact bytes it uploads), binds the
   receiver-check rule set to `engine_version`, and adds the typed failure
   `AuthenticatedEnvelopeInvalid` to C.11. No wire layout or vector changes.
+- `spec-version = 65` (personal-cfo-elciw, no schema change; provisional: it settles at merge, in merge order with 55 to 64) records owner Decision 64 in C.9 "Publication and immutability": an imported batch is disclosed to other devices only once a finished import has its first durable local record-referencing commit or claim (a transaction added, or a match to an existing transaction confirmed); preview, parsing or an unfinished import shares nothing. The C.9 member-denial-of-service note now names the same point. Progress of later unrelated edits past an import that never qualifies is still to be designed. No wire layout, format, vector, write-set rule, `engine_version` or schema change.
+- `spec-version = 64` (personal-cfo-elciw, schema version 81; provisional: it settles at merge, in merge order with 55 to 63, and `spec-version = 58` names schema version 81 provisionally too, so whichever merges second renumbers) adds the device-local class-3 table `sync_epoch_map` (B.2), the durable home of the per-position record map of C.6 freshness rule 5 after the genesis row. The table starts empty on every vault and no existing row moves. No host calls the code that reads or extends it yet. No wire layout, write-set rule, vector or `engine_version` change, and no change to any check or rollback claim of C.6.
+- `spec-version = 63` (personal-cfo-elciw, no schema change; provisional: it settles at merge, in merge order with 55 to 62) amends C.6 freshness rule 5: a device may fetch the membership chain and the epoch chain again in every Sync cycle instead of persisting them, on four conditions. (a) It verifies both chains again in full, from the genesis it has accepted and with every check of C.6, before it seals, opens or installs anything in that cycle. (b) Rule 4 is applied first to every record it is shown, whether or not the fetch completes: a second genesis record signed by the accepted founding device, or a different record in the place of one the device holds or its witness mark names in a chain that verifies up to that place, is the fork of rule 4. (c) A fetched chain is used only if it holds every epoch record of the device's per-position record map and the two records the mark names, and the mark is raised before a newly verified state is used; a chain that only ends earlier is the older view of the "Residual" and is fetched again. (d) The per-position record map stays persisted under the witness and is judged by rule 5's table as before, by what the device holds and whatever the service shows: a lost or older map is still `StateRolledBack`. Unchanged: every check of C.6, rules 1 to 4, the witness and its birth mark, `StateRolledBack` for restored state, and every sentence rule 5 held before. No wire layout, vector, write-set rule, schema or `engine_version` change.
 - `spec-version = 62` (personal-cfo-d0utf, no schema change; provisional: it settles at merge) binds the receiver-local attachment fields of the base that the genesis-gap arming places to this device's blobs (C.8 "Arming after the export"), and adds the refusal `BlobUnreadable`. A base placed before this change could hold a row that decrypts no file on the device. No wire layout, write-set rule, vector, `engine_version` or schema changes.
 - `spec-version = 61` (personal-cfo-bxsbz.7; provisional, it settles at merge) specifies the rebase
   swap's on-disk surface: the journal and its crash-safe rename sequence, the `sync/rebase-*` working
@@ -752,6 +755,7 @@ therefore requires reviewing this inventory.
 | `sync_counter_register` | 3 | exclude | exclude | Device-local state: the durable `next_counter` of each `(vault_id, key_epoch, fingerprint, object_type)` context (C.4). A row is never 0. Written under the writer lock, so a restore rolls it back and the independent witness detects it. |
 | `sync_saved_snapshot` | 3 | exclude | exclude | Device-local state: the sealed snapshot saved beside the register for an exact-byte retransmission, with the hashes of what it was sealed from. |
 | `sync_genesis` | 3 | exclude | exclude | Device-local state: the genesis records this device minted at sync-enable, persisted before any key is installed from them, how far enabling got (`Persisted`, `Installed`, `Published`, or a terminal `VaultKnown` or `GenesisResumeLost`), the `operation_log` high-water mark of the export, and, once the genesis is `Published`, the id of the genesis snapshot and the SHA-256 of the container this device sent for it (`genesis_snapshot_id`, `genesis_container_sha256`; both or neither, NULL for a genesis recorded by an earlier build). The records never change. |
+| `sync_epoch_map` | 3 | exclude | exclude | Device-local state: the per-position epoch record map of C.6 freshness rule 5 after its first row, which for the founding device is its `sync_genesis` row at position 0. One row per later accepted epoch record, keyed by its place in the chain (`ordinal`), with the log position of its boundary (`position_be`, unsigned 64-bit big-endian, not authenticated; positions never decrease and may repeat) and the membership record it brought (NULL for a forced rotation). Sealed key sets only, never a plaintext key. Rows are only added, and are committed durably before the witness is raised. The down migration refuses a row. |
 | `sync_notices` | 3 | exclude | exclude | Device-local notices that Sync discarded something the user was in the middle of. The only kind is `import_discarded`: a received batch replaced the rows of an import still being reviewed on this device, and the staged import for that batch (`staged_transactions`, whose flag columns go with it, `staged_balances` and `staged_accounts`) was removed in the same transaction (C.9), so the user must run the import again. `source_name` is the file name the user chose, so the notice can name it; it is shown to the user and never logged. |
 | `sync_artifacts` | 3 | exclude | exclude | Device-local mapping from a class-1b artifact's service address in an epoch (`sync_artifact_id_e`) to the local identity that carries it, with the `ciphertext_sha256` this device verified when it published the artifact or fetched it (the only hash a producer binds; a cache for the no-refetch rule that never decides a verdict, C.9) and, for a producer, whether a durable receipt matched, the `transport_plaintext_sha256` of the complete transport plaintext at the address and the `logical_metadata` bytes that plaintext carried (written by a producer at its first seal and before the put, and by a receiver at materialization from the plaintext it opened; C.9 "Fixed plaintext"). `origin` (`produced` or `received`, NOT NULL, default `received`) says who sealed it: only a `produced` row is ever re-sealed from, and descriptor presence says nothing about it; a `produced` row always carries the pair. A row's `ciphertext_sha256`, `transport_plaintext_sha256` and `logical_metadata` change only together: a mapping written for an address whose row binds a different hash is a different object there (C.9's squat), so the row takes the new hash with the new object's pair, becomes `received` and loses its receipt, and a row never pairs one object's hash with another object's descriptor. A row from before the receiver stored the pair has both NULL and falls back to a fetch at a cutover (development and test vaults only). For an attachment received from a peer, the `staged_*` columns hold the receiver-local crypto fields from materialization until the attach command's `apply` creates the class-1 `attachments` row from them; the same transaction sets them to `NULL`. On a vault with a base image the fields move into a retained `attachment_staging` row (`create_applied = 1`) that the base advance clears (spec-version 57); on a vault without one the `attachments` row is the only long-lived copy of the key material. While staged, a key rotation re-wraps and re-addresses them like an `attachments` row. A backup carries the database and every blob as they are, so a restore returns a staged row together with its blob; a staged row whose blob is missing is a cache miss, and the artifact is fetched again from the retained closure. The portable export and every Sync snapshot exclude the table. Their presence is tied to `kind` = attachment, all present or all absent. |
 | `attachment_staging` | 3 | exclude | exclude | Device-local: the origin's receiver-local crypto fields (`storage_id`, `wrapped_content_key`, `content_key_nonce`, `content_nonce`, `content_alg`), the size and media type of an attachment its attach command creates, keyed by `attachment_id`, with `create_applied`. A peer's attachment stages the same fields in `sync_artifacts`. On a vault with a base image a row is retained after the Create applies, pinning the blob and keeping the wrapped key, until the base image passes the Create; a rotation re-wraps and re-addresses it. |
@@ -1996,6 +2000,43 @@ requires all of the following. The checks above are evaluated for each record
    A crash between the birth mark and the first persist, and one between the first
    persist and recording its mark, both resume without re-enrollment.
 
+   **A device may fetch the chain again instead of persisting it.** As an exception to the first
+   sentence of this rule, a device need not persist the whole membership chain and epoch chain,
+   provided that it meets conditions (a) to (d) below; nothing else in this section changes for
+   such a device.
+   - (a) At the start of every Sync cycle (one run of its exchange with the service), and before
+     it seals, opens or installs anything in that cycle, it fetches both chains in full and
+     verifies them again from the genesis it has accepted, with every check of this section. No
+     check is waived, shortened or answered from an earlier cycle, and in a cycle in which the
+     fetch or the verification does not complete the device seals, opens and installs nothing.
+   - (b) It applies rule 4 first, to every record it is shown, whether or not the fetch completes
+     and wherever a fetched chain ends. A second genesis record signed by the accepted founding
+     device is the fork of that rule, and so is a different record in the place of one the device
+     holds or its witness's mark names, in a fetched chain that verifies up to that place from the
+     genesis the device has accepted: a record's id commits to its predecessor (`prev_id`,
+     `prev_epoch_id`), so such a chain departs from the chain the device verified with a record
+     that is valid where it departs. The device halts as rule 4 says, and retains the records it
+     was shown and, of the chain it verified earlier, the records it still holds and the
+     identifiers in the mark, because it holds no more of that chain.
+   - (c) It uses a verified fetched chain, in whole or in part, only if the chain holds, each at
+     its place, every epoch record in its per-position record map and the two records a real mark
+     names with their places: the newest membership record and the newest epoch record the device
+     has verified. The mark is raised to a newly verified state's mark **before** that state is
+     used. A chain that fails this test without a fork under (b) only ends before one of those
+     records: it is the older view of the "Residual" below, not restored state and not
+     `StateRolledBack`, and the device uses nothing from it and fetches again in a later cycle.
+   - (d) It keeps the per-position record map persisted under the witness, and this rule and its
+     table judge that map as written, by what the device holds and never by what the service
+     shows, on each start and in any case before the mark is raised or a record is added to the
+     map. Against a real mark, a map that is missing, or that does not hold at its place the
+     newest epoch record the mark names, is `StateRolledBack`, even when the fetched chains hold
+     both records the mark names; no answer of the service replaces a record in the map or
+     supplies one the map has lost. Only for the two chains, where this rule and its table speak
+     of persisted verified state, does the device read the state it has just verified: the birth
+     mark is recorded before it first verifies a chain, the rows for the birth mark and for a
+     witness that holds no mark apply as written, and the rows for a real mark are replaced, for
+     those two chains alone, by (b) and (c).
+
 ### Detection and recovery
 
 When a device detects equivocation or a chain fork, **including after a forged
@@ -2324,7 +2365,11 @@ refused, or reproduced differently, refuses arming by name. Arming itself is one
 live vault: it re-reads the log's high-water mark (a command taken since aborts it), writes the
 replayed commands into the outbox as `Pending` in log order with their recorded issue times, places
 the genesis base image, and writes `sync_base` (`Ready`, position `0`) and `sync_position`
-(`snapshot_root` NULL, `next_to_apply` 1). A head that has moved past the genesis is refused; how a
+(`snapshot_root` NULL, `next_to_apply` 1). The placed base holds that same cursor and, byte for byte
+and under their own `op_seq`s, the live vault's history up to the genesis: `operation_log`,
+`provenance_links`, the replay-owned `audit_events` rows and the idempotency memos (none of the
+replayed gap, which the outbox holds), so a rebuild on it keeps the founder's trail on this device.
+None of it is in a genesis or is sent. A head that has moved past the genesis is refused; how a
 device recovers from that is not this section's.
 
 **Where the plaintext is read from.** Only a genesis is read from the live vault, at sync-enable,
@@ -2508,8 +2553,15 @@ fails it is `ArtifactClosureMismatch` at stage 9(b) of C.4: a producer that foll
 cannot produce one, so it is the producer's fault and voidable. The decoder's acceptance set is part of
 what the engine version names (C.13).
 
-**Publication and immutability.** A batch is published at the first commit that references one of its
-records, as all its parts, with a durable receipt for each before the envelope is sealed. From then on
+**Publication and immutability.** A batch is disclosed to other devices only once a **finished**
+import has its first durable local commit **or claim** that references one of its records: a
+transaction added, or a match to an existing transaction confirmed. Preview, parsing and an unfinished
+import share nothing: until then no artifact of the batch is published and no envelope names the batch
+or its records, including the commands that reference no artifact (`CreateSourceBatch`,
+`AttachSourceRecord`, `UpdateBatchState`). This is a rule about when the producer sends, with no wire
+or format change (Decision 64). How later, unrelated edits make progress past an import that never
+qualifies is **still to be designed**. The batch is then published as all its parts, with a durable
+receipt for each before the envelope that references it is sealed. From then on
 it is immutable: adding a record to it, changing a carried column, and deleting any of its rows (or
 the provenance links that name its records) are refused on every local path that is **not a command**
 (for example the staging cleanup `discard_batch` and the link deletion it performs) with a typed error,
@@ -2599,7 +2651,7 @@ the mapping with a recorded hash equal to the bound one counts as verified, and 
 residual of C.6's malicious-member class for artifacts. What it does not close: a member that holds
 `K_e` and can predict the blob an honest device will publish can squat that artifact's id with other
 bytes first, and so block that device's command. That is a member denial of service in C.6's residual
-class, with no data revealed and no replica corrupted; revoking the member (C.7) is the remedy. The same class holds a second case: a member that learns the random id of a batch a peer is still importing (an id that does not leave the peer's device before the batch's first commit) can publish a batch under it, which replaces the peer's uncommitted source rows and discards its staged import for that batch, so the import must be re-run and the user is told; nothing replicated is affected, and revoking the member is the remedy.
+class, with no data revealed and no replica corrupted; revoking the member (C.7) is the remedy. The same class holds a second case: a member that learns the random id of a batch a peer is still importing (an id that does not leave the peer's device before a finished import's first durable local commit or claim that references one of its records, "Publication and immutability" above) can publish a batch under it, which replaces the peer's uncommitted source rows and discards its staged import for that batch, so the import must be re-run and the user is told; nothing replicated is affected, and revoking the member is the remedy.
 
 **Plaintext (`SyncArtifactTransportV1`).** `label
 "dohflow/sync-artifact-transport/v1" ‖ digest sync_artifact_id ‖ u8

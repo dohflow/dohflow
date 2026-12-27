@@ -28,12 +28,15 @@
 //! bootstrap on its own, because the vault holds changes the service's snapshot lacks.
 
 use rusqlite::{params, Connection, OptionalExtension};
-use sync_core::membership::verify_chain;
+use sync_core::membership::{verify_chain, MAX_EPOCH_RECORD_LEN, MAX_MEMBERSHIP_RECORD_LEN};
 use thiserror::Error;
-use vault_crypto::sync_counter::verified_mark_of;
 
 use crate::DbError;
 use platform_traits::VerifiedMark;
+
+// The record bounds as SQL parameters: SQLite integers are signed. Both are a few KiB or MiB.
+pub(crate) const EPOCH_SQL_LIMIT: i64 = MAX_EPOCH_RECORD_LEN as i64;
+pub(crate) const MEMBERSHIP_SQL_LIMIT: i64 = MAX_MEMBERSHIP_RECORD_LEN as i64;
 
 /// How far enabling got. See the module comment for the only moves allowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -169,13 +172,13 @@ fn unavailable(_: rusqlite::Error) -> GenesisStoreError {
 /// `vault_id`, `membership_record`, `epoch_record`, `state`, `export_high_water`,
 /// `genesis_snapshot_id` and `genesis_container_sha256` as the table stores them.
 type GenesisRow = (
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    String,
+    [u8; 16],
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<GenesisState>,
     Option<i64>,
-    Option<Vec<u8>>,
-    Option<Vec<u8>>,
+    Option<[u8; 16]>,
+    Option<[u8; 32]>,
 );
 
 /// The persisted genesis, if any.
@@ -185,16 +188,19 @@ type GenesisRow = (
 pub fn load(conn: &Connection) -> Result<Option<PersistedGenesis>, GenesisStoreError> {
     let row: Option<GenesisRow> = conn
         .query_row(
-            "SELECT vault_id, membership_record, epoch_record, state, export_high_water,
+            "SELECT vault_id,
+                    CASE WHEN typeof(membership_record) = 'blob' AND length(membership_record) BETWEEN 1 AND ?1 THEN membership_record END,
+                    CASE WHEN typeof(epoch_record) = 'blob' AND length(epoch_record) BETWEEN 1 AND ?2 THEN epoch_record END,
+                    state, export_high_water,
                     genesis_snapshot_id, genesis_container_sha256
              FROM sync_genesis WHERE singleton = 1",
-            [],
+            params![MEMBERSHIP_SQL_LIMIT, EPOCH_SQL_LIMIT],
             |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
                     r.get(2)?,
-                    r.get(3)?,
+                    r.get_ref(3)?.as_str().ok().and_then(GenesisState::parse),
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
@@ -206,21 +212,15 @@ pub fn load(conn: &Connection) -> Result<Option<PersistedGenesis>, GenesisStoreE
     row.map(
         |(vault_id, membership_record, epoch_record, state, high_water, snapshot_id, digest)| {
             Ok(PersistedGenesis {
-                vault_id: vault_id
-                    .try_into()
-                    .map_err(|_| GenesisStoreError::Corrupt)?,
-                membership_record,
-                epoch_record,
-                state: GenesisState::parse(&state).ok_or(GenesisStoreError::Corrupt)?,
+                vault_id,
+                membership_record: membership_record.ok_or(GenesisStoreError::Corrupt)?,
+                epoch_record: epoch_record.ok_or(GenesisStoreError::Corrupt)?,
+                state: state.ok_or(GenesisStoreError::Corrupt)?,
                 export_high_water: high_water
                     .map(|mark| u64::try_from(mark).map_err(|_| GenesisStoreError::Corrupt))
                     .transpose()?,
-                genesis_snapshot_id: snapshot_id
-                    .map(|id| id.try_into().map_err(|_| GenesisStoreError::Corrupt))
-                    .transpose()?,
-                genesis_container_sha256: digest
-                    .map(|d| d.try_into().map_err(|_| GenesisStoreError::Corrupt))
-                    .transpose()?,
+                genesis_snapshot_id: snapshot_id,
+                genesis_container_sha256: digest,
             })
         },
     )
@@ -387,24 +387,17 @@ pub fn advance(
 }
 
 /// The mark of the verified Sync state this vault holds: `None` when it holds none, otherwise the
-/// mark of the chain the persisted records verify to (one positioned epoch record, the genesis's).
-/// This is the `loaded` value `VerifiedStateGuard::check` compares with the witness.
+/// mark of the whole epoch map (the genesis and every row after it, `sync_epoch_map`).
+///
+/// It judges nothing against a witness; [`crate::DbWorker::admit_sync`] does.
 ///
 /// # Errors
-/// [`GenesisStoreError::Corrupt`] if the persisted records do not verify as a chain for the vault.
+/// [`GenesisStoreError::Corrupt`] if the records do not verify as a map for the vault.
 pub fn loaded_verified_mark(conn: &Connection) -> Result<Option<VerifiedMark>, GenesisStoreError> {
-    let Some(held) = load(conn)? else {
-        return Ok(None);
-    };
-    let state = verify_chain(
-        &held.vault_id,
-        &[held.membership_record.as_slice()],
-        &[held.epoch_record.as_slice()],
-    )
-    .map_err(|_| GenesisStoreError::Corrupt)?;
-    Ok(Some(
-        verified_mark_of(&state, 1).ok_or(GenesisStoreError::Corrupt)?,
-    ))
+    crate::sync_epoch_map::loaded_mark(conn).map_err(|error| match error {
+        crate::sync_epoch_map::EpochMapError::Corrupt => GenesisStoreError::Corrupt,
+        _ => GenesisStoreError::Unavailable,
+    })
 }
 
 impl crate::DbWorker {

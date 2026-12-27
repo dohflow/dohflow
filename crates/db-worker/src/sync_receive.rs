@@ -30,6 +30,7 @@ use vault_crypto::sync_artifact::OpenedArtifact;
 use vault_crypto::sync_artifact_flow::{fetch, FetchError};
 use vault_crypto::sync_envelope::EpochKey;
 
+use crate::sync_delta::ArtifactAccess;
 use crate::sync_materialize::{BatchPartRef, MaterializeError};
 use crate::DbWorker;
 
@@ -77,6 +78,35 @@ pub fn receive_delta(
     refs: &[PayloadRef],
     live: &LiveClosure,
 ) -> Result<Received, ReceiveError> {
+    let access = ArtifactAccess {
+        transport,
+        permit: &|| true,
+    };
+    receive_delta_with(worker, &access, key, delta, refs, live, None)
+}
+
+/// A cycle must preserve staging until installation, even if a later fetch fails.
+pub(crate) fn receive_delta_permitted(
+    worker: &DbWorker,
+    access: &ArtifactAccess<'_>,
+    key: &EpochKey,
+    delta: &BoundManifest,
+    refs: &[PayloadRef],
+    live: &LiveClosure,
+    inherited: &std::collections::BTreeSet<crate::sync_materialize::SourceKey>,
+) -> Result<Received, ReceiveError> {
+    receive_delta_with(worker, access, key, delta, refs, live, Some(inherited))
+}
+
+fn receive_delta_with(
+    worker: &DbWorker,
+    access: &ArtifactAccess<'_>,
+    key: &EpochKey,
+    delta: &BoundManifest,
+    refs: &[PayloadRef],
+    live: &LiveClosure,
+    inherited: Option<&std::collections::BTreeSet<crate::sync_materialize::SourceKey>>,
+) -> Result<Received, ReceiveError> {
     // 1. The live-hash rule, before any request.
     for entry in delta.entries() {
         let id = ArtifactId::from_derived(entry.id);
@@ -95,7 +125,10 @@ pub fn receive_delta(
     let mut producer_fault: Option<Mismatch> = None;
     for entry in delta.entries() {
         let id = ArtifactId::from_derived(entry.id);
-        match fetch(transport, key, &id, &entry.ciphertext_sha256) {
+        if !(access.permit)() {
+            return Err(ReceiveError::NotDeterminable(FetchError::Unavailable));
+        }
+        match fetch(access.transport, key, &id, &entry.ciphertext_sha256) {
             Ok(artifact) => opened.push((id, entry.ciphertext_sha256, artifact)),
             Err(error) => match error.mismatch(id) {
                 Some(mismatch) => {
@@ -158,7 +191,8 @@ pub fn receive_delta(
         let batch = join(batch_id, &blobs)
             .map_err(|_| ReceiveError::Mismatch(Mismatch::BatchNotCanonical(*batch_id)))?;
         let refs: Vec<BatchPartRef> = parts.iter().map(|(part, _)| part.clone()).collect();
-        let discarded = worker.materialize_batch(key.key_epoch(), &refs, &batch, live)?;
+        let discarded =
+            worker.materialize_batch_with(key.key_epoch(), &refs, &batch, live, inherited)?;
         received.discarded_imports += discarded.len();
         received.batches += 1;
     }

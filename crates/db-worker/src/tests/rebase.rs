@@ -1205,6 +1205,244 @@ mod executor {
     }
 
     #[test]
+    fn only_the_winning_trial_can_supply_a_parser_run() {
+        use crate::tests::restore_question::upload;
+        for fault in [
+            "",
+            "refuse",
+            "remove",
+            "nullable",
+            "status",
+            "record",
+            "parent",
+            "queue-parent",
+        ] {
+            let (_dir, live, account, path) = live_with_base();
+            let up = upload(&live, account, &[(1, -700), (2, -900)]);
+            let id = up.batch.as_uuid();
+            // Deliberate UUID reuse across tables; both Attach commands must
+            // supply their own rows. Neither creates the run.
+            live.lock()
+                .conn
+                .execute(
+                    "INSERT INTO parser_runs (id,source_batch_id,parser_name,parser_version,
+                    bytes_in,records_out,status,started_at)
+                 VALUES (?1,?1,'csv','1',12,2,'ok','2026-01-01T00:00:00Z')",
+                    [id],
+                )
+                .unwrap();
+            let batch = std::sync::Arc::new(
+                crate::sync_produce::local_batch(&live.lock().conn, id.as_bytes()).unwrap(),
+            );
+            let mut uses = std::collections::BTreeMap::new();
+            let group = meta().correlation_id;
+            for n in [1, 2] {
+                let mut m = meta();
+                m.correlation_id = group;
+                uses.insert(m.command_id, batch.clone());
+                issue(&live, m, up.commit(&live, n, true, None));
+            }
+            let independent = issue(
+                &live,
+                meta(),
+                liquid_account_cmd(AccountId::new(), Currency::Usd, 500),
+            );
+            let image = live.capture_preservation().unwrap();
+            let mut local = image.local().to_vec();
+            if fault == "refuse" || fault == "queue-parent" {
+                // The second consumer fails after the first has inserted U.
+                let last = local
+                    .iter_mut()
+                    .rev()
+                    .find(|c| uses.contains_key(&c.meta.command_id))
+                    .unwrap();
+                if let WriteCommand::CommitImportedTransaction { account_id, .. } = &mut last.cmd {
+                    *account_id = AccountId::new();
+                }
+                if fault == "queue-parent" {
+                    for c in &mut local[..3] {
+                        c.command.correlation_id = group;
+                    }
+                }
+            }
+            let mut s = live.rollback_to(5, &path).unwrap();
+            let done = s.rebase_local_with(&local, &uses).unwrap();
+            assert!(done
+                .replayed
+                .iter()
+                .any(|r| r.command_id == independent.meta.command_id));
+            if matches!(fault, "refuse" | "queue-parent") {
+                assert_eq!(
+                    done.plan.queued().count(),
+                    if fault == "refuse" { 2 } else { 5 }
+                );
+                assert_eq!(s.trial_insertions(), 0);
+                assert_eq!(
+                    s.worker()
+                        .lock()
+                        .conn
+                        .query_row("SELECT count(*) FROM parser_runs", [], |r| r
+                            .get::<_, i64>(0))
+                        .unwrap(),
+                    0
+                );
+                if fault == "queue-parent" {
+                    assert!(s.overlay_class3(&image).is_err());
+                }
+                continue;
+            }
+            assert_eq!(s.trial_insertions(), 1);
+            let sql = match fault {
+                "remove" => "DELETE FROM parser_runs",
+                "nullable" => "UPDATE parser_runs SET limit_hit='max_bytes'",
+                "status" => "UPDATE parser_runs SET status='parse_error'",
+                "record" => "UPDATE source_records SET normalized_json='[]'",
+                "parent" => {
+                    "PRAGMA foreign_keys=OFF;
+                    UPDATE parser_runs SET source_batch_id=zeroblob(16); PRAGMA foreign_keys=ON;"
+                }
+                _ => {
+                    s.overlay_class3(&image).unwrap();
+                    continue;
+                }
+            };
+            s.worker().lock().conn.execute_batch(sql).unwrap();
+            assert!(matches!(
+                s.overlay_class3(&image),
+                Err(RebaseError::BlockedLocalState(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_committed_staged_row_cannot_outlive_its_queued_commit() {
+        use crate::rebase::BlockCause;
+        for refused in [false, true] {
+            let (_dir, live, account, path) = live_with_base();
+            let up = crate::tests::restore_question::upload(&live, account, &[(1, -700)]);
+            let staged = crate::ingestion::stage_transaction(
+                &live.lock().conn,
+                &crate::ingestion::NewStagedTransaction {
+                    source_record_id: up.rows[0].record.as_uuid(),
+                    proposed_account_id: Some(account.as_uuid()),
+                    posted_at: "2026-03-04",
+                    transaction_date: None,
+                    amount_minor: -700,
+                    currency: "USD",
+                    normalized_merchant: Some("merchant"),
+                    description: Some("COFFEE"),
+                    imported_category: None,
+                    txn_fingerprint: "file|1",
+                    row_ordinal: 1,
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                live.commit_staged(meta(), crate::StagedTransactionId::from_uuid(staged), true)
+                    .unwrap(),
+                crate::StagedDecision::Committed(_)
+            ));
+            let image = live.capture_preservation().unwrap();
+            let mut local = image.local().to_vec();
+            if refused {
+                // Only the commit is refused: its parent and record replay.
+                let commit = local
+                    .iter_mut()
+                    .find_map(|c| match &mut c.cmd {
+                        WriteCommand::CommitImportedTransaction { account_id, .. } => {
+                            Some(account_id)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                *commit = AccountId::new();
+            }
+            let mut s = live.rollback_to(5, &path).unwrap();
+            let done = s.rebase_local(&local).unwrap();
+            assert_eq!(done.plan.queued().count(), usize::from(refused));
+            let result = s.overlay_class3(&image);
+            if refused {
+                let Err(RebaseError::BlockedLocalState(blocked)) = result else {
+                    panic!("an orphaned committed row was installed: {result:?}");
+                };
+                assert_eq!(blocked.table, "staged_transactions");
+                assert!(matches!(
+                    blocked.cause,
+                    BlockCause::MissingReference {
+                        target: "ledger_transactions",
+                        ..
+                    }
+                ));
+            } else {
+                result.unwrap();
+                let committed: i64 = s
+                    .worker()
+                    .lock()
+                    .conn
+                    .query_row(
+                        "SELECT count(*) FROM staged_transactions st
+                           JOIN ledger_transactions lt ON lt.id = st.committed_transaction_id
+                          WHERE st.id = ?1",
+                        [staged],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(committed, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_attach_must_supply_its_requested_id_not_a_hash_alias() {
+        for alias in [false, true] {
+            let (_dir, live, account, path) = live_with_base();
+            let up = crate::tests::restore_question::upload(&live, account, &[(1, -700)]);
+            let first = issue(&live, meta(), up.commit(&live, 1, true, None));
+            let id = crate::SourceRecordId::new();
+            let hash_id = if alias { up.rows[0].record } else { id };
+            issue(
+                &live,
+                meta(),
+                WriteCommand::AttachSourceRecord {
+                    id,
+                    batch_id: up.batch,
+                    external_id: None,
+                    source_hash: format!("sha256:{}", hash_id.as_uuid()),
+                    normalized_json: "{}".into(),
+                    parse_confidence_bps: Some(10_000),
+                },
+            );
+            let batch =
+                crate::sync_produce::local_batch(&live.lock().conn, up.batch.as_uuid().as_bytes())
+                    .unwrap();
+            let uses = std::collections::BTreeMap::from([(
+                first.meta.command_id,
+                std::sync::Arc::new(batch),
+            )]);
+            let image = live.capture_preservation().unwrap();
+            let mut s = live.rollback_to(5, &path).unwrap();
+            let replay = s.rebase_local_with(image.local(), &uses);
+            if alias {
+                assert!(replay.is_err());
+            } else {
+                replay.unwrap();
+                assert_eq!(s.trial_insertions(), 0);
+                s.overlay_class3(&image).unwrap();
+                assert_eq!(
+                    crate::sync_produce::local_batch(
+                        &s.worker().lock().conn,
+                        up.batch.as_uuid().as_bytes()
+                    )
+                    .unwrap()
+                    .records
+                    .len(),
+                    2
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_scratch_beside_the_live_vault_shares_its_sync_directory_and_never_reconciles_it() {
         // 04b's #291 F2: a scratch placed in the live vault's own directory has the live vault's
         // `sync/` as its Sync directory. Opening it must not reconcile that directory: a copy of
@@ -1557,6 +1795,85 @@ mod restore_question_rebase {
             "the claim won here: its rows created transactions"
         );
         (dir, live, up, claim_id, before)
+    }
+
+    /// The replayed claim and rows no-op, so their committed staged rows name no transaction.
+    /// That is the known lost-claim state `skip_dangling_staged_rows` settles, not a block.
+    #[test]
+    fn a_replayed_no_op_commit_keeps_its_committed_staged_rows_for_settlement() {
+        let (dir, live, up, _claim, _) = local_claim_that_loses();
+        for row in &up.rows {
+            let staged = crate::ingestion::stage_transaction(
+                &live.lock().conn,
+                &crate::ingestion::NewStagedTransaction {
+                    source_record_id: row.record.as_uuid(),
+                    proposed_account_id: Some(up.account.as_uuid()),
+                    posted_at: "2026-03-04",
+                    transaction_date: None,
+                    amount_minor: row.minor,
+                    currency: "USD",
+                    normalized_merchant: Some("merchant"),
+                    description: Some("COFFEE"),
+                    imported_category: None,
+                    txn_fingerprint: &format!("file|{}", row.ordinal),
+                    row_ordinal: i64::from(row.ordinal),
+                },
+            )
+            .unwrap();
+            let transaction = up.ledger_id(&live, row.ordinal);
+            live.lock()
+                .conn
+                .execute(
+                    "UPDATE staged_transactions
+                        SET commit_status = 'committed', committed_transaction_id = ?2
+                      WHERE id = ?1",
+                    rusqlite::params![staged, transaction],
+                )
+                .unwrap();
+        }
+        let dismissal = sealed_by_another_device(&live, &dir, "device-b.db", &dismiss_cmd(&live));
+        let image = live.capture_preservation().unwrap();
+        let (mut scratch, executed, _) = rebase(&live, &dir, &[&dismissal]);
+        assert_eq!(executed.plan.queued().count(), 0);
+        scratch.overlay_class3(&image).unwrap();
+        assert_eq!(
+            scratch
+                .worker()
+                .skip_dangling_staged_rows(FILE_FINGERPRINT)
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn claim_before_commit_is_a_consumer_not_a_record_writer() {
+        let (dir, live, up, claim, _) = local_claim_that_loses();
+        let batch = std::sync::Arc::new(
+            crate::sync_produce::local_batch(&live.lock().conn, up.batch.as_uuid().as_bytes())
+                .unwrap(),
+        );
+        let image = live.capture_preservation().unwrap();
+        let uses: std::collections::BTreeMap<_, _> = image
+            .local()
+            .iter()
+            .filter(|c| {
+                matches!(
+                    &c.cmd,
+                    WriteCommand::CommitImportedTransaction { .. }
+                        | WriteCommand::ClaimImportAnyway { .. }
+                )
+            })
+            .map(|c| (c.meta.command_id, batch.clone()))
+            .collect();
+        assert!(uses.contains_key(&claim));
+        let mut s = live
+            .rollback_to(5, &dir.path().join("rebase").join("claim.db"))
+            .unwrap();
+        let done = s.rebase_local_with(image.local(), &uses).unwrap();
+        assert!(done.replayed.iter().any(|r| r.command_id == claim));
+        assert_eq!(s.trial_insertions(), 0);
+        s.overlay_class3(&image).unwrap();
+        assert_eq!(transactions(s.worker()), transactions(&live));
     }
 
     #[test]
@@ -3617,6 +3934,147 @@ mod overlay {
     }
 
     #[test]
+    fn account_and_balance_reviews_need_sources_even_without_transactions() {
+        for table in ["staged_accounts", "staged_balances"] {
+            let w = world();
+            let (batch, record) = source(&w.live);
+            let id = Uuid::now_v7();
+            if table == "staged_accounts" {
+                exec(
+                    &w.live,
+                    "INSERT INTO staged_accounts(id,source_batch_id,created_at)
+                    VALUES(?1,?2,'t')",
+                    params![id, batch],
+                );
+            } else {
+                exec(&w.live,"INSERT INTO staged_balances(id,source_record_id,observed_at,balance_minor,currency,created_at)
+                    VALUES(?1,?2,'t',500,'USD','t')",params![id,record]);
+            }
+            let (mut scratch, image) = ready(&w);
+            scratch.overlay_class3(&image).unwrap();
+            assert_eq!(row_count(scratch.worker(), table, id), 1);
+            assert_eq!(row_count(scratch.worker(), "source_batches", batch), 1);
+            assert_eq!(row_count(scratch.worker(), "source_records", record), 1);
+        }
+    }
+
+    /// A peer's workflow update to an inherited batch wins when this device is only a holder of
+    /// the batch (a direct run, no review). With an open review the two cannot both stand.
+    #[test]
+    fn an_accepted_workflow_update_is_not_overwritten_by_mere_inheritance() {
+        for reviewing in [false, true] {
+            let mut held = Uuid::nil();
+            let w = world_with(|live| {
+                let (batch, record) = source(live);
+                held = batch;
+                exec(
+                    live,
+                    "INSERT INTO parser_runs (id,source_batch_id,parser_name,parser_version,
+                        bytes_in,records_out,status,started_at)
+                     VALUES (?1,?2,'csv','1',12,2,'ok','2026-01-01T00:00:00Z')",
+                    params![Uuid::now_v7(), batch],
+                );
+                if reviewing {
+                    let account: Uuid = live
+                        .lock()
+                        .conn
+                        .query_row("SELECT id FROM accounts LIMIT 1", [], |r| r.get(0))
+                        .unwrap();
+                    stage(
+                        live,
+                        record,
+                        AccountId::from_uuid(account),
+                        Uuid::now_v7(),
+                        5,
+                    );
+                }
+            });
+            let device_b = other_device(&w.live, &w.dir);
+            let sealed = seal(
+                device_b.worker(),
+                &meta(),
+                &WriteCommand::UpdateBatchState {
+                    batch_id: SourceBatchId::from_uuid(held),
+                    status: "committed".to_owned(),
+                    staged_count: 2,
+                    committed_count: 2,
+                    skipped_count: 0,
+                },
+            );
+            let image = w.live.capture_preservation().unwrap();
+            let mut scratch = w.live.rollback_to(5, &w.scratch).unwrap();
+            scratch.apply_pulled(&[sealed.pulled(6)]).unwrap();
+            scratch.rebase_local(image.local()).unwrap();
+            let result = scratch.overlay_class3(&image);
+            if reviewing {
+                assert!(matches!(
+                    blocked(result.unwrap_err()).cause,
+                    BlockCause::SourceIdCollision {
+                        kind: "source_batches",
+                        ..
+                    }
+                ));
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    count(
+                        scratch.worker(),
+                        &format!(
+                            "SELECT COUNT(*) FROM source_batches WHERE id = x'{}'
+                                AND status = 'committed' AND committed_count = 2",
+                            hex(held)
+                        )
+                    ),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn even_identical_pulled_creation_is_not_local_ownership() {
+        let w = world();
+        let (batch, _, _) = in_flight_import(&w);
+        let issuer = meta();
+        let device_b = other_device(&w.live, &w.dir);
+        let sealed = seal(
+            device_b.worker(),
+            &issuer,
+            &WriteCommand::CreateSourceBatch {
+                id: SourceBatchId::from_uuid(batch),
+                source_type: "other".into(),
+                source_name: Some("fake import".into()),
+                file_fingerprint: None,
+                parser_version: None,
+                connector_connection_id: None,
+            },
+        );
+        let mut scratch = w.live.rollback_to(5, &w.scratch).unwrap();
+        scratch.apply_pulled(&[sealed.pulled(6)]).unwrap();
+        let (status, created, updated): (String, String, String) = scratch
+            .worker()
+            .lock()
+            .conn
+            .query_row(
+                "SELECT status,created_at,updated_at FROM source_batches WHERE id=?1",
+                [batch],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        exec(
+            &w.live,
+            "UPDATE source_batches SET status=?1,created_at=?2,updated_at=?3 WHERE id=?4",
+            params![status, created, updated, batch],
+        );
+        let image = w.live.capture_preservation().unwrap();
+        scratch.rebase_local(image.local()).unwrap();
+        assert!(matches!(
+            blocked(scratch.overlay_class3(&image).unwrap_err()).cause,
+            BlockCause::SourceIdCollision { .. }
+        ));
+    }
+
+    #[test]
     fn a_same_id_source_row_from_a_pulled_envelope_blocks_with_a_typed_cause() {
         let w = world();
         let (batch, _record, _staged) = in_flight_import(&w);
@@ -3654,7 +4112,7 @@ mod overlay {
     }
 
     #[test]
-    fn a_source_row_a_local_command_names_is_never_carried_this_way() {
+    fn a_replayed_parent_supports_direct_staging_but_not_a_dangling_reference() {
         let w = world();
         // A local import written through the bus: the batch is named by an outbox command.
         let batch = Uuid::now_v7();
@@ -3685,9 +4143,17 @@ mod overlay {
         let mut scratch = w.live.rollback_to(5, &w.scratch).unwrap();
         scratch.rebase_local(image.local()).unwrap();
         // The replay wrote the batch itself; the overlay does not copy the live one over it.
+        let report = scratch.overlay_class3(&image).unwrap();
+        assert_eq!(report.table("source_batches").unwrap().inserted, 0);
+        assert_eq!(row_count(scratch.worker(), "source_records", record), 1);
+        w.live.lock().conn.execute_batch("PRAGMA foreign_keys=OFF; UPDATE staged_transactions SET source_record_id=zeroblob(16) WHERE row_ordinal=8; PRAGMA foreign_keys=ON;").unwrap();
+        let image = w.live.capture_preservation().unwrap();
+        let mut scratch = w
+            .live
+            .rollback_to(5, &w.scratch.with_extension("dangling.db"))
+            .unwrap();
+        scratch.rebase_local(image.local()).unwrap();
         let report = scratch.overlay_class3(&image).unwrap_err();
-        // The record (not named by any command) cannot be carried without a batch of its own: the
-        // staged row's reference is what blocks, never a copy of a row an envelope names.
         let blocked = blocked(report);
         assert!(matches!(
             blocked.cause,
@@ -4035,6 +4501,31 @@ mod overlay {
             ),
             1
         );
+    }
+
+    #[test]
+    fn the_epoch_map_the_live_vault_gained_since_the_base_survives_the_swap() {
+        let w = world_with(|live| {
+            exec(
+                live,
+                "INSERT INTO sync_epoch_map (ordinal, position_be, epoch_record)
+                 VALUES (2, ?1, x'01')",
+                [3_u64.to_be_bytes()],
+            );
+        });
+        drift(&w);
+        exec(
+            &w.live,
+            "INSERT INTO sync_epoch_map (ordinal, position_be, epoch_record)
+             VALUES (3, ?1, x'02')",
+            [9_u64.to_be_bytes()],
+        );
+        let (mut scratch, image, _executed, _local) =
+            rebase(&w, other_account(), &rename(w.account, "From device B"));
+        let rows = |worker: &DbWorker| count(worker, "SELECT COUNT(*) FROM sync_epoch_map");
+        assert_eq!(rows(scratch.worker()), 1, "the base's older copy");
+        scratch.overlay_class3(&image).unwrap();
+        assert_eq!(rows(scratch.worker()), 2);
     }
 
     #[test]
@@ -4839,8 +5330,7 @@ mod overlay {
     }
 
     #[test]
-    fn the_decided_rows_of_an_import_still_in_progress_travel_with_it_and_a_finished_import_does_not(
-    ) {
+    fn decided_rows_keep_their_dependencies_even_without_an_open_sibling() {
         let w = world();
         let (batch, record, _staged) = in_flight_import(&w);
         // A second record of the same import was already skipped; the import is still in progress.
@@ -4865,8 +5355,7 @@ mod overlay {
         assert_eq!(row_count(scratch.worker(), "source_records", record), 1);
         assert_eq!(row_count(scratch.worker(), "source_records", record2), 1);
 
-        // An import whose every staged row is decided is not in progress: nothing of it is
-        // carried, so its staged rows have nothing to point at.
+        // Even outside the open-review filter, the skipped row still has an FK.
         let w = world();
         let (_batch, record, staged) = in_flight_import(&w);
         exec(
@@ -4875,15 +5364,12 @@ mod overlay {
             params![staged],
         );
         let (mut scratch, image) = ready(&w);
-        let blocked = blocked(scratch.overlay_class3(&image).unwrap_err());
-        assert!(matches!(
-            blocked.cause,
-            BlockCause::MissingReference {
-                target: "source_records",
-                ..
-            }
-        ));
-        assert_eq!(row_count(scratch.worker(), "source_records", record), 0);
+        scratch.overlay_class3(&image).unwrap();
+        assert_eq!(row_count(scratch.worker(), "source_records", record), 1);
+        assert_eq!(
+            row_count(scratch.worker(), "staged_transactions", staged),
+            1
+        );
     }
 
     #[test]
@@ -5095,6 +5581,42 @@ mod overlay {
                 )
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn begin_swap_refuses_a_capture_taken_before_the_epoch_map_grew() {
+        let w = world();
+        drift(&w);
+        let image = w.live.capture_preservation().unwrap();
+        exec(
+            &w.live,
+            "INSERT INTO sync_epoch_map (ordinal, position_be, epoch_record)
+             VALUES (2, ?1, x'01')",
+            [3_u64.to_be_bytes()],
+        );
+        assert!(matches!(
+            w.live.begin_swap(&image),
+            Err(RebaseError::LiveMovedOn)
+        ));
+    }
+
+    #[test]
+    fn a_frozen_writer_admits_and_appends_no_epoch_record() {
+        use crate::sync_epoch_map::EpochMapError;
+
+        let w = world();
+        drift(&w);
+        let witness = platform_mock::MockWitness::new();
+        let basis = w.live.admit_sync(&witness).unwrap();
+        let append = || w.live.append_epoch_records(&witness, &basis, &[]);
+        assert_eq!(append(), Err(EpochMapError::NotExtendable));
+
+        let image = w.live.capture_preservation().unwrap();
+        w.live.begin_swap(&image).unwrap();
+        assert_eq!(w.live.admit_sync(&witness), Err(EpochMapError::Unavailable));
+        assert_eq!(append(), Err(EpochMapError::Unavailable));
+        w.live.abort_swap().unwrap();
+        assert_eq!(append(), Err(EpochMapError::NotExtendable));
     }
 
     #[test]
