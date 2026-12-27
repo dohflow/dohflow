@@ -11,9 +11,9 @@
 //!
 //! What it proves, and what it does not:
 //! * A cancel of a queued job is terminal at once and the job never runs.
-//! * A cancel racing a real scheduled backup, at many offsets, leaves only whole artifacts: every
-//!   file in the destination is a complete `.pcfobk` with a matching verified receipt, no temp
-//!   leftovers, and nothing at all when the job never ran.
+//! * A cancel of a real scheduled backup, released at each point of the export in turn, leaves only
+//!   whole artifacts: every file in the destination is a complete `.pcfobk` with a matching verified
+//!   receipt, no temp leftovers, and nothing at all when the request landed before the commit.
 //! * A cancel during a provider fetch stops the refresh within the SLA without waiting for the
 //!   provider, writes nothing (no rows, stamp, cursor or notice change) and is recorded as
 //!   cancelled; the abandoned fetch's late result never reaches the commit and the connection's
@@ -26,10 +26,10 @@
 //!   or whose bundle and receipt exist, is recorded as succeeded, never cancelled. The same marker
 //!   keeps a failure after the writes began, with a cancel pending, recorded as failed
 //!   (`crates/db-worker/tests/durable_jobs.rs` runs that against the real store).
-//! * The terminal state is durable: after the vault is closed and reopened the job is still
-//!   cancelled and is not claimed again.
+//! * The terminal state is durable: after the vault is closed and reopened the job has the same
+//!   outcome (cancelled, or succeeded when the request was too late) and is not claimed again.
 //! * Queued cancels are terminal at once and their P99 is under the 500 ms SLA (live: one indexed
-//!   write, about a hundred times under the bound). The latency of the cancel path around a RACE
+//!   write, about a hundred times under the bound). The latency of the cancel path around an export
 //!   is the two `#[ignore]`d perf cases, because absolute timings fail under load. Nothing in CI
 //!   runs them (the perf-budget job builds only db-worker and job-runtime): run them by hand, one
 //!   at a time, `cargo test --test job_cancellation -- --ignored --exact --test-threads=1 <name>`;
@@ -37,22 +37,22 @@
 //!
 //! The backup export reads the job's cancellation at its checkpoints (personal-cfo-g3m.29): between
 //! blob reads, after the snapshot, between the manifest and frame steps, around the seal, each
-//! megabyte written, and before the read-back, the verification and the receipt. The race case below
-//! cancels a real run at many offsets, but a small vault finishes inside a few milliseconds, so the
-//! proof that EVERY checkpoint leaves the destination untouched is
-//! `finance-kernel/tests/backup_cancel.rs`, which cancels at each one in turn. A backup that has
-//! completed (written, verified, receipted) is reported as `Committed`, so a cancel that arrives after
-//! it is too late and the job stays succeeded (the case below that lands the cancel in that window).
+//! megabyte written, and before the read-back, the verification and the receipt. Nothing here times a
+//! cancel with a sleep: the test's thread is released to cancel right after a chosen read, so the
+//! outcome is fixed while the request still overlaps the export's next step. A request released after
+//! the last read is too late, and so is one that arrives once the backup has completed (written,
+//! verified, receipted): it is reported as `Committed` and the job stays succeeded.
+//! (`finance-kernel/tests/backup_cancel.rs` proves the same checkpoints without the job runtime.)
 
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use app_lib::backup_job::backup_job_execution_observed;
+use app_lib::backup_job::{backup_job_execution_checkpointed, backup_job_execution_observed};
 use app_lib::connector_attention::{encode, AttentionEntry, AttentionKind};
 use app_lib::connector_refresh::{
     refresh_job_id, run_due_connector_refresh, run_due_connector_refresh_observed,
@@ -236,6 +236,9 @@ fn assert_whole_or_nothing(kernel: &Kernel, destination: &Path) -> usize {
     for entry in &history {
         assert!(entry.verified, "an unverified receipt is a partial commit");
         let file = Path::new(&entry.destination);
+        kernel
+            .verify_unattended_backup(file, entry.backup_id)
+            .unwrap_or_else(|error| panic!("{file:?} is not the receipt's whole bundle: {error}"));
         let on_disk = fs::metadata(file)
             .unwrap_or_else(|_| panic!("a receipt without its artifact: {file:?}"))
             .len();
@@ -266,51 +269,236 @@ fn a_queued_backup_cancelled_before_it_runs_never_runs_and_writes_nothing() {
     );
 
     let report = run_due(kernel, dispatcher.as_ref(), "after-cancel");
-    assert_eq!((report.attempted, report.succeeded), (0, 0), "{report:?}");
-    assert_eq!(assert_whole_or_nothing(kernel, &fixture.destination), 0);
     assert!(
         !kernel.cancel_job(BACKUP_JOB_ID).unwrap(),
         "cancelling an already cancelled job is a no-op, not an error"
     );
+    drop(guard);
+    assert_settled(
+        fixture,
+        &report,
+        (0, 0, 0, 0),
+        JobState::Cancelled,
+        finance_kernel::JobOutcome::Cancelled,
+        0,
+    );
 }
 
-/// What one race observed.
-struct RaceOutcome {
+/// What one job run and its row must look like, then the same after the vault is closed and reopened:
+/// the report, the row, a whole bundle and receipt for each artifact, and nothing claimed or written
+/// again.
+fn assert_settled(
+    fixture: BackupFixture,
+    report: &finance_kernel::JobRunReport,
+    // (attempted, succeeded, failed, cancelled)
+    counts: (u64, u64, u64, u64),
+    state: JobState,
+    outcome: finance_kernel::JobOutcome,
+    artifacts: usize,
+) {
+    assert_eq!(
+        (
+            report.attempted,
+            report.succeeded,
+            report.failed,
+            report.cancelled
+        ),
+        counts,
+        "{report:?}"
+    );
+    let (files, receipts) = {
+        let guard = fixture.state.lock_controller().unwrap();
+        let kernel = guard.kernel().unwrap();
+        let row = kernel.durable_job(BACKUP_JOB_ID).unwrap().unwrap();
+        assert_eq!((row.state, row.last_outcome), (state, Some(outcome)));
+        assert_eq!(
+            assert_whole_or_nothing(kernel, &fixture.destination),
+            artifacts
+        );
+        (
+            destination_files(&fixture.destination),
+            kernel.backup_history().unwrap(),
+        )
+    };
+
+    let path = fixture.vault_path();
+    drop(fixture.state);
+    let reopened = AppState::new(VaultController::open(&path));
+    unlock_vault_impl(&reopened, PASSWORD.to_owned()).expect("unlock reopened vault");
+    let guard = reopened.lock_controller().unwrap();
+    let kernel = guard.kernel().unwrap();
+    let row = kernel.durable_job(BACKUP_JOB_ID).unwrap().unwrap();
+    assert_eq!(
+        (row.state, row.last_outcome),
+        (state, Some(outcome)),
+        "the outcome is durable"
+    );
+    let again = run_due(kernel, reopened.job_dispatcher().as_ref(), "after-reopen");
+    assert_eq!(again.attempted, 0, "not claimed again: {again:?}");
+    assert_eq!(
+        destination_files(&fixture.destination),
+        files,
+        "the reopen wrote nothing"
+    );
+    assert!(
+        kernel.backup_history().unwrap() == receipts,
+        "the reopen changed the receipts"
+    );
+    assert_eq!(
+        assert_whole_or_nothing(kernel, &fixture.destination),
+        artifacts
+    );
+}
+
+/// How long either thread of a gated run waits for the other before it fails instead of hanging.
+const GATE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The real backup export, cancelled from the test's thread at one chosen point. A "look" is one read
+/// the export makes of its cancel token, counted from 1.
+struct CancelsAfterALook {
+    /// The request is released right after this look has read the token; 0 is after the claim and
+    /// before the export. The export then runs on into the next step, so the request and the step
+    /// overlap, and stops to wait for it only at the following look (or, after the last look, once
+    /// the export has finished).
+    after: usize,
+    looks: AtomicUsize,
+    /// Tells the test thread to cancel now.
+    release: Mutex<mpsc::Sender<()>>,
+    /// The test thread's `cancel_job` has returned.
+    requested: Mutex<mpsc::Receiver<()>>,
+}
+
+impl CancelsAfterALook {
+    /// The handler, the receiver that says "cancel now" and the sender that says "done".
+    fn new(after: usize) -> (Arc<Self>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (release, released) = mpsc::channel();
+        let (done, requested) = mpsc::channel();
+        let handler = Arc::new(Self {
+            after,
+            looks: AtomicUsize::new(0),
+            release: Mutex::new(release),
+            requested: Mutex::new(requested),
+        });
+        (handler, released, done)
+    }
+
+    fn release_the_cancel(&self) {
+        self.release.lock().unwrap().send(()).expect("test thread");
+    }
+
+    /// Block until the request is durable and the runner's watcher has raised the job's token.
+    fn wait_for_the_token(&self, cancellation: &CancellationToken) {
+        self.requested
+            .lock()
+            .unwrap()
+            .recv_timeout(GATE_DEADLINE)
+            .expect("the cancel request never returned");
+        let deadline = Instant::now() + GATE_DEADLINE;
+        while !cancellation.is_cancelled() {
+            assert!(
+                Instant::now() < deadline,
+                "the watcher never raised the token"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+impl JobHandler<Kernel> for CancelsAfterALook {
+    fn kind(&self) -> &'static str {
+        BACKUP_JOB_KIND
+    }
+
+    fn should_run(&self, job: &JobRecord, _context: &Kernel) -> bool {
+        job.id == BACKUP_JOB_ID
+    }
+
+    fn execute(
+        &self,
+        job: &JobRecord,
+        cancellation: &CancellationToken,
+        kernel: &Kernel,
+    ) -> JobExecution {
+        if self.after == 0 {
+            self.release_the_cancel();
+            self.wait_for_the_token(cancellation);
+        }
+        backup_job_execution_checkpointed(
+            job,
+            cancellation,
+            kernel,
+            &|look| {
+                let number = self.looks.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.after > 0 && number == self.after.saturating_add(1) {
+                    self.wait_for_the_token(cancellation);
+                }
+                let seen = look();
+                if number == self.after {
+                    self.release_the_cancel();
+                }
+                seen
+            },
+            &|| {
+                if self.looks.load(Ordering::SeqCst) == self.after {
+                    self.wait_for_the_token(cancellation);
+                }
+            },
+        )
+    }
+}
+
+/// How many looks an uncancelled export of the fixture vault makes. The last one is the last look
+/// before the receipt, which is the commit.
+fn export_looks() -> usize {
+    let fixture = backup_fixture();
+    let (handler, _released, _done) = CancelsAfterALook::new(usize::MAX);
+    let dispatcher = JobDispatcher::<Kernel>::new();
+    dispatcher.register(handler.clone()).unwrap();
+    let guard = fixture.state.lock_controller().unwrap();
+    let report = run_due(guard.kernel().unwrap(), &dispatcher, "count-looks");
+    assert_eq!(report.succeeded, 1, "{report:?}");
+    let looks = handler.looks.load(Ordering::SeqCst);
+    assert!(looks >= 10, "the export lost checkpoints: {looks} looks");
+    looks
+}
+
+/// One gated run and what it measured.
+struct GatedRun {
+    fixture: BackupFixture,
+    report: finance_kernel::JobRunReport,
     /// How long the `cancel_job` call itself took.
     call: Duration,
     /// How long the runner took to return after the cancel was requested.
     to_terminal: Duration,
-    /// Whether the scheduler claimed and started the backup.
-    attempted: bool,
-    /// Whether the scheduler recorded the running job as cancelled.
-    recorded_cancelled_run: bool,
-    /// Whole artifacts left in the destination.
-    artifacts: usize,
 }
 
-/// One race: a runner thread executes the real scheduled backup while the main thread cancels it
-/// `offset` after the runner started. Everything that must hold at every offset is asserted here;
-/// what a caller wants beyond that comes back in the outcome.
-fn race_one_backup(offset: Duration, window: &str) -> RaceOutcome {
+/// A runner thread executes the real scheduled backup and this thread cancels it right after look
+/// `after` (see [`CancelsAfterALook`]).
+fn cancel_one_backup(after: usize, window: &str) -> GatedRun {
     let fixture = backup_fixture();
-    let dispatcher = fixture.state.job_dispatcher();
+    let (handler, released, done) = CancelsAfterALook::new(after);
+    let dispatcher = JobDispatcher::<Kernel>::new();
+    dispatcher.register(handler).unwrap();
     let (call, to_terminal, report) = {
         let guard = fixture.state.lock_controller().unwrap();
         let kernel = guard.kernel().unwrap();
-        let executor: &dyn JobExecutor<Kernel> = dispatcher.as_ref();
+        let dispatcher = &dispatcher;
         thread::scope(|scope| {
-            let (done_tx, done_rx) = std::sync::mpsc::channel::<Instant>();
             let runner = scope.spawn(move || {
-                let report = run_due(kernel, executor, window);
-                let _ = done_tx.send(Instant::now());
-                report
+                let report = run_due(kernel, dispatcher, window);
+                (report, Instant::now())
             });
-            thread::sleep(offset);
+            released
+                .recv_timeout(GATE_DEADLINE)
+                .unwrap_or_else(|_| panic!("the export never reached look {after}"));
             let requested_at = Instant::now();
-            kernel.cancel_job(BACKUP_JOB_ID).expect("cancel request");
+            assert!(
+                kernel.cancel_job(BACKUP_JOB_ID).expect("cancel request"),
+                "a running job accepts the request"
+            );
             let call = requested_at.elapsed();
-            let report = runner.join().expect("runner joins");
-            let finished_at = done_rx.recv().expect("runner reported");
+            done.send(()).expect("runner thread");
+            let (report, finished_at) = runner.join().expect("runner joins");
             (
                 call,
                 finished_at.saturating_duration_since(requested_at),
@@ -318,74 +506,79 @@ fn race_one_backup(offset: Duration, window: &str) -> RaceOutcome {
             )
         })
     };
-    let attempted = report.attempted > 0;
-
-    let guard = fixture.state.lock_controller().unwrap();
-    let kernel = guard.kernel().unwrap();
-    let row = kernel.durable_job(BACKUP_JOB_ID).unwrap().unwrap();
-    assert_eq!(
-        row.state,
-        JobState::Cancelled,
-        "the request wins, whenever it landed"
-    );
-    let artifacts = assert_whole_or_nothing(kernel, &fixture.destination);
-    if !attempted {
-        assert_eq!(artifacts, 0, "a job that never ran left something behind");
-    }
-    drop(guard);
-
-    // Durable: close the vault, reopen it, and the job is still cancelled and not claimed again.
-    let path = fixture.vault_path();
-    let destination = fixture.destination.clone();
-    let before = destination_files(&destination);
-    drop(fixture.state);
-    let reopened = AppState::new(VaultController::open(&path));
-    unlock_vault_impl(&reopened, PASSWORD.to_owned()).expect("unlock reopened vault");
-    let dispatcher = reopened.job_dispatcher();
-    let guard = reopened.lock_controller().unwrap();
-    let kernel = guard.kernel().unwrap();
-    let row = kernel.durable_job(BACKUP_JOB_ID).unwrap().unwrap();
-    assert_eq!(row.state, JobState::Cancelled, "the checkpoint is durable");
-    assert_eq!(
-        row.last_outcome,
-        Some(finance_kernel::JobOutcome::Cancelled)
-    );
-    let again = run_due(kernel, dispatcher.as_ref(), "after-reopen");
-    assert_eq!(
-        again.attempted, 0,
-        "a cancelled job is not claimed again: {again:?}"
-    );
-    assert_eq!(
-        destination_files(&destination),
-        before,
-        "the reopen wrote nothing"
-    );
-    assert_whole_or_nothing(kernel, &destination);
-    RaceOutcome {
+    GatedRun {
+        fixture,
+        report,
         call,
         to_terminal,
-        attempted,
-        recorded_cancelled_run: report.cancelled > 0,
-        artifacts,
     }
 }
 
-/// Offsets that straddle the real export: before it starts, while it runs, after it finished.
-const RACE_OFFSETS_MS: &[u64] = &[0, 1, 2, 4, 8, 16, 32, 64];
-
+/// A request released after the claim, or after any look but the last, lands before the commit.
 #[test]
 fn a_backup_cancelled_at_any_moment_leaves_only_whole_artifacts_and_a_durable_cancelled_job() {
-    let mut ran = 0;
-    for (index, offset) in RACE_OFFSETS_MS.iter().enumerate() {
-        let outcome = race_one_backup(Duration::from_millis(*offset), &format!("race-{index}"));
-        if outcome.attempted {
-            ran += 1;
-        }
+    for after in 0..export_looks() {
+        let run = cancel_one_backup(after, &format!("race-{after}"));
+        assert_settled(
+            run.fixture,
+            &run.report,
+            (1, 0, 0, 1),
+            JobState::Cancelled,
+            finance_kernel::JobOutcome::Cancelled,
+            0,
+        );
     }
-    // The sweep is only meaningful if it covered the start of the work.
-    assert!(
-        ran > 0,
-        "no offset let the backup start, so the whole-artifact check never saw an artifact"
+}
+
+/// The export never looks again after its last look, so a request released there is too late: it
+/// overlaps the receipt write, and the backup is kept and recorded as succeeded.
+#[test]
+fn a_backup_cancelled_after_the_last_look_is_recorded_succeeded_with_its_bundle_and_receipt() {
+    let last = export_looks();
+    let run = cancel_one_backup(last, "after-last-look");
+    {
+        let guard = run.fixture.state.lock_controller().unwrap();
+        assert!(
+            !guard
+                .kernel()
+                .unwrap()
+                .job_cancellation_requested(BACKUP_JOB_ID)
+                .unwrap(),
+            "the late request is cleared, not left pending"
+        );
+    }
+    assert_settled(
+        run.fixture,
+        &run.report,
+        (1, 1, 0, 0),
+        JobState::Succeeded,
+        finance_kernel::JobOutcome::Succeeded,
+        1,
+    );
+}
+
+/// A request after the job finished cancels the recurring schedule and leaves the finished backup.
+#[test]
+fn a_cancel_after_the_backup_job_finished_cancels_the_schedule_and_keeps_the_bundle() {
+    let fixture = backup_fixture();
+    let report = {
+        let guard = fixture.state.lock_controller().unwrap();
+        let kernel = guard.kernel().unwrap();
+        let report = run_due(kernel, fixture.state.job_dispatcher().as_ref(), "finishes");
+        assert_eq!(
+            kernel.durable_job(BACKUP_JOB_ID).unwrap().unwrap().state,
+            JobState::Succeeded
+        );
+        assert!(kernel.cancel_job(BACKUP_JOB_ID).unwrap());
+        report
+    };
+    assert_settled(
+        fixture,
+        &report,
+        (1, 1, 0, 0),
+        JobState::Cancelled,
+        finance_kernel::JobOutcome::Cancelled,
+        1,
     );
 }
 
@@ -435,14 +628,12 @@ fn queued_cancels_are_terminal_when_the_call_returns_and_p99_is_under_the_sla() 
 fn backup_cancel_path_latency_is_under_the_sla_at_p99() {
     let mut calls = Vec::new();
     let mut to_terminal = Vec::new();
+    let last = export_looks();
     for round in 0..3 {
-        for (index, offset) in RACE_OFFSETS_MS.iter().enumerate() {
-            let outcome = race_one_backup(
-                Duration::from_millis(*offset),
-                &format!("perf-{round}-{index}"),
-            );
-            calls.push(outcome.call);
-            to_terminal.push(outcome.to_terminal);
+        for after in 0..=last {
+            let run = cancel_one_backup(after, &format!("perf-{round}-{after}"));
+            calls.push(run.call);
+            to_terminal.push(run.to_terminal);
         }
     }
     assert!(
@@ -461,8 +652,6 @@ fn backup_cancel_path_latency_is_under_the_sla_at_p99() {
     );
 }
 
-/// The contract for a cancel that lands while the backup export is running: the runner returns
-/// within the SLA and, if it recorded the running job as cancelled, nothing was committed.
 /// A handler for the real backup kind that lands a cancel request exactly after the export has
 /// completed and before its result is reported, then waits until the runner's watcher has raised the
 /// job's token (so the runner's cancellation override would fire for anything but a committed result).
@@ -515,21 +704,18 @@ fn a_backup_cancelled_after_it_completed_is_recorded_succeeded_with_its_bundle_a
 
     let report = run_due(kernel, &dispatcher, "cancel-after-export");
 
-    assert_eq!((report.succeeded, report.cancelled), (1, 0), "{report:?}");
-    let row = kernel.durable_job(BACKUP_JOB_ID).unwrap().unwrap();
-    assert_eq!(row.state, JobState::Succeeded);
-    assert_eq!(
-        row.last_outcome,
-        Some(finance_kernel::JobOutcome::Succeeded)
-    );
-    assert_eq!(
-        assert_whole_or_nothing(kernel, &fixture.destination),
-        1,
-        "the completed bundle and its receipt are there"
-    );
     assert!(
         !kernel.job_cancellation_requested(BACKUP_JOB_ID).unwrap(),
         "the late request is cleared, not left pending"
+    );
+    drop(guard);
+    assert_settled(
+        fixture,
+        &report,
+        (1, 1, 0, 0),
+        JobState::Succeeded,
+        finance_kernel::JobOutcome::Succeeded,
+        1,
     );
 }
 
@@ -795,21 +981,28 @@ fn a_crash_after_a_failed_backup_receipt_with_a_cancel_pending_recovers_as_faile
     fs::set_permissions(&destination, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// The contract for a cancel that lands while the backup export is running: the runner returns within
+/// the SLA and nothing was committed. Each request is released as a step of the export begins, so every
+/// step, the seal included, is inside one of the measured spans.
 #[test]
 fn a_backup_cancelled_mid_export_stops_within_the_sla_and_commits_nothing() {
-    for (index, offset) in RACE_OFFSETS_MS.iter().enumerate() {
-        let outcome = race_one_backup(Duration::from_millis(*offset), &format!("mid-{index}"));
-        if outcome.recorded_cancelled_run {
+    for after in 0..export_looks() {
+        let run = cancel_one_backup(after, &format!("mid-{after}"));
+        assert_eq!(run.report.cancelled, 1, "look {after}: {:?}", run.report);
+        {
+            let guard = run.fixture.state.lock_controller().unwrap();
+            let kernel = guard.kernel().unwrap();
             assert_eq!(
-                outcome.artifacts, 0,
-                "offset {offset} ms: the run was recorded as cancelled but its backup was committed"
-            );
-            assert!(
-                outcome.to_terminal < SLA,
-                "offset {offset} ms: the cancelled run took {:?} to return",
-                outcome.to_terminal
+                assert_whole_or_nothing(kernel, &run.fixture.destination),
+                0,
+                "look {after}: the run was recorded as cancelled but its backup was committed"
             );
         }
+        assert!(
+            run.to_terminal < SLA,
+            "look {after}: the cancelled run took {:?} to return",
+            run.to_terminal
+        );
     }
 }
 
