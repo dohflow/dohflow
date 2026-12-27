@@ -1,7 +1,7 @@
 # Vault format
 
-This is the public format authority for DohFlow data. It has two kinds of
-content, kept apart on purpose:
+This is the public format authority for DohFlow data. It has shipped and
+specified content, kept apart on purpose:
 
 - **Part A** describes the formats the application writes and reads today: the
   local vault, its key hierarchy, the schema, and the `.pcfobk` backup.
@@ -9,6 +9,8 @@ content, kept apart on purpose:
   carry. Both are **not implemented**.
 - **Part C** specifies the cryptographic framing, the canonical encodings and the
   Sync wire formats behind them. It is **not implemented** either.
+- **Part D** specifies the device-local record that keeps an unshared import on
+  its device. It is **not implemented**.
 
 # Part A — Local vault and backup (shipped)
 
@@ -294,6 +296,7 @@ synthetic no-app recovery test before any such public claim.
   door, and that a client MUST run the receiver checks on the exact bytes it uploads), binds the
   receiver-check rule set to `engine_version`, and adds the typed failure
   `AuthenticatedEnvelopeInvalid` to C.11. No wire layout or vector changes.
+- `spec-version = 66` (personal-cfo-elciw, spec only; provisional: it settles at merge, in merge order with 55 to 65; schema version 82, provisional, for the device-local tables the build adds) adds Part D (private import history: terms, the Sync lifecycle mode contract, the migration 82 schema and recording contract, and retirement), records owner Decision 74 beside Decision 64 in C.9 "Publication and immutability", and qualifies C.9's staging bounds: they refuse a write while Sync is enabled, and while it is off the batch is accepted, marked and named at enable or re-enable. The part cap, canonical split, whole-batch delivery and receiver checks are unchanged. Nothing is implemented; the build updates the version pins and fixtures. No wire layout, format, vector, write-set rule, `engine_version` or current schema change.
 - `spec-version = 65` (personal-cfo-elciw, no schema change; provisional: it settles at merge, in merge order with 55 to 64) records owner Decision 64 in C.9 "Publication and immutability": an imported batch is disclosed to other devices only once a finished import has its first durable local record-referencing commit or claim (a transaction added, or a match to an existing transaction confirmed); preview, parsing or an unfinished import shares nothing. The C.9 member-denial-of-service note now names the same point. Progress of later unrelated edits past an import that never qualifies is still to be designed. No wire layout, format, vector, write-set rule, `engine_version` or schema change.
 - `spec-version = 64` (personal-cfo-elciw, schema version 81; provisional: it settles at merge, in merge order with 55 to 63, and `spec-version = 58` names schema version 81 provisionally too, so whichever merges second renumbers) adds the device-local class-3 table `sync_epoch_map` (B.2), the durable home of the per-position record map of C.6 freshness rule 5 after the genesis row. The table starts empty on every vault and no existing row moves. No host calls the code that reads or extends it yet. No wire layout, write-set rule, vector or `engine_version` change, and no change to any check or rollback claim of C.6.
 - `spec-version = 63` (personal-cfo-elciw, no schema change; provisional: it settles at merge, in merge order with 55 to 62) amends C.6 freshness rule 5: a device may fetch the membership chain and the epoch chain again in every Sync cycle instead of persisting them, on four conditions. (a) It verifies both chains again in full, from the genesis it has accepted and with every check of C.6, before it seals, opens or installs anything in that cycle. (b) Rule 4 is applied first to every record it is shown, whether or not the fetch completes: a second genesis record signed by the accepted founding device, or a different record in the place of one the device holds or its witness mark names in a chain that verifies up to that place, is the fork of rule 4. (c) A fetched chain is used only if it holds every epoch record of the device's per-position record map and the two records the mark names, and the mark is raised before a newly verified state is used; a chain that only ends earlier is the older view of the "Residual" and is fetched again. (d) The per-position record map stays persisted under the witness and is judged by rule 5's table as before, by what the device holds and whatever the service shows: a lost or older map is still `StateRolledBack`. Unchanged: every check of C.6, rules 1 to 4, the witness and its birth mark, `StateRolledBack` for restored state, and every sentence rule 5 held before. No wire layout, vector, write-set rule, schema or `engine_version` change.
@@ -2531,16 +2534,20 @@ test against the column manifest makes the new column say so.
 **Parts and the bounds.** The blob of one part is at most `2^22` bytes (4 MiB), far under the
 service's `max_artifact_bytes`, **with no exception**, because the inputs are bounded where they enter
 the vault: the canonical JSON of one source record (all its columns, B.3 encoding) is at most `2^20`
-bytes, and a batch's own columns together with all its parser runs are at most `2^20` bytes. A record
-over its bound is refused at staging, and a batch whose columns and runs would pass theirs refuses the
-parser run that would pass it, each with a typed error (`SourceRecordTooLarge`,
-`SourceBatchHeaderTooLarge`) before the row enters the vault; nothing that reached the vault is
-refused at publish. Part 0 (the batch columns, every parser run and at least one record) therefore
-always fits, and so does every later part, which holds at least one record. A batch is split
+bytes, and a batch's own columns together with all its parser runs are at most `2^20` bytes. Both
+bounds are inclusive; they are enforced on writes while Sync is **enabled** on the device (Part D.2),
+and before a batch is admitted to Sync. While enabled, a record over its bound is refused at staging,
+and a write that would take a batch's columns and runs over theirs, the batch's creation included, is
+refused, each with a typed error (`SourceRecordTooLarge`, `SourceBatchHeaderTooLarge`) before the row
+enters the vault. While Sync is **off**, the vault accepts otherwise valid input in full; if, and only
+if, a record or a batch's columns and runs exceed their bound, it durably marks the batch as oversize
+and names it when Sync is enabled or re-enabled, never first at publish; an oversize batch is not
+admitted. For every admitted batch, Part 0 (the batch columns, every parser run and at least one
+record) therefore always fits, and so does every later part, which holds at least one record. A batch is split
 deterministically from its rows alone: part 0 holds the batch columns and the parser runs, then
 records are added in ascending `id` order, and a part is closed when adding the next record's canonical
-JSON would pass `2^22`. The same rows always give the same parts, and **a batch of any size is carried
-whole: never refused and never truncated**. Each part has its own address (C.3: its `storage_id_raw`
+JSON would pass `2^22`. The same rows always give the same parts, and **an admitted batch of any total
+size is carried whole: never refused and never truncated**. Each part has its own address (C.3: its `storage_id_raw`
 is the keyed hash of its own blob bytes) and its own sealed object; all the parts of a batch are
 published together.
 
@@ -2559,9 +2566,23 @@ transaction added, or a match to an existing transaction confirmed. Preview, par
 import share nothing: until then no artifact of the batch is published and no envelope names the batch
 or its records, including the commands that reference no artifact (`CreateSourceBatch`,
 `AttachSourceRecord`, `UpdateBatchState`). This is a rule about when the producer sends, with no wire
-or format change (Decision 64). How later, unrelated edits make progress past an import that never
-qualifies is **still to be designed**. The batch is then published as all its parts, with a durable
-receipt for each before the envelope that references it is sealed. From then on
+or format change (Decision 64).
+
+Under Decision 74, later **unrelated** edits may sync past a private preview (Part D.1: an import
+that is not both finished and qualified, so one with a match but no finish is still a preview), while
+ordinary edits keep their relative order; an edit that depends on the held work, or whose
+independence is not established, waits with it. Only a new transaction or a real match records a
+qualification, possibly before the import finishes, and an automatic duplicate merge is a match; a
+conflict, a discrepancy alone, a failed or a skipped attempt does not. An import qualifies to be
+shared only when it is also finished. A discarded import that was never shared stays
+discarded through catch-up, with a local discard record. Re-uploading a previously voided file
+without importing it does not share the restore question; shared questions that already exist are
+unaffected. Part D gives the terms and the local contract; none of it is implemented, and none of it
+changes the wire.
+
+A batch that is finished, qualified and admitted to Sync (Part D.2) is then
+published as all its parts, with a durable receipt for each before the envelope that references it is
+sealed. From then on
 it is immutable: adding a record to it, changing a carried column, and deleting any of its rows (or
 the provenance links that name its records) are refused on every local path that is **not a command**
 (for example the staging cleanup `discard_batch` and the link deletion it performs) with a typed error,
@@ -3394,3 +3415,231 @@ the canonical manifest whose bytes the export vectors seal.
 <!-- sync-vector: export_object_ciphertext_1=e16256a8851d0f66d0d8360b4064c104cb83cb0242e4850f900b98a927230e2beec4c55f1c4be66873e4a82b69 -->
 <!-- sync-vector: export_manifest_json=7b226170705f76657273696f6e223a22646f68666c6f772d302e332e30222c22617274696661637473223a5b5d2c22666f726d6174223a22646f68666c6f772d706f727461626c652d6578706f7274222c22666f726d61745f76657273696f6e223a2231222c22696e76656e746f72795f76657273696f6e223a2231222c226f626a6563745f636f756e74223a2232222c226f626a65637473223a5b7b226368756e6b223a2230222c22636970686572746578745f6c656e677468223a223435222c22636970686572746578745f736861323536223a2261366133396434316139656666333262653639626365376563373865376564666332376433383761396130376262366663653336666131356238646133316136222c22696e646578223a2231222c2270617468223a22646174612f6163636f756e74732e6a736f6e6c227d5d2c22736368656d615f76657273696f6e223a223535222c227461626c6573223a5b7b22636c617373223a2231222c22636f6c756d6e73223a5b7b226b696e64223a2274657874222c226e616d65223a226964227d2c7b226b696e64223a2274657874222c226e616d65223a226e616d65227d5d2c226e616d65223a226163636f756e7473222c22726f775f636f756e74223a2231222c22736861323536223a2266383134323961336333383632666137653463646361656439323462666339303439303931633466666566376537626230636364383439363065353233356562227d5d7d -->
 <!-- sync-vector: export_manifest_ciphertext=ff7c9d0f8f9d38240cc360284be24fb83451202bbb6d0980af71e19cea06f1a518130d91aee2c3aa3546cf7a3f5e73f99ac01d83d59749450e1c8987e4619b790695149664649d88470b509912a26c6856d733c0a1a4376f2c0e0c19cde5274ddd21fa985a419210256dd739b4ae6baf14ad0d4438876baefa46439eb38b9f1e7d62bc3c7b3f813076b69151cd5520359c929660e13385896ea03532ed126d5cf9f5eb2da291f52bf8575653033fe8237a9605e1224969cab2808d280b05f90e881e909843a5fb4e03a3b8d3ff496af8c0937eec8563b2fed4f0bf3bb789b6221f743a111b0fa9fd7dc69cde6a2dd0ce63c0a69fa3dcad09f37e980d4e0e340aed9bcd9c1399b3d72e9b475661f7e3a836c7f768e32fece07186c55932876b7823c30d096369262cfa73347d0f42d6af0439553ce5483b4adac8ef0f6e6f6a2f68e8b56a89d3c49cf0ba26d267f6977ff2c567f84aa90f272d3ba412f7812ffa444b1a899a7d8f2fb63f0a2d73520a8cc45f4be1f8efc1c22eaf8e4e5e592f0fe1b5aebba7898c39cf729725b8ae63eff7f217908339c27f96d79876868d52121a04ba3d993b3cec88c695d628d709a684a7a038717907f95b9957193965b718ab72c30878b925118eecde79f33f13c94eb0949d63903e55db9e4099eb39fa1247ecf8e169f4a577c71208a619bc2b96895b0d0fbd2b1eb9fd4f393bde7e597e4fe4edba70eb99be4ce97ed90501c7e269782d65c9def1727dc69c592925437acad2d54a12f818a6f133b33911c3262fc3c7de671ba611 -->
+
+# Part D — Private import history (specified, not implemented)
+
+Nothing in this part is implemented: no build has migration 82, records these
+facts or retires a preview. It is the contract for keeping an import on the device
+that made it until it qualifies to be shared (C.9 "Publication and
+immutability", owner Decisions 64 and 74), and for discarding one that never did.
+It adds no wire layout, command, payload, write-set rule or `engine_version`
+change.
+
+## D.1 Terms
+
+- A batch is **finished** when its importer's successful final step has made the
+  complete inventory of its records and parser runs durable. A manual producer
+  says so explicitly. A failed or interrupted run does not finish by inference,
+  and a resumed run rechecks its exact inputs. A closed input takes no additions
+  or changes to carried columns (C.9): later input starts a new batch.
+  Workflow-only status and counts are not carried columns.
+- A batch is **qualified** by an actual, durable local new transaction, or by a
+  confirmed match: an automatic equal-identity `merged` decision, even when the
+  content-keyed decision already exists, or a successful record-bound claim,
+  which counts at the winning `import_anyway` transition and makes no
+  transaction for the purpose. A claim request, a stale or losing answer, a
+  conflict, a discrepancy, a voided no-op, a duplicate screening or flag, a
+  failure, a skip, a review, marking a staged row, and status or counts alone
+  never qualify.
+- Qualification may come before the batch finishes. The batch is shared only when
+  it is both finished and qualified, and then as a whole: one qualifying record
+  releases the entire input, not only the reviewed rows.
+- A **private preview** is a batch that is not both.
+
+## D.2 Lifecycle mode contract
+
+The device's Sync setting for a vault is **enabled** or **off**, and it is
+authoritative.
+
+- **Armed is recording state, not consent.** Off with a retained base is off.
+  Enabled while offline, or before arming, is enabled.
+- The mode is not a caller's boolean and is not inferred from the outbox,
+  connectivity or the base. A writer that depends on it reads it serialized with
+  the write and checks it again at commit. An unknown mode is a typed state
+  error, never permission to publish.
+- **Bounds.** In both modes the writer measures canonical JSON before the insert,
+  against C.9's bounds (`2^20` bytes each, inclusive: exactly `2^20` passes with no
+  flag, one byte more is an excess):
+  - when a batch is **created**, its initial header: the carried columns together
+    with any parser runs written with it, even when there is no run and no record
+    yet. An excess is refused or flagged by that write, atomically with the batch,
+    and never deferred until a child arrives;
+  - before each record is inserted, that record;
+  - before each parser run is inserted, the prospective header: the carried columns
+    and **all** the runs including the new one, counting the separators (one byte
+    for each run).
+
+  What an excess does depends on the mode:
+  - **Enabled:** an excess refuses that write with `SourceRecordTooLarge` or
+    `SourceBatchHeaderTooLarge`. It leaves no member, log row, memo, outbox row
+    or finish. Earlier committed steps stay incomplete and are not released by
+    the failure.
+  - **Off:** only those two outcomes become flags on the batch
+    (`oversize_record`, `oversize_header`) instead of errors. The input is
+    accepted in full, through finish and review, with no splitting, truncation,
+    dropped runs or relaxed validation, and its content bindings are computed
+    over the full canonical fields. A failed flag write rolls back its input.
+  - A flag is never cleared: not by a retry, finishing, qualification, turning
+    Sync off or on, reopening, a local backup, or a rebuild of the vault.
+    Qualification does not override it. These are local admission rules: apply of
+    a shared command does not refuse differently from one replica to another.
+- **Enable and re-enable.** After the device's witness is admitted, and before an
+  enable or re-enable reports success, mints, exports, resumes a saved attempt or
+  makes any external request, the client checks every batch that is not retired,
+  including an unfinished preview, under writer exclusion. It checks the flags
+  against the complete effective rows and runs and also finds an excess that
+  carries no flag. A refusal names each oversize batch and which bound or bounds
+  it passed, in stable id order, with no names, paths or content, leaves Sync off
+  and preserves the saved work: nothing is reserved, staged, probed or sent. An
+  excess is named even when a missing proof or inconsistent facts hold admission
+  as well, and those never pass. Turning Sync from off to on runs the same check
+  when the device is already armed. A pass allows the change to enabled bounds
+  under the same exclusion, is void if the mode or inventory changes before it
+  is used, and is run again after a restart or resume. No lock is held across a
+  network wait. A racing oversize write either commits while off and blocks the
+  enable, or sees enabled bounds and is refused. Every direct publisher is held
+  to the same check.
+- The check discards nothing. Only a successful retirement (D.4) removes a batch
+  from it, and a qualified batch is never discarded to allow an enable.
+
+**Not specified here.** The interface, storage and transitions of the setting
+belong to the Sync lifecycle and are not defined by this part; D.2 cannot be
+built without them.
+
+**Not decided.** No remedy is specified for a **qualified** batch that carries a
+flag: it cannot be retired, so enabling stays refused.
+
+## D.3 Schema and recording contract (migration 82)
+
+Migration **82**, `private_import_history`, is provisional: it takes the next free
+number if another migration lands first. It is additive, one migration
+transaction with foreign-key checks on, with no class-1 backfill, no edit of
+earlier SQL or hashes and no read-model rewrite. Its relations are device-local
+class 3. There is one vault per database: every key and join is scoped to it and
+validated against `vault_metadata`. Ids are checked 16-byte BLOB UUIDs, keys are
+non-null, enums are constrained, ordinals are positive integers, digests have
+exact lengths and optional tuples are all set or all NULL. The relation names are
+fixed.
+
+| Relation and key within the vault | Content and invariants |
+| --- | --- |
+| `private_imports` / `batch_id` | The local origin operation or seed; the original Create id (unique); the input phase `open`, `finished` or `failed`; a revision; the closed canonical-input digest and record and run counts, present only when finished; the first qualifying member with its actual outcome, effective record, and target transaction or question and generation; the first publication-intent id if frozen; `oversize_record` and `oversize_header` (NOT NULL, checked 0 or 1, initially 0), each observed excess OR-ed in with the accepted effective input and revision in one transaction. Facts only move forward; `failed` is terminal and is not finished. A local batch id is never reused. Flags stay on retired history; only an exactly validated retirement leaves the enable check. |
+| `private_import_members` / `batch_id`, `kind`, `member_id` | The exact typed inventory: commands, effective records, parser runs, staged rows by table and associated operations, each with its original order, parent or owner, originating command or direct writer, requested-to-effective aliases, content binding, actual per-command result (nonqualifiers included), ties to a question and generation, correlation and cause. Reverse lookups are indexed. One source child has one owner; command dependencies are explicit many-to-many edges, never duplicated ownership by guess. Ids and bindings are kept, not a second copy of the raw file. |
+| `private_import_discards` / `local_origin`, `batch_id` | An immutable retirement: a unique action id; the cause, `explicit` or a separately validated `received_replacement`; the captured revision; the digest of the exact ordered retired member set and its counts; local time; the removed count. The member rows stay, locked, as its inventory, with original command ids and idempotency bindings. No foreign key to deletable staging or source rows or to a volatile `op_seq`. No UPDATE or DELETE path, including when Sync is turned off. A later accepted object is never merged with a retired local one. |
+| `sync_publication_units` / `unit_id` and `sync_publication_members` / `unit_id`, `ordinal` | Durable local intent recorded before the first external effect: the kind (log, genesis, snapshot, cutover, artifact repair), vault and device, epoch, verified base and head, engine and schema, capture binding, state; the ordered command identities, tags, exact container references and bindings, and the frozen set of batches, parts and attachments, with the saved snapshot's identity where it applies. It links the existing sealed outbox, mapping, receipt and saved-file storage and duplicates no secret. At most one log unit is outstanding per vault. Prepared and unsent, `Approved`, `Bound` and settled are distinct states. Approval and membership are bound atomically; evidence is recorded per member, and the history of exposure is kept after the active unit is retired. No ownership is ambiguous or dangling. |
+| `private_import_epoch` / singleton | The migration's local log boundary and the vault lineage, set on the first bound vault use before any new import write, also on new and installed vaults. A rebuild keeps the original lineage; it is not compared with a later, renumbered sequence. |
+
+**Recording.** Every writer of import data records each member in the transaction
+of its effect, also while Sync is off or unarmed: file, routed, connector and job
+imports, resumed held rows, manual, forced and automatic paths, direct record and
+parser-run writes, the balance and merchant work caused by them, and generic
+command dispatch. The effective record id is taken after the
+`(batch, source_hash)` dedupe. Qualification is taken from the branch the original
+issuer actually took, before the log row, memo and outbox row commit; a later
+staged-row mark, a replayed result, replay, retry, a receiver, a migration or a
+queue disposition never creates it. A writer that released its lock between
+planning and writing checks ownership and revision again. A claim won locally and
+later lost on replay keeps its history but authorizes nothing to be sent. The
+exact upload that causes a restore question to be raised is recorded even when
+the question was already pending, as are the inputs an answer actually used; a
+raise, dismissal, confirmation, claim, repoint and authorized row are tied to
+their real dependencies. A question that exists only because of a private preview,
+and its dependent nonqualifying answer, stay local. A genuinely independent
+answer to an accepted question is not hidden because file names match. An
+operation that needs several batches needs all of them, without splitting a
+shared group or rewriting metadata, and a shared effect that still cannot be sent
+is a visible hold, not a success. No money effect of a restore confirmation is
+silently retired.
+
+**Freshness of evidence.** A fresh vault is empty. Upgrading from schema 81
+creates empty relations, which are **not** evidence that nothing happened before.
+Eligibility needs original same-transaction evidence or independently verified
+historical provenance, checked against source rows, log, genesis gap, queue,
+mappings across epochs, saved attempts and provenance; what a peer accepted comes
+from verified roots and replay. Unknown earlier history, damaged evidence, a
+partial mapping or an untraceable earlier discard is a typed recovery hold on the
+affected export, rebuild or destructive action, never a guessed backfill and never
+a refusal of ordinary local unlock. A missing fact after the recorded boundary is
+never permission. An older base image is migrated and revalidated on a scratch
+copy, never rewritten in place.
+
+**Compatibility.** The relations are excluded from Sync plaintext, deltas, write
+sets, the portable export and receiver verdicts. They stay in the encrypted local
+backup and survive a local rekey and swap. Newer or incompatible images and
+older-engine attempts are refused by the existing gates. The down migration runs
+only on empty test fixtures and refuses a non-empty table, retirement and attempt
+data included. Once data exists, a fault stops the affected operations and is
+fixed forward: no field downgrade, no dropped proof, no return to an older sender.
+
+Before migration 82 ships it must be in `table_classes.toml`,
+`table_columns.toml`, overlay coverage, the B.2 inventory, the schema version
+pin, version fixtures and migration tests.
+
+## D.4 Retirement contract
+
+Explicit discard retires a private preview. It is an internal operation with a
+batch id, the expected revision and an action id, and answers removed, already
+retired (each with a count) or a typed refusal. It is distinct from the
+replacement of a cache by a peer's published batch and its `import_discarded`
+notice. Marking a batch discarded, skipping or cleanup is not a substitute, and a
+discard is never inferred from missing data.
+
+Under healthy writer exclusion it first matches an exact repeat (the same action
+returns the original receipt; a mismatched reuse is refused), then requires all of
+the following, and checks them again at commit:
+
+- the expected revision, no active importer, and exact owners and membership;
+- every command unarmed, or proven `Pending` and never attempted;
+- no qualification (including a success before finish), freeze, approval,
+  binding, past publication, mapping, receipt, snapshot exposure, queued key,
+  committed, dedupe or provenance reference, external dependent, mixed group or
+  accepted effect.
+
+Committed rows and shared links, ledger or not, refuse the discard rather than
+being deleted. A missing parent without proof is not success. Stale in-flight
+writers and later reuse, including a delayed finish or retry, are refused.
+
+**One transaction** writes the retirement, retires only the matching unsent
+`Pending` outbox rows by exact identity and count (none when unarmed), removes the
+owned staged transactions, balances and accounts, then runs, records and the
+batch, and updates the local projections. A count mismatch or a fault rolls it all
+back. The operation log, provenance history, audit rows and idempotency keys are
+kept. There is no synthetic command, remote tombstone, acknowledgment, void,
+queued disposition or network call.
+
+A restore question raised by a private preview alone can change class-1
+`import_dispositions`. Its exact rows before and after, and the sole ownership of
+that generation, are captured locally at the original apply. The earlier local
+view is restored only for a fully proven private-only chain (an earlier absence
+removes the private insertion; an older shared question is never erased), with no
+surviving consumer and no concurrent accepted change, proven equal to replay
+without that chain. This is a private rebuild, not an unlogged change to shared
+truth: an isolated replacement with the retirement and history is prepared,
+proven and installed through the existing swap journal. Without a trusted
+rebuild, or with mixed financial or shared effects, the discard is refused with
+nothing cleaned up. For unarmed origins the pre-effect image this needs is kept in
+the member evidence; a private predecessor is never inferred from the current
+generation alone.
+
+**Retired history stays retired.** Gap replay, rebase, overlay and re-bootstrap
+use one partition: accepted history, active local work, retired history and queue.
+The full capture is validated **before** anything is excluded, and whole facts
+(member rows, before-images and local intent) are frozen inputs, not copied from
+an old base over newer live values. A retired command is never dispatched,
+re-enqueued, counted as active or used to restore a run, staging row, source or
+prompt. Its history is carried without effect: history already in the starting
+vault is verified identical by command and key; otherwise history-only copies are
+appended in their original relative order with new local `op_seq` values and
+consistently remapped memo, audit and provenance links, with no outbox row and no
+dispatch. The original ordering evidence is kept separately; nothing is
+duplicated, orphaned or given a reused sequence number, and no projection rebuild
+replays the effects. A change is refused even when command ids are identical. An
+explicit discard never suppresses a verified remote row whose id collides, and
+repeated catch-up keeps both distinctions.
+
+## D.5 Until publication respects these facts
+
+Recording and retirement alone do not make Sync safe. Until the publication rules
+of C.9 are enforced by every publisher and rebuild path, the dormant Sync
+boundaries fail closed for affected work: today's sender must not treat a private
+fact as ordinary work. Unarmed local use stays available.
