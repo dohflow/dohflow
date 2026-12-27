@@ -4,11 +4,14 @@
 //! facts and answers with advice, never with something that can be sent. Whatever it cannot show
 //! from those inputs, including every import with any recorded decision, is a hold.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::mem::discriminant;
 
 use uuid::Uuid;
 
-use crate::rebase::LocalCommand;
+use crate::rebase::{LocalCommand, OutboxEntryState};
+use crate::sync_references::closure_references;
+use crate::WriteCommand;
 
 /// What the oracle would do with a capture. Advice only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,11 +71,194 @@ struct BatchFact {
 /// Advise on `capture`, the whole outbox in local order. `accounts` are the ids of the accounts
 /// the accepted state holds.
 fn advise_private_order(
-    _capture: &[LocalCommand],
-    _facts: &[BatchFact],
-    _accounts: &BTreeSet<Uuid>,
+    capture: &[LocalCommand],
+    facts: &[BatchFact],
+    accounts: &BTreeSet<Uuid>,
 ) -> Advice {
-    Advice::Hold(Reason::Unsupported)
+    decide(capture, facts, accounts).unwrap_or_else(Advice::Hold)
+}
+
+fn decide(
+    capture: &[LocalCommand],
+    facts: &[BatchFact],
+    accounts: &BTreeSet<Uuid>,
+) -> Result<Advice, Reason> {
+    let ids = check_capture(capture)?;
+    let owner = check_provenance(capture, facts, &ids)?;
+
+    // Sharing a group with withheld work, or being caused by it, withholds a command too.
+    let withheld_groups: BTreeSet<Uuid> = capture
+        .iter()
+        .filter(|c| owner.contains_key(&c.meta.command_id))
+        .map(|c| c.meta.correlation_id)
+        .collect();
+    let tied = |c: &LocalCommand| {
+        owner.contains_key(&c.meta.command_id)
+            || withheld_groups.contains(&c.meta.correlation_id)
+            || c.meta
+                .causation_id
+                .is_some_and(|cause| owner.contains_key(&cause))
+    };
+
+    let attempted: Vec<(usize, &LocalCommand)> = capture
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.entry != OutboxEntryState::Pending)
+        .collect();
+    if let Some(&(start, first)) = attempted.first() {
+        if attempted.iter().any(|&(_, c)| tied(c)) {
+            return Err(Reason::PrivateAttempt);
+        }
+        if attempted
+            .iter()
+            .any(|(_, c)| !matches!(c.cmd, WriteCommand::UpdateAccount { .. }))
+        {
+            return Err(Reason::Unsupported);
+        }
+        let one_run = attempted.iter().zip(start..).all(|(&(at, c), expected)| {
+            at == expected && discriminant(&c.entry) == discriminant(&first.entry)
+        });
+        return if one_run {
+            Ok(Advice::RecoverExisting)
+        } else {
+            Err(Reason::AmbiguousAttempt)
+        };
+    }
+
+    if capture
+        .iter()
+        .any(|c| batch_of(&c.cmd).is_none() && !matches!(c.cmd, WriteCommand::UpdateAccount { .. }))
+    {
+        return Err(Reason::Unsupported);
+    }
+    if facts.iter().any(|f| f.review != Review::NothingDecided) {
+        return Err(Reason::UnknownOutcome);
+    }
+    for command in capture {
+        let Some(batch) = owner.get(&command.meta.command_id) else {
+            continue;
+        };
+        if let WriteCommand::UpdateBatchState {
+            status,
+            committed_count,
+            skipped_count,
+            ..
+        } = &command.cmd
+        {
+            if !matches!(status.as_str(), "parsing" | "staged")
+                || *committed_count != 0
+                || *skipped_count != 0
+            {
+                return Err(Reason::UnknownOutcome);
+            }
+        }
+        if !command.command.write_set_keys.is_empty()
+            || !closure_references(&command.cmd).is_empty()
+        {
+            return Err(Reason::SharedEffect);
+        }
+        if command
+            .meta
+            .causation_id
+            .is_some_and(|cause| owner.get(&cause) != Some(batch))
+        {
+            return Err(Reason::Dependency);
+        }
+    }
+    if facts.is_empty() {
+        return Ok(Advice::Ordinary);
+    }
+
+    // The oldest command that is not import work, which must stand entirely alone.
+    let Some(next) = capture
+        .iter()
+        .find(|c| !owner.contains_key(&c.meta.command_id))
+    else {
+        return Ok(Advice::PrivateIdle);
+    };
+    let group = capture
+        .iter()
+        .filter(|c| c.meta.correlation_id == next.meta.correlation_id)
+        .count();
+    if group != 1 || next.meta.causation_id.is_some() {
+        return Err(Reason::Dependency);
+    }
+    let WriteCommand::UpdateAccount { id, .. } = &next.cmd else {
+        return Err(Reason::Unsupported);
+    };
+    if !accounts.contains(&id.as_uuid()) {
+        return Err(Reason::UnknownAccount);
+    }
+    match next.command.write_set_keys.as_slice() {
+        [(table, _)] if table == "accounts" => Ok(Advice::WouldSelect(next.meta.command_id)),
+        _ => Err(Reason::SharedEffect),
+    }
+}
+
+/// The command ids, once every identity is unique and consistent and the order is the log's.
+fn check_capture(capture: &[LocalCommand]) -> Result<BTreeSet<Uuid>, Reason> {
+    let mut ids = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    let mut last = None;
+    for c in capture {
+        let consistent = c.command.command_id == c.meta.command_id
+            && c.command.correlation_id == c.meta.correlation_id
+            && c.command.causation_id == c.meta.causation_id;
+        if !consistent
+            || !ids.insert(c.meta.command_id)
+            || !keys.insert(c.meta.idempotency_key.as_str())
+            || last.is_some_and(|previous| previous >= c.old_op_seq)
+        {
+            return Err(Reason::Capture);
+        }
+        last = Some(c.old_op_seq);
+    }
+    Ok(ids)
+}
+
+/// Each import command's batch. The facts and the captured commands must say the same, and every
+/// batch's creation must be captured, once, ahead of the rest of it.
+fn check_provenance(
+    capture: &[LocalCommand],
+    facts: &[BatchFact],
+    ids: &BTreeSet<Uuid>,
+) -> Result<BTreeMap<Uuid, Uuid>, Reason> {
+    let mut owner = BTreeMap::new();
+    let mut batches = BTreeSet::new();
+    for fact in facts {
+        if !batches.insert(fact.batch) || fact.commands.is_empty() {
+            return Err(Reason::Provenance);
+        }
+        for id in &fact.commands {
+            if !ids.contains(id) || owner.insert(*id, fact.batch).is_some() {
+                return Err(Reason::Provenance);
+            }
+        }
+    }
+    let mut created = BTreeSet::new();
+    for c in capture {
+        let batch = batch_of(&c.cmd);
+        if batch != owner.get(&c.meta.command_id).copied() {
+            return Err(Reason::Provenance);
+        }
+        if let Some(batch) = batch {
+            let creates = matches!(c.cmd, WriteCommand::CreateSourceBatch { .. });
+            if created.insert(batch) != creates {
+                return Err(Reason::Provenance);
+            }
+        }
+    }
+    Ok(owner)
+}
+
+/// The batch of the three import kinds the oracle knows.
+fn batch_of(cmd: &WriteCommand) -> Option<Uuid> {
+    match cmd {
+        WriteCommand::CreateSourceBatch { id, .. } => Some(id.as_uuid()),
+        WriteCommand::AttachSourceRecord { batch_id, .. }
+        | WriteCommand::UpdateBatchState { batch_id, .. } => Some(batch_id.as_uuid()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -86,9 +272,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::rebase::OutboxEntryState;
-    use crate::sync_references::closure_references;
-    use crate::{ActorType, CommandMeta, DbWorker, IssuedAt, WriteCommand};
+    use crate::{ActorType, CommandMeta, DbWorker, IssuedAt};
 
     /// A Sync-enabled vault with one account that is already in the accepted state.
     struct Fixture {
@@ -201,7 +385,11 @@ mod tests {
                 let mut stmt = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
                 let columns = stmt.column_count();
                 let rows = stmt
-                    .query_map([], |r| (0..columns).map(|c| r.get::<_, Value>(c)).collect())
+                    .query_map([], |r| {
+                        (0..columns)
+                            .map(|c| r.get::<_, Value>(c))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    })
                     .unwrap();
                 for row in rows {
                     out.push(row.unwrap());
