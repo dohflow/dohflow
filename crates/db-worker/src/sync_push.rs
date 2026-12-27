@@ -297,6 +297,13 @@ pub(crate) fn push_run<L: LogService, W: RollbackWitness>(
                     .flat_map(|one| one.artifact_manifest().iter().copied())
                     .collect();
                 sync_delta::restore_missing(worker, access, device.epoch_key, &named)?;
+            } else if approved
+                .iter()
+                .any(|one| !one.artifact_manifest().is_empty())
+            {
+                // A lost reply does not guarantee the service still holds the objects.
+                // Leave the whole sealed run approved until we can check and restore it.
+                return Err(PushError::Unsupported);
             }
             send(worker, log, device, &command_ids, &approved, base_seq)
         }

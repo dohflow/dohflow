@@ -94,6 +94,7 @@ impl ArtifactTransport for Uploads<'_> {
 /// The log, refusing to be pushed an envelope that names an object the service does not hold.
 struct Referencing<'a> {
     cycle: &'a mut Cycle,
+    worker: &'a DbWorker,
     store: &'a FakeService,
     named: Vec<ArtifactId>,
 }
@@ -108,6 +109,9 @@ impl ClientLog for Referencing<'_> {
         base_seq: u64,
         approved: &[UploadApproved],
     ) -> Result<Vec<Accepted>, LogError> {
+        let head = self.cycle.log.head_seq();
+        let conn = self.worker.read_connection().unwrap();
+        let mut references = Vec::new();
         for one in approved {
             let ids: Vec<ArtifactId> = one
                 .artifact_manifest()
@@ -124,9 +128,49 @@ impl ClientLog for Referencing<'_> {
                 held.iter().all(|status| status.present),
                 "a reference before its object"
             );
-            self.named.extend(ids);
+            for status in held {
+                let hash: Vec<u8> = conn
+                    .query_row(
+                        "SELECT ciphertext_sha256 FROM sync_artifacts
+                     WHERE key_epoch = ?1 AND sync_artifact_id = ?2 AND receipt_at IS NOT NULL",
+                        rusqlite::params![
+                            i64::try_from(header.key_epoch).unwrap(),
+                            status.artifact_id.as_bytes().as_slice()
+                        ],
+                        |r| r.get(0),
+                    )
+                    .expect("a reference before its durable receipt");
+                assert_eq!(
+                    hash.as_slice(),
+                    status.receipt.unwrap().ciphertext_sha256.as_slice()
+                );
+                if head == 0 {
+                    assert!(!status.pinned, "pin before acceptance");
+                }
+            }
+            self.named.extend_from_slice(&ids);
+            references.push((header.vault_id, header.key_epoch, ids));
         }
-        self.cycle.push(base_seq, approved)
+        let result = self.cycle.push(base_seq, approved);
+        // Acceptance pins the objects even if the reply never arrives. An exact retry
+        // must find those pins already in place, without advancing the head again.
+        let advanced = self.cycle.log.head_seq() > head;
+        for (vault, epoch, ids) in references {
+            if advanced {
+                for id in &ids {
+                    self.store.pin(vault, epoch, id);
+                }
+            }
+            if advanced || result.is_ok() {
+                assert!(self
+                    .store
+                    .status(&vault, epoch, &ids)
+                    .unwrap()
+                    .iter()
+                    .all(|s| s.pinned));
+            }
+        }
+        result
     }
 
     fn pull(&mut self, after_seq: u64) -> Result<Vec<PulledEntry>, LogError> {
@@ -144,21 +188,24 @@ impl CycleService for Referencing<'_> {
     }
 }
 
-/// One step of the founder's cycle over `transport`, with the artifacts its envelopes name.
-fn send(
-    world: &mut World,
-    transport: &dyn ArtifactTransport,
-) -> (Result<Step, Stop>, Vec<ArtifactId>) {
+/// One step on a single store, optionally interrupting a put or dropping its receipt.
+fn send(world: &mut World, fault: Option<(usize, bool)>) -> (Result<Step, Stop>, Vec<ArtifactId>) {
     let dir = tempfile::tempdir().unwrap();
+    let store = &world.founder.artifacts;
+    let transport = match fault {
+        Some((at, stored)) => Uploads::failing(store, at, stored),
+        None => Uploads::honest(store),
+    };
     let mut service = Referencing {
         cycle: &mut world.service,
-        store: &world.founder.artifacts,
+        worker: &world.founder.worker,
+        store,
         named: Vec::new(),
     };
     let result = step_with(
         &world.founder.worker,
         &mut service,
-        Some(transport),
+        Some(&transport),
         &world.a.device(),
         &world.founder.witness,
         &dir.path().join("a.scratch"),
@@ -170,22 +217,7 @@ fn send(
 fn send_all(world: &mut World) -> Vec<ArtifactId> {
     let commands = states(&world.founder.worker).len();
     let head = world.service.log.head_seq();
-    let dir = tempfile::tempdir().unwrap();
-    let mut service = Referencing {
-        cycle: &mut world.service,
-        store: &world.founder.artifacts,
-        named: Vec::new(),
-    };
-    let result = step_with(
-        &world.founder.worker,
-        &mut service,
-        Some(&world.founder.artifacts),
-        &world.a.device(),
-        &world.founder.witness,
-        &dir.path().join("a.scratch"),
-        &|| true,
-    );
-    let named = service.named;
+    let (result, named) = send(world, None);
     assert!(
         matches!(&result, Ok(Step::Confirmed(c)) if c.len() == commands),
         "{result:?}"
@@ -281,7 +313,20 @@ fn upload(worker: &DbWorker, rows: &[(u32, i64)]) -> (SourceBatchId, Vec<SourceR
 fn import(worker: &DbWorker, account: AccountId) {
     let rows = [(1_u32, -450_i64), (2, -900)];
     let (batch, _) = upload(worker, &rows);
-    let parsed = ParsedBatch {
+    let parsed = parsed_rows(&rows);
+    let staged = worker
+        .stage_parsed_batch(batch.as_uuid(), &parsed, account.as_uuid())
+        .unwrap();
+    for id in staged {
+        let committed = worker
+            .commit_staged(meta(), StagedTransactionId::from_uuid(id), false)
+            .unwrap();
+        assert!(matches!(committed, StagedDecision::Committed(_)));
+    }
+}
+
+fn parsed_rows(rows: &[(u32, i64)]) -> ParsedBatch {
+    ParsedBatch {
         source_format: "csv".to_owned(),
         accounts: vec![ParsedAccount {
             external_id: None,
@@ -314,15 +359,6 @@ fn import(worker: &DbWorker, account: AccountId) {
             .collect(),
         warnings: Vec::new(),
         skipped: Vec::new(),
-    };
-    let staged = worker
-        .stage_parsed_batch(batch.as_uuid(), &parsed, account.as_uuid())
-        .unwrap();
-    for id in staged {
-        let committed = worker
-            .commit_staged(meta(), StagedTransactionId::from_uuid(id), false)
-            .unwrap();
-        assert!(matches!(committed, StagedDecision::Committed(_)));
     }
 }
 
@@ -348,6 +384,10 @@ fn import_attach_rename(world: &World) -> AttachmentId {
     attachment
 }
 
+fn snapshot(worker: &DbWorker, sql: &str) -> Vec<Vec<rusqlite::types::Value>> {
+    super::all_rows(&worker.read_connection().unwrap(), sql)
+}
+
 fn assert_received(world: &World, attachment: AttachmentId) {
     assert_eq!(count(&world.worker, "ledger_transactions"), 2);
     assert_eq!(count(&world.worker, "source_provenance_links"), 2);
@@ -355,6 +395,12 @@ fn assert_received(world: &World, attachment: AttachmentId) {
     assert_eq!(count(&world.worker, "source_batches"), 1);
     assert_eq!(count(&world.worker, "attachments"), 1);
     assert_eq!(count(&world.worker, "attachment_links"), 1);
+    for sql in [
+        "SELECT entity_type, entity_id, source_record_id, relationship FROM source_provenance_links ORDER BY 1,2,3,4",
+        "SELECT attachment_id, entity_kind, entity_id FROM attachment_links ORDER BY 1,2,3",
+    ] {
+        assert_eq!(snapshot(&world.worker, sql), snapshot(&world.founder.worker, sql));
+    }
     assert_eq!(world.worker.read_attachment_bytes(attachment).unwrap(), PDF);
     assert_eq!(
         account_name(&world.worker, world.founder.account),
@@ -395,14 +441,12 @@ fn a_dropped_receipt_or_an_interrupted_upload_sends_nothing_and_the_retry_sends_
         let before = states(&world.founder.worker);
         let counter = next_envelope_counter(&world.founder.worker);
 
-        let store = std::mem::take(&mut world.founder.artifacts);
-        let (result, _) = send(&mut world, &Uploads::failing(&store, at, stored));
+        let (result, _) = send(&mut world, Some((at, stored)));
         assert_eq!(
             result.unwrap_err(),
             Stop::Waiting { retry_after: None },
             "put {at}, stored {stored}"
         );
-        world.founder.artifacts = store;
         assert!(!world.service.calls.contains(&Call::Push));
         assert_eq!(states(&world.founder.worker), before);
         assert_eq!(next_envelope_counter(&world.founder.worker), counter);
@@ -424,9 +468,17 @@ fn an_omitted_or_corrupt_object_stops_the_receiver_until_it_is_served_again() {
         let id = *named.last().unwrap();
         let bytes = world.founder.artifacts.get(&vault_id, 1, &id).unwrap();
         if corrupt {
-            world.founder.artifacts.corrupt(1, &id);
+            world.founder.artifacts.corrupt_in(vault_id, 1, &id);
+            assert_ne!(
+                world.founder.artifacts.get(&vault_id, 1, &id).unwrap(),
+                bytes
+            );
         } else {
-            world.founder.artifacts.lose(1, &id);
+            world.founder.artifacts.lose_in(vault_id, 1, &id);
+            assert!(matches!(
+                world.founder.artifacts.get(&vault_id, 1, &id),
+                Err(TransportError::NotFound)
+            ));
         }
 
         assert_eq!(
@@ -435,9 +487,86 @@ fn an_omitted_or_corrupt_object_stops_the_receiver_until_it_is_served_again() {
         );
         assert_nothing_taken_in(&world);
 
-        world.founder.artifacts.serve(1, &id, bytes);
+        world.founder.artifacts.serve_in(vault_id, 1, &id, bytes);
         follow(&mut world);
         assert_received(&world, attachment);
+    }
+}
+
+#[test]
+fn a_failed_tail_and_retry_leave_a_differing_local_import_intact() {
+    use sync_core::artifact::LogicalBinding;
+    use sync_core::artifact_closure::LiveClosure;
+
+    let mut world = World::new();
+    import_attach_rename(&world);
+    let named = send_all(&mut world);
+    let vault = world.founder.vault_id();
+    let store = &world.founder.artifacts;
+    // Start with the very same batch and record ids, but different local data.
+    let receipt = store
+        .status(&vault, 1, &named[..1])
+        .unwrap()
+        .remove(0)
+        .receipt
+        .unwrap();
+    let opened = vault_crypto::sync_artifact_flow::fetch(
+        store,
+        &world.b.key,
+        &named[0],
+        &receipt.ciphertext_sha256,
+    )
+    .unwrap();
+    let plain = opened.plaintext();
+    let LogicalBinding::BatchPart {
+        batch_id,
+        part_index,
+        part_count,
+    } = plain.binding().unwrap()
+    else {
+        panic!("expected the import before the attachment");
+    };
+    let mut batch =
+        sync_core::source_batch::join(&batch_id, &[(part_index, part_count, plain.blob)]).unwrap();
+    batch.records[0].normalized_json = r#"{"local":true}"#.to_owned();
+    world
+        .worker
+        .materialize_batch(1, &[], &batch, &LiveClosure::new())
+        .unwrap();
+    let staged = world
+        .worker
+        .stage_parsed_batch(
+            Uuid::from_bytes(batch_id),
+            &parsed_rows(&[(1, -450), (2, -900)]),
+            world.founder.account.as_uuid(),
+        )
+        .unwrap();
+    assert_eq!(staged.len(), 2);
+    let local = |worker: &DbWorker| {
+        [
+            snapshot(worker, "SELECT * FROM source_batches ORDER BY id"),
+            snapshot(worker, "SELECT * FROM source_records ORDER BY id"),
+            snapshot(worker, "SELECT * FROM staged_accounts ORDER BY id"),
+            snapshot(worker, "SELECT * FROM staged_transactions ORDER BY id"),
+        ]
+    };
+    let before = local(&world.worker);
+    let attachment = named.last().unwrap();
+    store.lose_in(vault, 1, attachment);
+    assert!(matches!(
+        store.get(&vault, 1, attachment),
+        Err(TransportError::NotFound)
+    ));
+    for _ in 0..2 {
+        let gets = world.founder.artifacts.gets.get();
+        assert_eq!(receive(&mut world).unwrap_err(), Stop::LocalFault);
+        assert!(
+            world.founder.artifacts.gets.get() > gets,
+            "must reach the conflicting batch"
+        );
+        assert_nothing_taken_in(&world);
+        assert_eq!(local(&world.worker), before);
+        assert!(world.worker.sync_notices().unwrap().is_empty());
     }
 }
 
@@ -448,16 +577,46 @@ fn a_lost_push_reply_resends_the_same_bytes_and_restores_a_missing_object_first(
     let commands = states(&world.founder.worker).len();
 
     world.service.faults.lose_answer = true;
-    let store = std::mem::take(&mut world.founder.artifacts);
-    let (result, named) = send(&mut world, &Uploads::honest(&store));
-    world.founder.artifacts = store;
+    let (result, named) = send(&mut world, None);
     assert_eq!(result.unwrap_err(), Stop::Waiting { retry_after: None });
-    world.founder.artifacts.lose(1, named.last().unwrap());
+    let vault = world.founder.vault_id();
+    let id = named.last().unwrap();
+    let store = &world.founder.artifacts;
+    let original = store.get(&vault, 1, id).unwrap();
+    let puts = store.put_epochs.borrow().len();
+    assert!(store
+        .status(&vault, 1, &named)
+        .unwrap()
+        .iter()
+        .all(|s| s.pinned));
+    store.lose_in(vault, 1, id);
+    assert!(matches!(
+        store.get(&vault, 1, id),
+        Err(TransportError::NotFound)
+    ));
 
     world.service.faults = Faults::default();
-    let store = std::mem::take(&mut world.founder.artifacts);
-    let (result, _) = send(&mut world, &Uploads::honest(&store));
-    world.founder.artifacts = store;
+    let saved = super::outbox(&world.founder.worker);
+    let dir = tempfile::tempdir().unwrap();
+    let refused = db_worker::sync_loop::step(
+        &world.founder.worker,
+        &mut world.service,
+        &world.a.device(),
+        &world.founder.witness,
+        &dir.path().join("a.scratch"),
+        &|| true,
+    );
+    assert_eq!(refused.unwrap_err(), Stop::CannotSendYet);
+    assert_eq!(world.service.pushed.len(), 1);
+    assert_eq!(super::outbox(&world.founder.worker), saved);
+    assert_eq!(store.put_epochs.borrow().len(), puts);
+    let (result, resent) = send(&mut world, None);
+    assert_eq!(resent, named);
+    assert_eq!(world.founder.artifacts.put_epochs.borrow().len(), puts + 1);
+    assert_eq!(
+        world.founder.artifacts.get(&vault, 1, id).unwrap(),
+        original
+    );
     assert!(
         matches!(&result, Ok(Step::Confirmed(c)) if c.len() == commands),
         "{result:?}"

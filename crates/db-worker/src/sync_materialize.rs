@@ -38,6 +38,9 @@ pub enum MaterializeError {
     /// (`ArtifactMaterializationFailed`, C.9). The vault is unchanged.
     #[error("the artifact could not be materialized on this device")]
     Local(#[from] DbError),
+    /// Preparing a tail would discard local staging before the tail can be installed.
+    #[error("a local import is still in progress")]
+    ImportInProgress,
     /// The mapping could not be written.
     #[error("the artifact mapping could not be written")]
     Mapping(#[from] MappingError),
@@ -456,6 +459,17 @@ impl DbWorker {
         batch: &SourceBatch,
         live: &LiveClosure,
     ) -> Result<Vec<DiscardedImport>, MaterializeError> {
+        self.materialize_batch_with(key_epoch, parts, batch, live, false)
+    }
+
+    pub(crate) fn materialize_batch_with(
+        &self,
+        key_epoch: u64,
+        parts: &[BatchPartRef],
+        batch: &SourceBatch,
+        live: &LiveClosure,
+        keep_staging: bool,
+    ) -> Result<Vec<DiscardedImport>, MaterializeError> {
         let mut guard = self.lock();
         if guard.state != WorkerState::Healthy {
             return Err(DbError::WorkerUnavailable(guard.state).into());
@@ -465,6 +479,12 @@ impl DbWorker {
         let mut discarded = Vec::new();
         if live.get(&LogicalRef::Batch(b.id)).is_none() {
             discarded = replace_not_live(&tx, batch, live)?;
+            // A cycle prepares against the live vault before the entire tail is known
+            // to apply. Roll back the source rows and all affected batches' staging
+            // together, including any batch that would lose a record to this one.
+            if keep_staging && !discarded.is_empty() {
+                return Err(MaterializeError::ImportInProgress);
+            }
             // The old parts' addresses no longer name this batch's artifacts; the ones that stay keep
             // their receipts.
             let keep: Vec<[u8; 32]> = parts.iter().map(|p| p.artifact_id).collect();

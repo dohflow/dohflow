@@ -379,12 +379,11 @@ fn apply_tail(
         {
             receive_delta_permitted(
                 worker,
-                access.transport,
+                access,
                 device.epoch_key,
                 delta,
                 &one.references,
                 &live,
-                access.permit,
             )
             .map_err(|error| PrepareError::Artifacts {
                 seq: one.seq,
