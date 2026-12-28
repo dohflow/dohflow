@@ -1483,6 +1483,143 @@ fn a_confirm_that_loses_to_a_dismiss_stays_in_the_log_and_restores_nothing() {
     );
 }
 
+#[test]
+fn private_import_only_the_winning_claim_qualifies_before_any_row_commits() {
+    let (_dir, worker) = voided_and_raised();
+    let account = account(&worker, "Other");
+    let winner = upload(&worker, account, &[(1, -700), (2, -900)]);
+    let other = upload(&worker, account, &[(1, -700)]);
+    let q = question_id(&worker);
+    let transactions = count(&worker, "SELECT COUNT(*) FROM ledger_transactions");
+    let winning = meta();
+    let record = winner.rows[1].record;
+    let command = WriteCommand::ClaimImportAnyway {
+        question_id: q,
+        generation: 1,
+        source_record_id: record,
+    };
+    worker.dispatch(winning.clone(), command.clone()).unwrap();
+    assert_eq!(claimed_batch_by_audit_join(&worker), winner.batch.as_uuid());
+    let before = super::import_identity::import_image(&worker);
+    assert!(matches!(
+        worker.dispatch(winning.clone(), command.clone()).unwrap(),
+        crate::Outcome::Replayed { .. }
+    ));
+    assert_eq!(super::import_identity::import_image(&worker), before);
+
+    // A new command with the identical payload sees the winning batch in the
+    // disposition too, but did not make the transition. Neither did another upload.
+    let repeat = meta();
+    worker.dispatch(repeat.clone(), command).unwrap();
+    let losing = meta();
+    worker
+        .dispatch(
+            losing.clone(),
+            WriteCommand::ClaimImportAnyway {
+                question_id: q,
+                generation: 1,
+                source_record_id: other.rows[0].record,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        count(&worker, "SELECT COUNT(*) FROM ledger_transactions"),
+        transactions
+    );
+    let conn = worker.read_connection().unwrap();
+    for (issued, batch, owner, result, first) in [
+        (
+            &winning,
+            winner.batch,
+            record,
+            "claim",
+            Some(winning.command_id),
+        ),
+        (
+            &repeat,
+            winner.batch,
+            record,
+            "stale",
+            Some(winning.command_id),
+        ),
+        (&losing, other.batch, other.rows[0].record, "stale", None),
+    ] {
+        let matches: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM private_import_members m
+             JOIN private_imports p USING (vault_id,batch_id)
+             WHERE m.kind='command' AND m.member_id=?1 AND m.originating_command_id=?1
+               AND m.batch_id=?2 AND m.owner_id=?3 AND m.result=?4
+               AND m.question_id=?5 AND m.question_generation=1 AND m.correlation_id=?6
+               AND p.phase='open' AND p.qualifying_member_id IS ?7
+               AND p.qualifying_transaction_id IS NULL
+               AND (?7 IS NULL OR (p.qualifying_outcome='claim' AND p.qualifying_record_id=?3
+                    AND p.qualifying_question_id=?5 AND p.qualifying_generation=1))",
+                rusqlite::params![
+                    issued.command_id,
+                    batch.as_uuid(),
+                    owner.as_uuid(),
+                    result,
+                    q,
+                    issued.correlation_id,
+                    first
+                ],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(matches, 1, "expected {result} for {}", issued.command_id);
+    }
+}
+
+#[test]
+fn private_import_wrong_generation_claim_records_the_request_without_qualifying() {
+    let (_dir, worker) = voided_and_raised();
+    let up = upload(&worker, account(&worker, "Other"), &[(1, -700)]);
+    claim(&worker, 2, &up);
+    assert_eq!(question(&worker), pending(1));
+    let stale: i64 = worker.read_connection().unwrap().query_row(
+        "SELECT COUNT(*) FROM private_import_members m JOIN private_imports p USING (vault_id,batch_id)
+         WHERE m.batch_id=?1 AND m.kind='command' AND m.owner_id=?2 AND m.result='stale'
+           AND m.question_id=?3 AND m.question_generation=2 AND p.qualifying_member_id IS NULL",
+        [up.batch.as_uuid(), up.rows[0].record.as_uuid(), question_id(&worker)],
+        |r| r.get(0),
+    ).unwrap();
+    assert_eq!(stale, 1);
+}
+
+#[test]
+fn private_import_claim_member_fault_rolls_back_the_answer_and_audit() {
+    let (_dir, worker) = voided_and_raised();
+    let up = upload(&worker, account(&worker, "Other"), &[(1, -700)]);
+    let before = super::import_identity::import_image(&worker);
+    let audit = count(&worker, "SELECT COUNT(*) FROM audit_events");
+    worker
+        .lock()
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_claim BEFORE INSERT ON private_import_members
+         WHEN NEW.result='claim' BEGIN SELECT RAISE(ABORT,'claim member fault'); END;",
+        )
+        .unwrap();
+    let error = worker
+        .dispatch(
+            meta(),
+            WriteCommand::ClaimImportAnyway {
+                question_id: question_id(&worker),
+                generation: 1,
+                source_record_id: up.rows[0].record,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("claim member fault"),
+        "{error:?}"
+    );
+    assert_eq!(question(&worker), pending(1));
+    assert_eq!(count(&worker, "SELECT COUNT(*) FROM audit_events"), audit);
+    assert_eq!(super::import_identity::import_image(&worker), before);
+}
+
 /// The claim names a record, and any record of the batch gives the same stored claim.
 #[test]
 fn a_claim_through_any_record_of_its_batch_stores_the_same_claim() {

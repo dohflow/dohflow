@@ -393,7 +393,7 @@ fn private_import_keeps_each_original_match_even_when_the_merged_decision_alread
 // Compare whole rows, including revision, qualification and the original evidence.
 type ImportRow = Vec<rusqlite::types::Value>;
 
-fn import_image(worker: &DbWorker) -> [Vec<ImportRow>; 9] {
+pub(super) fn import_image(worker: &DbWorker) -> [Vec<ImportRow>; 9] {
     let guard = worker.lock();
     [
         "SELECT * FROM source_batches ORDER BY id",
