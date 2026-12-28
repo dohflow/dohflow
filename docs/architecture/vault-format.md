@@ -296,7 +296,7 @@ synthetic no-app recovery test before any such public claim.
   door, and that a client MUST run the receiver checks on the exact bytes it uploads), binds the
   receiver-check rule set to `engine_version`, and adds the typed failure
   `AuthenticatedEnvelopeInvalid` to C.11. No wire layout or vector changes.
-- `spec-version = 68` (personal-cfo-elciw, spec only; provisional: it settles at merge, in merge order with 55 to 67) records owner Decisions 77 and 78. Part D.2 specifies the stored Sync setting and its lifecycle rules (upgrade, turning on, an interrupted enable, refusal and failure, restore or device change, and carry), B.2 excludes the setting from the portable export and the Sync genesis, and C.6 adds that Sync evidence is saved on the device before it is judged. Nothing is implemented. No schema, wire layout, vector, write-set rule or `engine_version` change.
+- `spec-version = 68` (personal-cfo-elciw, spec only; provisional: it settles at merge, in merge order with 55 to 67) records owner Decisions 77 and 78. Part D.2 specifies the stored Sync setting and its lifecycle rules (upgrade, turning on, an interrupted enable, refusal and failure, restore or device change, and carry), B.2 excludes the setting from the portable export and the Sync genesis, and Part E adds the local rule that Sync evidence is saved on the device before it is judged, with Part C unchanged. Nothing is implemented. No schema, wire layout, vector, write-set rule or `engine_version` change.
 - `spec-version = 66` (personal-cfo-elciw, spec only; provisional: it settles at merge, in merge order with 55 to 65; schema version 82, provisional, for the device-local tables the build adds) adds Part D (private import history: terms, the Sync lifecycle mode contract, the migration 82 schema and recording contract, and retirement), records owner Decision 74 beside Decision 64 in C.9 "Publication and immutability", and qualifies C.9's staging bounds: they refuse a write while Sync is enabled, and while it is off the batch is accepted, marked and named at enable or re-enable. The part cap, canonical split, whole-batch delivery and receiver checks are unchanged. Nothing is implemented; the build updates the version pins and fixtures. No wire layout, format, vector, write-set rule, `engine_version` or current schema change.
 - `spec-version = 65` (personal-cfo-elciw, no schema change; provisional: it settles at merge, in merge order with 55 to 64) records owner Decision 64 in C.9 "Publication and immutability": an imported batch is disclosed to other devices only once a finished import has its first durable local record-referencing commit or claim (a transaction added, or a match to an existing transaction confirmed); preview, parsing or an unfinished import shares nothing. The C.9 member-denial-of-service note now names the same point. Progress of later unrelated edits past an import that never qualifies is still to be designed. No wire layout, format, vector, write-set rule, `engine_version` or schema change.
 - `spec-version = 64` (personal-cfo-elciw, schema version 81; provisional: it settles at merge, in merge order with 55 to 63, and `spec-version = 58` names schema version 81 provisionally too, so whichever merges second renumbers) adds the device-local class-3 table `sync_epoch_map` (B.2), the durable home of the per-position record map of C.6 freshness rule 5 after the genesis row. The table starts empty on every vault and no existing row moves. No host calls the code that reads or extends it yet. No wire layout, write-set rule, vector or `engine_version` change, and no change to any check or rollback claim of C.6.
@@ -2082,29 +2082,6 @@ epoch-position rule of C.7 is the narrowing this revision adopts; it binds a cli
 only to the log order it has observed, and a service that controls the order can
 place a stale envelope before a cutover in history the client has not yet seen.
 
-### Saving Sync evidence before judging it
-
-Owner Decision 78; not implemented. A service need not show the same bytes twice,
-so a verdict reached before its evidence is on disk can be lost in a restart.
-
-- Before any check that can reach a verdict which a later fetch might not
-  reproduce (equivocation or a chain fork above, and likewise a log or
-  accepted-index verdict whose inputs cannot be rebuilt), the device durably
-  saves the received evidence, with what it is compared against, privately and
-  encrypted on that device. Only bounded transport framing comes first.
-- Without a confirmed save the check does not run.
-- The saved evidence is kept at least until the verdict is durably recorded.
-  Records that this section says are retained stay retained.
-- After a restart, unresolved evidence comes first. It is judged again from the
-  saved copy, before anything that depends on it, and a later response never
-  replaces it. If it is missing or cannot be judged again, the device holds that
-  work: it reports neither a healthy state nor a fork it cannot show.
-- This adds no network sharing, enables nothing and does not block local unlock.
-
-**Not specified here.** How an older restored copy of the vault is prevented from
-silently dropping saved evidence or a recorded verdict. This rule alone does not
-claim to prevent it.
-
 ## C.7 Epoch cutover, rotation and compatibility
 
 Revocation is a fresh-key, atomic epoch cutover (ADR 0074 Decision 8): an
@@ -3540,12 +3517,14 @@ duplicate, unreadable or other value is a typed unavailable state, never repaire
 or defaulted: it refuses the affected local write, setup, resume, reconnect and
 every exchange. It does not by itself block unlock or unrelated local work.
 
-- **Upgrade.** The migration seeds `off` for every existing vault that had no
-  setting, including one with a base or a genesis. The upgrade sends nothing,
-  preserves setup and saved work, and recording continues where the device is
-  armed. Exchange needs an explicit checked reconnect of an established replica,
-  or an explicit checked continuation of unfinished setup. The seed is written
-  once; a row found missing later is unavailable, not `off`.
+- **Initial value.** The migration seeds `off` once for every vault that has no
+  setting: a newly created vault, and an existing one, including one with a base
+  or a genesis. The seed is written once; a row found missing later is
+  unavailable, not `off`.
+- **Upgrade.** The upgrade sends nothing, preserves setup and saved work, and
+  recording continues where the device is armed. Exchange needs an explicit
+  checked reconnect of an established replica, or an explicit checked
+  continuation of unfinished setup.
 - **Turning on.** Only an explicit authorized request (first setup, continuing
   setup, or reconnect) moves `off` to `enabled`. The transaction that passes the
   check above commits `enabled` before any setup side effect. That commit does not
@@ -3556,7 +3535,8 @@ every exchange. It does not by itself block unlock or unrelated local work.
   persisted), an offline retry or a lost answer. Continuing it takes an explicit
   request; reopening starts no setup in the background. Before enabling, the
   person is told that large imports can then be refused even if setup does not
-  finish.
+  finish, and that this increment offers them no switch back to `off`. A refusal
+  or failure below still settles `off`.
 - **Refusal and failure.** A conclusive bounds or proof refusal of an enable,
   re-enable or resumed setup, with a readable setting, commits `off` under the
   same writer exclusion, preserves setup and saved work and sends nothing. A
@@ -3718,3 +3698,27 @@ Recording and retirement alone do not make Sync safe. Until the publication rule
 of C.9 are enforced by every publisher and rebuild path, the dormant Sync
 boundaries fail closed for affected work: today's sender must not treat a private
 fact as ordinary work. Unarmed local use stays available.
+
+# Part E — Local admission of Sync evidence (specified, not implemented)
+
+Owner Decision 78. This is a local rule of the receiving device. It refers to the
+checks of C.6 and changes nothing in Part C. A service need not show the same bytes twice,
+so a verdict reached before its evidence is on disk can be lost in a restart.
+
+- Before any check that can reach a verdict which a later fetch might not
+  reproduce (equivocation or a chain fork in C.6, and likewise a log or
+  accepted-index verdict whose inputs cannot be rebuilt), the device durably
+  saves the received evidence, with what it is compared against, privately and
+  encrypted on that device. Only bounded transport framing comes first.
+- Without a confirmed save the check does not run.
+- The saved evidence is kept at least until the verdict is durably recorded.
+  Records that C.6 says are retained stay retained.
+- After a restart, unresolved evidence comes first. It is judged again from the
+  saved copy, before anything that depends on it, and a later response never
+  replaces it. If it is missing or cannot be judged again, the device holds that
+  work: it reports neither a healthy state nor a fork it cannot show.
+- This adds no network sharing, enables nothing and does not block local unlock.
+
+**Not specified here.** How an older restored copy of the vault is prevented from
+silently dropping saved evidence or a recorded verdict. This rule alone does not
+claim to prevent it.
