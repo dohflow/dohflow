@@ -1,6 +1,5 @@
 // Shared by the integration cycle and the crate-private historical artifact tests.
-#[path = "artifacts.rs"]
-mod artifacts;
+// Each includer supplies `artifacts`, so the library test build loads that file only once.
 #[path = "../common/mod.rs"]
 mod common;
 #[path = "cycle_service.rs"]

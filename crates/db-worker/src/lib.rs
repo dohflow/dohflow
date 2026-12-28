@@ -9563,5 +9563,10 @@ fn apply_command(
 #[cfg(test)]
 extern crate self as db_worker;
 
+/// The fake artifact service, loaded once for every crate-private test that uses it.
+#[cfg(test)]
+#[path = "../tests/support/artifacts.rs"]
+mod test_artifacts;
+
 #[cfg(test)]
 mod tests;

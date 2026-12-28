@@ -23,10 +23,9 @@ fn tag_for(key: &IdempotencyKey) -> IdempotencyKeyTag {
     IdempotencyKeyTag::from_derived(bytes)
 }
 
-/// The artifact receiver's test support (a fake artifact service and real attachment artifacts),
-/// shared with the integration tests.
-#[path = "../../tests/support/artifacts.rs"]
-mod artifacts;
+// The artifact receiver's test support (a fake artifact service and real attachment artifacts),
+// shared with the integration tests.
+use crate::test_artifacts as artifacts;
 
 /// A sealed envelope as the server hands it back: the header and the decrypted plaintext.
 struct Sealed {

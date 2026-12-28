@@ -10,4 +10,6 @@
 macro_rules! integration_tests {
     ($($item:item)*) => { $($item)* };
 }
+#[path = "../support/artifacts.rs"]
+mod artifacts;
 include!("../support/cycle_world.rs");
