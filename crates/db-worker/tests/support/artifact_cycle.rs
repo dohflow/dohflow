@@ -8,7 +8,7 @@ use core_ledger::{
     AccountId, AttachmentId, SourceBatchId, SourceRecordId, StagedTransactionId, TransactionId,
 };
 use core_money::{Currency, Money};
-use db_worker::sync_loop::{step_with, CycleService, ServiceStop, Step, Stop};
+use db_worker::sync_loop::{historical_step as step_with, CycleService, ServiceStop, Step, Stop};
 use db_worker::sync_push::{Accepted, LogError, LogService as ClientLog, PulledEntry};
 use db_worker::{DbWorker, StagedDecision, WriteCommand};
 use importer_core::{ParsedAccount, ParsedBatch, ParsedRecord, ParsedTransaction};
@@ -24,6 +24,12 @@ use super::cycle_service::{Call, Cycle, Faults};
 use super::{account_name, base_row, next_envelope_counter, next_to_apply, states, Founder, World};
 
 const PDF: &[u8] = b"%PDF-1.4\nsynthetic receipt\n%%EOF\n";
+
+fn historical_world() -> World {
+    let mut world = World::new();
+    world.public_sender = false;
+    world
+}
 
 /// The artifact service with a fault on one `put`, counted from 1.
 struct Uploads<'a> {
@@ -212,7 +218,12 @@ fn send(world: &mut World, fault: Option<(usize, bool)>) -> (Result<Step, Stop>,
         store,
         named: Vec::new(),
     };
-    let result = step_with(
+    let run = if world.public_sender {
+        db_worker::sync_loop::step_with
+    } else {
+        step_with
+    };
+    let result = run(
         &world.founder.worker,
         &mut service,
         Some(&transport),
@@ -247,7 +258,12 @@ fn follow(world: &mut World) {
 fn receive(world: &mut World) -> Result<Step, Stop> {
     // A refused step leaves its scratch files behind: each gets a directory of its own.
     let dir = tempfile::tempdir().unwrap().keep();
-    step_with(
+    let run = if world.public_sender {
+        db_worker::sync_loop::step_with
+    } else {
+        step_with
+    };
+    run(
         &world.worker,
         &mut world.service,
         Some(&world.founder.artifacts),
@@ -280,22 +296,54 @@ fn fingerprint() -> String {
     format!("sha256:{}", "ab".repeat(32))
 }
 
-/// A batch of the file with one record per row, as the importer leaves it before review.
+#[path = "import_admission.rs"]
+mod import_admission;
+
+fn create_batch(batch: SourceBatchId) -> WriteCommand {
+    WriteCommand::CreateSourceBatch {
+        id: batch,
+        source_type: "csv".to_owned(),
+        source_name: Some("june.csv".to_owned()),
+        file_fingerprint: Some(fingerprint()),
+        parser_version: Some("1.0.0".to_owned()),
+        connector_connection_id: None,
+    }
+}
+
+// Decision 79: exercise historical transport, not publication authority. Return
+// these import fixtures to the normal sender when publication lands.
 fn upload(worker: &DbWorker, rows: &[(u32, i64)]) -> (SourceBatchId, Vec<SourceRecordId>) {
+    use rusqlite::OptionalExtension;
     let batch = SourceBatchId::new();
+    let base = worker
+        .read_connection()
+        .unwrap()
+        .query_row(
+            "SELECT base_seq FROM sync_base WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap();
+    let original = meta();
+    let command = original.command_id;
     worker
-        .dispatch(
-            meta(),
-            WriteCommand::CreateSourceBatch {
-                id: batch,
-                source_type: "csv".to_owned(),
-                source_name: Some("june.csv".to_owned()),
-                file_fingerprint: Some(fingerprint()),
-                parser_version: Some("1.0.0".to_owned()),
-                connector_connection_id: None,
+        .dispatch_rebase_step(
+            original,
+            &create_batch(batch),
+            crate::rebase::StepContext {
+                applied_base_seq: base,
+                rebased_from: None,
+                record_outbox: base.is_some(),
             },
         )
         .unwrap();
+    assert_eq!(
+        states(worker).contains(&(command, "Pending".to_owned())),
+        base.is_some()
+    );
+    assert_eq!(count(worker, "private_imports"), 0);
+    assert_eq!(count(worker, "private_import_members"), 0);
     let records = rows
         .iter()
         .map(|(n, _)| {
@@ -444,7 +492,7 @@ fn assert_nothing_taken_in(world: &World) {
 
 #[test]
 fn an_import_an_attachment_its_link_and_a_rename_arrive_and_stay_after_a_reopen() {
-    let mut world = World::new();
+    let mut world = historical_world();
     let attachment = import_attach_rename(&world);
 
     let named = send_all(&mut world);
@@ -462,7 +510,7 @@ fn an_import_an_attachment_its_link_and_a_rename_arrive_and_stay_after_a_reopen(
 
 #[test]
 fn another_vaults_device_key_or_chain_cannot_publish_even_the_first_object() {
-    let mut world = World::new();
+    let mut world = historical_world();
     let other = World::new();
     assert_ne!(world.founder.vault_id(), other.founder.vault_id());
     let attachment = import_attach_rename(&world);
@@ -550,7 +598,7 @@ fn commit_row(founder: &Founder, batch: SourceBatchId, row: (u32, i64)) {
 
 #[test]
 fn parsing_blocks_the_whole_run_before_publication_until_the_import_finishes() {
-    let mut world = World::new();
+    let mut world = historical_world();
     let worker = &world.founder.worker;
     worker.import_attachment(PDF, None, None).unwrap();
     let (batch, _) = upload(worker, &[]);
@@ -575,7 +623,7 @@ fn parsing_blocks_the_whole_run_before_publication_until_the_import_finishes() {
 
 #[test]
 fn appending_a_record_to_a_live_batch_cannot_send_it_or_the_command_behind_it() {
-    let mut world = World::new();
+    let mut world = historical_world();
     let (batch, _) = upload(&world.founder.worker, &[(1, -450)]);
     commit_row(&world.founder, batch, (1, -450));
     finish_batch(&world.founder.worker, batch);
@@ -591,7 +639,9 @@ fn appending_a_record_to_a_live_batch_cannot_send_it_or_the_command_behind_it() 
     let pushes = world.service.pushed.len();
     let puts = world.founder.artifacts.put_epochs.borrow().len();
     for _ in 0..2 {
+        let gets = world.founder.artifacts.gets.get();
         assert_eq!(send(&mut world, None).0.unwrap_err(), Stop::LocalFault);
+        assert!(world.founder.artifacts.gets.get() > gets);
         assert_eq!(world.service.pushed.len(), pushes);
         assert_eq!(world.founder.artifacts.put_epochs.borrow().len(), puts);
         assert_eq!(next_envelope_counter(&world.founder.worker), counter);
@@ -612,7 +662,7 @@ fn appending_a_record_to_a_live_batch_cannot_send_it_or_the_command_behind_it() 
 
 #[test]
 fn a_later_commit_can_reference_a_record_in_the_original_parts_only_after_verification() {
-    let mut world = World::new();
+    let mut world = historical_world();
     let (batch, _) = upload(&world.founder.worker, &[(1, -450), (2, -900)]);
     commit_row(&world.founder, batch, (1, -450));
     finish_batch(&world.founder.worker, batch);
@@ -645,7 +695,7 @@ fn a_later_commit_can_reference_a_record_in_the_original_parts_only_after_verifi
 
 #[test]
 fn a_peer_cannot_replace_a_missing_part_with_a_new_local_address() {
-    let mut world = World::new();
+    let mut world = historical_world();
     let (batch, _) = upload(&world.founder.worker, &[(1, -450), (2, -900)]);
     commit_row(&world.founder, batch, (1, -450));
     finish_batch(&world.founder.worker, batch);
@@ -699,7 +749,7 @@ fn a_peer_cannot_replace_a_missing_part_with_a_new_local_address() {
 
 #[test]
 fn a_pending_reference_restores_the_original_part_then_fetches_it_again() {
-    let mut world = World::new();
+    let mut world = historical_world();
     let (batch, _) = upload(&world.founder.worker, &[(1, -450), (2, -900)]);
     commit_row(&world.founder, batch, (1, -450));
     finish_batch(&world.founder.worker, batch);
@@ -727,7 +777,7 @@ fn a_pending_reference_restores_the_original_part_then_fetches_it_again() {
 #[test]
 fn a_dropped_receipt_or_an_interrupted_upload_sends_nothing_and_the_retry_sends_all_in_order() {
     for (at, stored) in [(1, true), (1, false), (3, true), (3, false)] {
-        let mut world = World::new();
+        let mut world = historical_world();
         let attachment = import_attach_rename(&world);
         let before = states(&world.founder.worker);
         let counter = next_envelope_counter(&world.founder.worker);
@@ -751,7 +801,7 @@ fn a_dropped_receipt_or_an_interrupted_upload_sends_nothing_and_the_retry_sends_
 #[test]
 fn an_omitted_or_corrupt_object_stops_the_receiver_until_it_is_served_again() {
     for corrupt in [false, true] {
-        let mut world = World::new();
+        let mut world = historical_world();
         let attachment = import_attach_rename(&world);
         let named = send_all(&mut world);
         let vault_id = world.founder.vault_id();
@@ -789,7 +839,7 @@ fn a_failed_tail_and_retry_leave_a_differing_local_import_intact() {
     use sync_core::artifact::LogicalBinding;
     use sync_core::artifact_closure::LiveClosure;
 
-    let mut world = World::new();
+    let mut world = historical_world();
     import_attach_rename(&world);
     let named = send_all(&mut world);
     let vault = world.founder.vault_id();
@@ -863,7 +913,7 @@ fn a_failed_tail_and_retry_leave_a_differing_local_import_intact() {
 
 #[test]
 fn a_lost_push_reply_resends_the_same_bytes_and_restores_a_missing_object_first() {
-    let mut world = World::new();
+    let mut world = historical_world();
     let attachment = import_attach_rename(&world);
     let commands = states(&world.founder.worker).len();
 
@@ -889,9 +939,10 @@ fn a_lost_push_reply_resends_the_same_bytes_and_restores_a_missing_object_first(
     world.service.faults = Faults::default();
     let saved = super::outbox(&world.founder.worker);
     let dir = tempfile::tempdir().unwrap();
-    let refused = db_worker::sync_loop::step(
+    let refused = step_with(
         &world.founder.worker,
         &mut world.service,
+        None,
         &world.a.device(),
         &world.founder.witness,
         &dir.path().join("a.scratch"),
@@ -996,7 +1047,7 @@ fn a_stale_staging_only_record_replays_in_the_trial_and_survives_resend_and_reop
 }
 
 fn stale_staged_import(behind_approved: bool) {
-    let mut world = World::new();
+    let mut world = historical_world();
     if behind_approved {
         // A refusal before acceptance leaves an Approved prefix. The new
         // import behind it will still be Pending at replay time.
@@ -1223,7 +1274,7 @@ fn decide(world: &World, staged: Uuid) {
 fn direct_parser_runs_survive_two_swaps_without_a_review_or_consumer() {
     for inherited in [false, true] {
         for failed in [false, true] {
-            let mut world = World::new();
+            let mut world = historical_world();
             let batch = parent(&mut world, inherited);
             direct_run(&world.worker, batch, failed);
             let runs = snapshot(&world.worker, RUNS);
@@ -1254,7 +1305,7 @@ fn direct_parser_runs_survive_two_swaps_without_a_review_or_consumer() {
 // The peer's empty-delta update of an inherited parent is an internal fixture, as above.
 #[test]
 fn following_a_peer_workflow_update_keeps_it_and_the_direct_run() {
-    let mut world = World::new();
+    let mut world = historical_world();
     let batch = parent(&mut world, true);
     direct_run(&world.worker, batch, false);
     let runs = snapshot(&world.worker, RUNS);
@@ -1293,7 +1344,7 @@ fn split_review_replays_only_in_the_working_copy_and_reuses_the_whole_part() {
 }
 
 fn split_review(inherited: bool, pending: bool) {
-    let mut world = World::new();
+    let mut world = historical_world();
     let batch = parent(&mut world, inherited);
     if pending {
         world
@@ -1355,7 +1406,7 @@ fn changing_only_a_run_or_staging_before_freeze_invalidates_the_copy() {
         ("INSERT INTO parser_runs SELECT randomblob(16),source_batch_id,parser_name,
             parser_version,bytes_in,records_out,status,limit_hit,started_at,finished_at FROM parser_runs",2),
     ] {
-        let mut world = World::new();
+        let mut world = historical_world();
         let batch = parent(&mut world, false);
         direct_run(&world.worker, batch, false);
         if sql.contains("staged_transactions") {
@@ -1376,7 +1427,7 @@ fn changing_only_a_run_or_staging_before_freeze_invalidates_the_copy() {
 #[test]
 fn abandoning_a_prepared_import_before_the_journal_keeps_the_old_pair() {
     for freeze in [false, true] {
-        let mut world = World::new();
+        let mut world = historical_world();
         let batch = parent(&mut world, false);
         direct_run(&world.worker, batch, false);
         let rows = stage_pair(&world, batch);
@@ -1405,7 +1456,7 @@ fn abandoning_a_prepared_import_before_the_journal_keeps_the_old_pair() {
 
 #[test]
 fn a_stale_attachment_is_replayed_on_the_import_that_arrived_first_and_then_sent() {
-    let mut world = World::new();
+    let mut world = historical_world();
     import(&world.founder.worker, world.founder.account);
     send_all(&mut world);
     let attachment = world
@@ -1427,7 +1478,7 @@ fn a_stale_attachment_is_replayed_on_the_import_that_arrived_first_and_then_sent
 
 #[test]
 fn a_claimed_upload_carries_its_batch_to_the_second_device() {
-    let mut world = World::new();
+    let mut world = historical_world();
     let founder = &world.founder;
     import(&founder.worker, founder.account);
     for transaction in ids(&founder.worker, "SELECT id FROM ledger_transactions") {
@@ -1482,6 +1533,7 @@ fn an_import_taken_in_the_genesis_gap_is_sent_and_arrives() {
     let mut world = World::with_founder(Founder::armed_around(Vec::new(), |worker, account| {
         import(worker, account);
     }));
+    world.public_sender = false;
     let named = send_all(&mut world);
     assert!(!named.is_empty());
     follow(&mut world);

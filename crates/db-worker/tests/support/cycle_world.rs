@@ -1,44 +1,32 @@
-//! One step of the Sync cycle (A3-1) for a second device, against the in-memory log in
-//! `support/`. The founder and enrollment fixture is the one `sync_two_replica.rs` uses, cut to
-//! what these tests need.
-//!
-//! Not shown here: installing a prepared rebase (tests go on in copies of its files), any
-//! acknowledgement, and how a wire answer becomes a `ServiceStop`.
-
-#![allow(dead_code)]
-
-#[path = "support/artifact_cycle.rs"]
-mod artifact_cycle;
-#[path = "support/artifacts.rs"]
+// Shared by the integration cycle and the crate-private historical artifact tests.
+#[path = "artifacts.rs"]
 mod artifacts;
+#[path = "../common/mod.rs"]
 mod common;
-#[path = "support/cycle_service.rs"]
+#[path = "cycle_service.rs"]
 mod cycle_service;
-#[path = "support/log_service.rs"]
+#[path = "log_service.rs"]
 mod log_service;
-#[path = "../../vault-crypto/tests/common/snapshot_service.rs"]
+#[path = "../../../vault-crypto/tests/common/snapshot_service.rs"]
 mod snapshot_service;
 
-use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::{meta, sample_account};
 use core_ledger::AccountId;
-use cycle_service::{Call, Cycle, Faults};
-use db_worker::base_image::{base_image_path, base_image_temp_path};
+use cycle_service::Cycle;
+use db_worker::base_image::base_image_path;
 use db_worker::rebase::SwapInputs;
 use db_worker::sync_bootstrap::{bootstrap_replica, ReplicaSource};
 use db_worker::sync_enable::{enable_sync, EnableOutcome, EnablingDevice};
 use db_worker::sync_genesis;
 use db_worker::sync_genesis_gap::{fetch_genesis, reconcile_genesis_gap_with, GenesisProof};
-use db_worker::sync_loop::{step, Evidence, ServiceStop, Step, Stop};
-use db_worker::sync_push::{push_pending, Confirmed, LogError, PushDevice, PushError};
-use db_worker::sync_rebase::{prepare_follow, prepare_rebase};
+use db_worker::sync_loop::{step, Evidence, Step, Stop};
+use db_worker::sync_push::{push_pending, PushDevice};
 use db_worker::{DbWorker, Outcome, WriteCommand};
 use log_service::LogService;
 use platform_mock::{MockSecretStore, MockWitness};
-use platform_traits::{CounterContext, RollbackWitness};
 use rusqlite::types::Value;
 use snapshot_service::{Credential, FakeSnapshotService};
 use sync_core::header::OBJECT_ENVELOPE;
@@ -436,6 +424,7 @@ fn held(worker: &DbWorker) -> Held {
 
 /// The founder, the second device's vault and the service between them.
 struct World {
+    public_sender: bool,
     founder: Founder,
     a: Material,
     b: Material,
@@ -460,6 +449,7 @@ impl World {
         let (dir, worker) = second_replica(&founder, &b, &dek);
         let service = Cycle::new(LogService::new(vault_id, a.chain.clone()));
         Self {
+            public_sender: true,
             founder,
             a,
             b,
@@ -557,6 +547,7 @@ impl World {
     /// Close the second device's vault and open it again. The service and the witness live on.
     fn reopen(self) -> Self {
         let Self {
+            public_sender,
             founder,
             a,
             b,
@@ -570,6 +561,7 @@ impl World {
         let worker =
             DbWorker::open_with_raw_key(dir.path().join("b.vault"), copy_dek(&dek)).unwrap();
         Self {
+            public_sender,
             founder,
             a,
             b,
@@ -590,6 +582,28 @@ impl World {
             .unwrap();
     }
 }
+
+fn all_rows(conn: &rusqlite::Connection, sql: &str) -> Vec<Vec<Value>> {
+    let mut stmt = conn.prepare(sql).unwrap();
+    let width = stmt.column_count();
+    stmt.query_map([], |r| {
+        (0..width)
+            .map(|i| r.get(i))
+            .collect::<rusqlite::Result<Vec<Value>>>()
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+integration_tests! {
+use std::cell::Cell;
+use cycle_service::{Call, Faults};
+use db_worker::base_image::base_image_temp_path;
+use db_worker::sync_loop::ServiceStop;
+use db_worker::sync_push::{Confirmed, LogError, PushError};
+use db_worker::sync_rebase::{prepare_follow, prepare_rebase};
+use platform_traits::{CounterContext, RollbackWitness};
 
 // The two controls. They use no code of the step: red means the fixture or the wrapped service is
 // wrong, and nothing below says anything.
@@ -748,19 +762,6 @@ fn second_pushes(world: &mut World) -> Uuid {
     )
     .unwrap();
     command_id
-}
-
-fn all_rows(conn: &rusqlite::Connection, sql: &str) -> Vec<Vec<Value>> {
-    let mut stmt = conn.prepare(sql).unwrap();
-    let width = stmt.column_count();
-    stmt.query_map([], |r| {
-        (0..width)
-            .map(|i| r.get(i))
-            .collect::<rusqlite::Result<Vec<Value>>>()
-    })
-    .unwrap()
-    .map(Result::unwrap)
-    .collect()
 }
 
 /// The command ids of the log, in `op_seq` order.
@@ -1366,4 +1367,5 @@ fn the_void_stop_is_rederived_after_a_reopen_and_local_writes_continue() {
     assert_eq!(account_name(&world.worker, world.founder.account), "B");
     assert_eq!(states(&world.worker), [(command_id, "Approved".to_owned())]);
     assert_eq!(world.service.log.head_seq(), 6);
+}
 }

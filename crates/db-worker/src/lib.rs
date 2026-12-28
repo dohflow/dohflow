@@ -9561,4 +9561,7 @@ fn apply_command(
 }
 
 #[cfg(test)]
+extern crate self as db_worker;
+
+#[cfg(test)]
 mod tests;

@@ -3434,7 +3434,8 @@ Migration 82 creates the D.3 tables. The database worker binds the local epoch
 and records original local commands, direct inputs, their ownership and outcomes,
 and the first qualification. An explicit producer finish checks the revision and
 binds the input inventory; a workflow status change alone does not finish it.
-Preview retirement, the D.2 lifecycle mode and the D.5 sender holds are not in place.
+The D.5 outbox sender holds are in place. Preview retirement and the D.2
+lifecycle mode are not.
 
 This part is the contract for keeping an import on the device that made it until
 it qualifies to be shared (C.9 "Publication and immutability", owner Decisions 64
@@ -3721,7 +3722,11 @@ repeated catch-up keeps both distinctions.
 Recording and retirement alone do not make Sync safe. Until the publication rules
 of C.9 are enforced by every publisher and rebuild path, the dormant Sync
 boundaries fail closed for affected work: today's sender must not treat a private
-fact as ordinary work. Unarmed local use stays available.
+fact as ordinary work. Unarmed local use stays available. The outbox sender
+holds the whole outbox before publication, retry, rebase probe or confirmation if any
+command can carry import work, including restore, connector balance and merchant
+effects. It cannot yet distinguish independent uses of those commands safely.
+Neither a finished input nor missing local history grants permission to send.
 
 # Part E — Local admission of Sync evidence (specified, not implemented)
 

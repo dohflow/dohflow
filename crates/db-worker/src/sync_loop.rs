@@ -21,7 +21,8 @@ use crate::base_image::BaseImageStatus;
 use crate::rebase::RebaseError;
 use crate::sync_delta::ArtifactAccess;
 use crate::sync_push::{
-    push_run, Accepted, Confirmed, LogError, LogService, PulledEntry, PushDevice, PushError,
+    push_run, Accepted, Admission, Confirmed, LogError, LogService, PulledEntry, PushDevice,
+    PushError,
 };
 use crate::sync_rebase::{prepare_follow_with, prepare_rebase_with, PrepareError, PreparedRebase};
 use crate::sync_receive::ReceiveError;
@@ -406,8 +407,8 @@ pub fn step_with<S: CycleService, W: RollbackWitness>(
         worker,
         service,
         access.as_ref(),
-        device,
-        witness,
+        (device, witness),
+        Admission::CURRENT,
         scratch,
         permit,
     );
@@ -419,12 +420,41 @@ pub fn step_with<S: CycleService, W: RollbackWitness>(
     }
 }
 
+#[cfg(test)]
+fn historical_step<S: CycleService, W: RollbackWitness>(
+    worker: &DbWorker,
+    service: &mut S,
+    artifacts: Option<&dyn ArtifactTransport>,
+    device: &PushDevice<'_>,
+    witness: &W,
+    scratch: &Path,
+    permit: &dyn Fn() -> bool,
+) -> Result<Step, Stop> {
+    // Only the in-memory fixture below can call this entry. Never transport
+    // a recorded private input, even in the historical tests.
+    let recorded: bool = worker.read_connection().unwrap().query_row(
+        "SELECT EXISTS(SELECT 1 FROM private_imports) OR EXISTS(SELECT 1 FROM private_import_members)",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert!(!recorded);
+    let access = artifacts.map(|transport| ArtifactAccess { transport, permit });
+    cycle(
+        worker,
+        service,
+        access.as_ref(),
+        (device, witness),
+        Admission::HISTORICAL,
+        scratch,
+        permit,
+    )
+}
+
 fn cycle<S: CycleService, W: RollbackWitness>(
     worker: &DbWorker,
     service: &mut S,
     artifacts: Option<&ArtifactAccess<'_>>,
-    device: &PushDevice<'_>,
-    witness: &W,
+    (device, witness): (&PushDevice<'_>, &W),
+    admission: Admission,
     scratch: &Path,
     permit: &dyn Fn() -> bool,
 ) -> Result<Step, Stop> {
@@ -442,10 +472,12 @@ fn cycle<S: CycleService, W: RollbackWitness>(
     loop {
         let head = base_position(worker)?;
         if has_unsent(worker)? {
-            return match push_run(worker, &mut log, artifacts, device, witness) {
+            return match push_run(worker, &mut log, artifacts, device, witness, admission) {
                 Ok(confirmed) => Ok(Step::Confirmed(confirmed)),
                 Err(PushError::Log(LogError::HeadMismatch { head_seq })) => {
-                    match prepare_rebase_with(worker, &mut log, artifacts, device, scratch) {
+                    match prepare_rebase_with(
+                        worker, &mut log, artifacts, device, scratch, admission,
+                    ) {
                         Ok(Some(prepared)) => Ok(Step::Swap(Box::new(prepared))),
                         Ok(None) => Err(Stop::Halted(Evidence::HeadWithoutEntries { head_seq })),
                         Err(error) => Err(log.prepare_stop(error)),
@@ -462,3 +494,8 @@ fn cycle<S: CycleService, W: RollbackWitness>(
         }
     }
 }
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/support/historical_cycle.rs"]
+mod historical_cycle;

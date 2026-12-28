@@ -37,7 +37,7 @@ use crate::sync_delta::{self, ArtifactAccess};
 use crate::sync_live_closure::apply_delta;
 use crate::sync_references::closure_references;
 use crate::sync_register::SqliteRegisterStore;
-use crate::{DbError, DbWorker};
+use crate::{DbError, DbWorker, WriteCommand};
 
 /// The service's answer for one accepted envelope (protocol 4.6). It is a claim, not a
 /// confirmation: only the pulled log settles an outbox entry.
@@ -239,7 +239,7 @@ pub fn push_pending<L: LogService, W: RollbackWitness>(
     device: &PushDevice<'_>,
     witness: &W,
 ) -> Result<Vec<Confirmed>, PushError> {
-    push_run(worker, log, None, device, witness)
+    push_run(worker, log, None, device, witness, Admission::CURRENT)
 }
 
 /// [`push_pending`], with the artifact service when the cycle has one.
@@ -249,8 +249,64 @@ pub(crate) fn push_run<L: LogService, W: RollbackWitness>(
     artifacts: Option<&ArtifactAccess<'_>>,
     device: &PushDevice<'_>,
     witness: &W,
+    admission: Admission,
 ) -> Result<Vec<Confirmed>, PushError> {
     let local = worker.read_local_commands().map_err(|_| PushError::Vault)?;
+    admission.check(&local)?;
+    transport(worker, log, artifacts, device, witness, &local)
+}
+
+// Only this module can construct an admission. Rebase probes are sends too.
+#[derive(Clone, Copy)]
+pub(crate) struct Admission(fn(&[LocalCommand]) -> Result<(), PushError>);
+
+impl Admission {
+    pub(crate) const CURRENT: Self = Self(admit);
+
+    #[cfg(test)]
+    pub(crate) const HISTORICAL: Self = Self(|_| Ok(()));
+
+    pub(crate) fn check(self, local: &[LocalCommand]) -> Result<(), PushError> {
+        (self.0)(local)
+    }
+}
+
+fn admit(local: &[LocalCommand]) -> Result<(), PushError> {
+    // D.5: no publication proof yet. Even replayed or pre-recording work
+    // can lack an ownership row. Hold the whole run, including saved retries
+    // and confirmations, before even asking the log for its batch limit.
+    if local.iter().any(|c| {
+        matches!(
+            c.cmd,
+            WriteCommand::CreateSourceBatch { .. }
+                | WriteCommand::AttachSourceRecord { .. }
+                | WriteCommand::UpdateBatchState { .. }
+                | WriteCommand::CommitStaged { .. }
+                | WriteCommand::SkipStaged { .. }
+                | WriteCommand::CommitImportedTransaction { .. }
+                | WriteCommand::RaiseRestoreQuestion { .. }
+                | WriteCommand::DismissRestore { .. }
+                | WriteCommand::ConfirmRestore { .. }
+                | WriteCommand::ClaimImportAnyway { .. }
+                | WriteCommand::RepointImportIdentities { .. }
+                | WriteCommand::RecordConnectorBalance { .. }
+                | WriteCommand::MintMerchantAnchors { .. }
+                | WriteCommand::ApplyMerchantMemory { .. }
+        )
+    }) {
+        return Err(PushError::Unsupported);
+    }
+    Ok(())
+}
+
+fn transport<L: LogService, W: RollbackWitness>(
+    worker: &DbWorker,
+    log: &mut L,
+    artifacts: Option<&ArtifactAccess<'_>>,
+    device: &PushDevice<'_>,
+    witness: &W,
+    local: &[LocalCommand],
+) -> Result<Vec<Confirmed>, PushError> {
     let Some(oldest) = local.first() else {
         return Ok(Vec::new());
     };
