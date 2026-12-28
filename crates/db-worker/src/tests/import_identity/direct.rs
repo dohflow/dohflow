@@ -177,6 +177,176 @@ fn sync_staging_tracks_direct_children_and_preserves_the_attach_owner() {
     check_inventory(&worker, prior.as_uuid(), "stage_sync_batch");
 }
 
+fn promote(worker: &DbWorker, pair: bool) -> Result<(), DbError> {
+    let map = BTreeMap::from([("A".to_owned(), account(worker, "Checking").as_uuid())]);
+    let (batch, prior) = connector(worker);
+    let mut input = parsed("simplefin", prior.as_uuid());
+    input.records[1].balance.as_mut().unwrap().amount = Money::new(500, Currency::Usd);
+    if pair {
+        let mut second = input.records[1].clone();
+        second.external_id = Some("second".into());
+        second.source_hash = "sha256:second".into();
+        let balance = second.balance.as_mut().unwrap();
+        balance.observed_at = balance.observed_at.pred_opt().unwrap();
+        balance.amount = Money::new(700, Currency::Usd);
+        input.records.push(second);
+    }
+    let (ids, skipped) = worker.stage_sync_batch(batch.as_uuid(), &input, &map)?;
+    assert_eq!((ids.len(), skipped), (1, 0));
+    Ok(())
+}
+
+#[test]
+fn promotions_bind_each_consumed_balance_in_order_without_qualifying() {
+    let (_dir, worker) = worker();
+    promote(&worker, true).unwrap();
+    assert_eq!(count(&worker, "SELECT count(*) FROM staged_balances"), 0);
+    assert_eq!(
+        count(
+            &worker,
+            "SELECT count(*) FROM balance_observations
+        WHERE source='connector_sync' AND source_record_id IS NULL"
+        ),
+        2
+    );
+    // The replicated observation cannot name local staging. Walk the local
+    // command -> consumed balance -> effective record path instead.
+    assert_eq!(
+        count(
+            &worker,
+            "WITH promotions AS (
+        SELECT *, row_number() OVER (ORDER BY op_seq) AS n FROM operation_log
+        WHERE operation_type='record_connector_balance'
+    ) SELECT count(*) FROM promotions l
+      JOIN private_import_members c ON c.kind='command' AND c.member_id=l.command_id
+      JOIN private_imports p USING(vault_id,batch_id)
+      JOIN private_import_members s USING(vault_id,batch_id)
+      JOIN source_records r ON r.id=s.owner_id AND r.source_batch_id=p.batch_id
+      WHERE c.originating_command_id=l.command_id AND c.result='applied'
+        AND c.correlation_id=l.correlation_id AND c.cause_id IS l.causation_id
+        AND c.owner_id=s.member_id AND s.kind='staged_balance'
+        AND s.direct_writer='stage_sync_batch' AND s.ordinal<c.ordinal
+        AND c.ordinal=p.revision-2+l.n AND p.qualifying_member_id IS NULL AND p.phase='open'
+        AND r.external_id=CASE l.n WHEN 1 THEN 'balance' WHEN 2 THEN 'second' END"
+        ),
+        2
+    );
+}
+
+fn assert_only_staging_survives(worker: &DbWorker, revision_gap: i64) {
+    assert_eq!(count(worker, "SELECT count(*) FROM staged_balances"), 1);
+    assert_eq!(
+        count(
+            worker,
+            "SELECT count(*) FROM balance_observations WHERE source='connector_sync'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            worker,
+            "SELECT count(*) FROM operation_log WHERE operation_type='record_connector_balance'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            worker,
+            "SELECT count(*) FROM command_idempotency_keys
+        WHERE command_type='record_connector_balance'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            worker,
+            "SELECT revision - (SELECT max(ordinal) FROM private_import_members)
+        FROM private_imports"
+        ),
+        revision_gap
+    );
+    check_inventory(
+        worker,
+        worker
+            .read_connection()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM source_records WHERE external_id='prior'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+        "stage_sync_batch",
+    );
+    assert_eq!(
+        count(
+            worker,
+            "SELECT count(*) FROM private_import_members WHERE kind='command'"
+        ),
+        2
+    );
+}
+
+#[test]
+fn consumption_fault_rolls_back_balance_command_but_not_staging() {
+    let (_dir, worker) = worker();
+    worker
+        .lock()
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_consume BEFORE DELETE ON staged_balances
+         BEGIN SELECT RAISE(ABORT,'consume fault'); END;",
+        )
+        .unwrap();
+    let error = promote(&worker, false).unwrap_err();
+    assert!(error.to_string().contains("consume fault"), "{error:?}");
+    assert_only_staging_survives(&worker, 0);
+}
+
+#[test]
+fn promotion_rechecks_the_staged_content_binding() {
+    let (_dir, worker) = worker();
+    worker
+        .lock()
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER changed_input AFTER INSERT ON private_import_members
+         WHEN NEW.kind='staged_balance' BEGIN
+           UPDATE staged_balances SET balance_minor=501 WHERE id=NEW.member_id;
+         END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        promote(&worker, false),
+        Err(DbError::PrivateImportHistory)
+    ));
+    assert_only_staging_survives(&worker, 0);
+    assert_eq!(
+        count(&worker, "SELECT balance_minor FROM staged_balances"),
+        501
+    );
+}
+
+#[test]
+fn promotion_refuses_a_revision_gap_after_the_last_staged_member() {
+    let (_dir, worker) = worker();
+    worker
+        .lock()
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER revision_gap AFTER INSERT ON private_import_members
+         WHEN NEW.kind='staged_balance' BEGIN
+           UPDATE private_imports SET revision=revision+1 WHERE batch_id=NEW.batch_id;
+         END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        promote(&worker, false),
+        Err(DbError::PrivateImportHistory)
+    ));
+    assert_only_staging_survives(&worker, 1);
+}
+
 #[test]
 fn late_staging_member_fault_rolls_back_the_whole_file_pass() {
     let (_dir, worker) = worker();
