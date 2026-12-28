@@ -48,7 +48,10 @@ use sync_core::header::{
     ManifestCommitment, NonceDomain, ObjectKind, ParsedContainer, OBJECT_SNAPSHOT,
 };
 use sync_core::membership::VerifiedState;
-use sync_core::snapshot::{verify as verify_plaintext, SnapshotError as SnapshotPlaintextError};
+use sync_core::snapshot::{
+    verify as verify_plaintext, SnapshotError as SnapshotPlaintextError, Verified,
+};
+use sync_core::status::EngineVersion;
 use thiserror::Error;
 
 use crate::sync_counter::{
@@ -404,6 +407,39 @@ impl<'a> SnapshotOpener<'a> {
             ObjectKind::Envelope { .. } => Err(SnapshotOpenFailure::ClosureCommitmentMismatch),
         }
     }
+}
+
+/// Why a container was not opened and verified as a snapshot.
+#[derive(Debug, Error)]
+pub enum VerifiedOpenError {
+    /// The container is not a snapshot of this vault, or cannot be opened.
+    #[error("the snapshot container cannot be opened: {0}")]
+    Open(SnapshotOpenFailure),
+    /// The opened plaintext is not a valid snapshot.
+    #[error("the snapshot is invalid: {0}")]
+    Snapshot(#[from] SnapshotPlaintextError),
+}
+
+/// Open `container` through the receiver path, verify the plaintext as a snapshot and return it
+/// with the header's `engine_version`.
+///
+/// This opens the container it is handed. It does not know where the container came from or how
+/// long it was allowed to be: both are its caller's.
+///
+/// # Errors
+/// [`VerifiedOpenError::Open`] if the receiver path refuses the container or the header's
+/// `engine_version` is malformed; [`VerifiedOpenError::Snapshot`] if the plaintext does not verify.
+pub fn open_verified_snapshot(
+    key: &EpochKey,
+    chain: &VerifiedState,
+    container: &ParsedContainer<'_>,
+) -> Result<(Verified, EngineVersion), VerifiedOpenError> {
+    let plaintext = SnapshotOpener::new(key, chain)
+        .open(container)
+        .map_err(VerifiedOpenError::Open)?;
+    let engine = EngineVersion::new(&container.header.engine_version)
+        .map_err(|_| VerifiedOpenError::Open(SnapshotOpenFailure::NotASnapshot))?;
+    Ok((verify_plaintext(&plaintext)?, engine))
 }
 
 impl core::fmt::Debug for SnapshotOpener<'_> {

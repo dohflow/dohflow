@@ -4,6 +4,8 @@
 //! crash points, the cap, and the guard on the opener.
 
 mod common;
+#[path = "common/source_scan.rs"]
+mod source_scan;
 
 use common::register::MemoryRegisterStore;
 use common::{chain, epoch_key, other_epoch_key, Chain, VAULT};
@@ -12,16 +14,19 @@ use platform_traits::{CounterContext, WitnessError};
 use sync_core::envelope::ArtifactManifest;
 use sync_core::header::{
     encode_container, parse_container, ClearHeader, IdempotencyKeyTag, ManifestCommitment,
-    MetadataCommitment, NonceDomain, ObjectKind, OBJECT_ENVELOPE, OBJECT_SNAPSHOT,
+    MetadataCommitment, NonceDomain, ObjectKind, ParsedContainer, OBJECT_ENVELOPE, OBJECT_SNAPSHOT,
 };
 use sync_core::membership::{verify_chain, VerifiedState};
+use sync_core::snapshot::Verified;
+use sync_core::status::EngineVersion;
 use vault_crypto::sync_counter::{CounterRegister, LostReason, NonceError, RegisterStore};
 use vault_crypto::sync_envelope::{
     aead_key, seal_envelope, EpochKey, ObjectType, ReceiverOpener, SealerIdentity,
 };
 use vault_crypto::sync_snapshot::{
-    seal_snapshot, SavedSnapshotFiles, SnapshotError, SnapshotFields, SnapshotOpenFailure,
-    SnapshotOpener, SnapshotSealError, SnapshotSealer, MAX_SNAPSHOT_PLAINTEXT,
+    open_verified_snapshot, seal_snapshot, SavedSnapshotFiles, SnapshotError, SnapshotFields,
+    SnapshotOpenFailure, SnapshotOpener, SnapshotSealError, SnapshotSealer, VerifiedOpenError,
+    MAX_SNAPSHOT_PLAINTEXT,
 };
 
 /// The sample snapshot plaintext: valid, with an empty closure.
@@ -200,20 +205,9 @@ fn a_wrong_key_an_aad_mismatch_and_tampering_fail_closed() {
     }
 }
 
-#[test]
-fn an_envelope_is_not_a_snapshot_and_a_snapshot_is_not_an_envelope() {
-    let c = chain();
-    let chain_state = state(&c);
-    let (snapshot, key) = sealed(&c, &c.a, sample());
-    // The envelope opener refuses a snapshot.
-    let parsed = parse_container(&snapshot).unwrap();
-    assert!(sync_core::producer::EnvelopeOpener::open(
-        &ReceiverOpener::for_producer(&key, &chain_state),
-        &parsed
-    )
-    .is_none());
-    // An envelope sealed by the same device under the same epoch key.
-    let a = identity(&c.a);
+/// An envelope sealed by `d` under `key`.
+fn sealed_envelope(key: &EpochKey, d: &common::Dev) -> Vec<u8> {
+    let a = identity(d);
     let header = ClearHeader {
         vault_id: VAULT,
         key_epoch: 1,
@@ -233,7 +227,24 @@ fn an_envelope_is_not_a_snapshot_and_a_snapshot_is_not_an_envelope() {
         engine_version: "dohflow-test".to_owned(),
         schema_version: 65,
     };
-    let envelope = seal_envelope(&key, &a, &header, b"an envelope plaintext").unwrap();
+    seal_envelope(key, &a, &header, b"an envelope plaintext").unwrap()
+}
+
+#[test]
+fn an_envelope_is_not_a_snapshot_and_a_snapshot_is_not_an_envelope() {
+    let c = chain();
+    let chain_state = state(&c);
+    let (snapshot, key) = sealed(&c, &c.a, sample());
+    // The envelope opener refuses a snapshot.
+    let parsed = parse_container(&snapshot).unwrap();
+    assert!(sync_core::producer::EnvelopeOpener::open(
+        &ReceiverOpener::for_producer(&key, &chain_state),
+        &parsed
+    )
+    .is_none());
+    // An envelope sealed by the same device under the same epoch key.
+    let a = identity(&c.a);
+    let envelope = sealed_envelope(&key, &c.a);
     assert_eq!(
         open(&key, &chain_state, &envelope),
         Err(SnapshotOpenFailure::NotASnapshot)
@@ -995,49 +1006,125 @@ fn another_epoch_is_another_context_and_never_reuses_the_saved_container() {
     assert_ne!(second.container, first.container);
 }
 
+// ---- open and verify in one call ----------------------------------------------------------------
+
+#[test]
+fn the_verified_open_returns_the_tables_and_the_headers_engine_version() {
+    let c = chain();
+    let (bytes, key) = sealed(&c, &c.a, sample());
+    let container = parse_container(&bytes).unwrap();
+    let (verified, engine) = open_verified_snapshot(&key, &state(&c), &container).unwrap();
+    assert_eq!(
+        verified.files,
+        sync_core::snapshot::verify(sample()).unwrap().files
+    );
+    assert_eq!(engine.as_str(), container.header.engine_version);
+}
+
+#[test]
+fn the_verified_open_refuses_as_the_receiver_path_does() {
+    let c = chain();
+    let full = state(&c);
+    let m: Vec<&[u8]> = c.memberships[..2].iter().map(Vec::as_slice).collect();
+    let e: Vec<&[u8]> = c.epochs[..2].iter().map(Vec::as_slice).collect();
+    let short = verify_chain(&VAULT, &m, &e).unwrap();
+    let (snapshot, key) = sealed(&c, &c.a, sample());
+    let (by_c, _) = sealed(&c, &c.c, sample());
+    let wrong = other_epoch_key(1);
+    let envelope = sealed_envelope(&key, &c.a);
+    let rows = [
+        (&wrong, &full, &snapshot, SnapshotOpenFailure::NotOpenable),
+        (&key, &full, &envelope, SnapshotOpenFailure::NotASnapshot),
+        (&key, &short, &by_c, SnapshotOpenFailure::DeviceOutsideEpoch),
+    ];
+    for (key, chain_state, bytes, expected) in rows {
+        let container = parse_container(bytes).unwrap();
+        match open_verified_snapshot(key, chain_state, &container) {
+            Err(VerifiedOpenError::Open(failure)) => assert_eq!(failure, expected),
+            other => panic!("{expected:?}: {other:?}"),
+        }
+    }
+}
+
+/// The signature takes a parsed container and returns no plaintext bundle.
+#[test]
+fn the_verified_open_takes_a_container_and_returns_the_verified_tables() {
+    type Open = fn(
+        &EpochKey,
+        &VerifiedState,
+        &ParsedContainer<'_>,
+    ) -> Result<(Verified, EngineVersion), VerifiedOpenError>;
+    let _: Open = open_verified_snapshot;
+}
+
 // ---- the guard on the opener -------------------------------------------------------------------
+
+/// The opener is constructed only where it was: the new function is one more construction in this
+/// module and there is no other.
+#[test]
+fn the_snapshot_opener_is_constructed_on_five_lines_of_vault_crypto() {
+    let tree = source_scan::walk(&source_scan::workspace_root());
+    let expected = [
+        ("crates/vault-crypto/src/sync_snapshot.rs".to_owned(), 3),
+        (
+            "crates/vault-crypto/src/sync_snapshot_flow.rs".to_owned(),
+            2,
+        ),
+    ];
+    assert_eq!(
+        source_scan::vault_crypto_opener_lines(&tree.files),
+        std::collections::BTreeMap::from(expected)
+    );
+}
+
+#[test]
+fn the_verified_open_is_the_pinned_text_and_has_one_definition() {
+    let tree = source_scan::walk(&source_scan::workspace_root());
+    assert!(source_scan::verified_open_is_named_once_in_vault_crypto(
+        &tree.files
+    ));
+    assert!(source_scan::verified_open_is_pinned(&tree.files));
+}
 
 /// A snapshot is opened only through `SnapshotOpener::new`, and a replica code path must not
 /// hand-roll another opener: construction appears only in `vault-crypto` and in tests.
 #[test]
 fn the_snapshot_opener_is_constructed_only_in_vault_crypto_and_tests() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut stack = vec![root.join("crates"), root.join("apps")];
+    let tree = source_scan::walk(&source_scan::workspace_root());
+    let guarded = tree.guarded_files();
+    assert!(
+        guarded >= source_scan::MIN_GUARDED_FILES,
+        "only {guarded} guarded files"
+    );
+    assert!(
+        !source_scan::vault_crypto_opener_lines(&tree.files).is_empty(),
+        "the guard found no use at all"
+    );
     let mut offenders = Vec::new();
-    let mut seen = 0;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if path.is_dir() {
-                if name != "target" && name != "node_modules" && !name.starts_with('.') {
-                    stack.push(path);
-                }
-            } else if name.ends_with(".rs") {
-                let shown = path.to_string_lossy().replace('\\', "/");
-                let text = std::fs::read_to_string(&path).unwrap_or_default();
-                if text.contains("SnapshotOpener::new(") {
-                    seen += 1;
-                    if !(shown.contains("crates/vault-crypto/") || shown.contains("/tests/")) {
-                        offenders.push(shown.clone());
-                    }
-                }
-                // No one else implements an opener by hand under another name.
-                if text.contains("fn open(&self, container: &ParsedContainer")
-                    && text.contains("OBJECT_SNAPSHOT")
-                    && !shown.contains("crates/vault-crypto/")
-                    && !shown.contains("/tests/")
-                {
-                    offenders.push(shown);
-                }
-            }
+    for file in &tree.files {
+        if source_scan::constructs_snapshot_opener(&file.rel, &tree.test_roots, &file.text) {
+            offenders.push(file.shown());
+        }
+        // No one else implements an opener by hand under another name.
+        if source_scan::hand_rolls_snapshot_opener(&file.rel, &tree.test_roots, &file.text) {
+            offenders.push(file.shown());
         }
     }
-    assert!(seen >= 1, "the guard found no use at all");
     assert!(offenders.is_empty(), "{offenders:?}");
+}
+
+#[test]
+fn guarded_code_names_the_verified_open_once_in_the_pinned_genesis_fetch() {
+    let tree = source_scan::walk(&source_scan::workspace_root());
+    let guarded = tree.guarded_files();
+    assert!(
+        guarded >= source_scan::MIN_GUARDED_FILES,
+        "only {guarded} guarded files"
+    );
+    assert_eq!(
+        source_scan::verified_open_has_one_pinned_caller(&tree.files, &tree.test_roots),
+        Ok(())
+    );
 }
 
 #[test]

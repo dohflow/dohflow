@@ -10,6 +10,8 @@ mod artifacts;
 mod common;
 #[path = "../../vault-crypto/tests/common/snapshot_service.rs"]
 mod snapshot_service;
+#[path = "../../vault-crypto/tests/common/source_scan.rs"]
+mod source_scan;
 
 use std::path::PathBuf;
 
@@ -18,7 +20,7 @@ use core_money::{Currency, Money};
 use db_worker::sync_enable::{enable_sync, EnableOutcome, EnablingDevice};
 use db_worker::sync_genesis::{self, GenesisState};
 use db_worker::sync_genesis_gap::{
-    gap_dir, reconcile_genesis_gap_with, Armed, GapError, GenesisProof,
+    gap_dir, reconcile_genesis_gap_with, Armed, GapError, GenesisProof, MAX_GENESIS_CONTAINER_BYTES,
 };
 use db_worker::{DbWorker, WriteCommand};
 use platform_mock::{MockSecretStore, MockWitness};
@@ -26,8 +28,10 @@ use snapshot_service::{Credential, FakeSnapshotService};
 use sync_core::artifact::{ArtifactId, ArtifactReceipt};
 use sync_core::artifact_transport::{ArtifactStatus, ArtifactTransport, TransportError};
 use sync_core::membership::verify_chain;
+use sync_core::snapshot::SnapshotError;
 use sync_core::status::{EngineVersion, SyncStatus};
 use vault_crypto::sync_custody::SyncKeyCustody;
+use vault_crypto::sync_snapshot::{SnapshotOpenFailure, VerifiedOpenError};
 
 const DEVICE: EnablingDevice = EnablingDevice {
     device_id: [0xa1; 16],
@@ -1825,4 +1829,33 @@ fn an_attachment_removed_in_the_gap_is_sealed_from_the_retained_staging_until_th
     assert_eq!(staging_rows(&device), 0, "the base now includes the Create");
     device.worker.sweep_orphan_blobs().unwrap();
     assert_eq!(blob_files(&device), 0, "nothing names the blob any more");
+}
+
+// ---- the call into vault-crypto ----------------------------------------------------------------
+
+#[test]
+fn each_refusal_of_the_verified_open_reaches_the_gap_error_unchanged() {
+    assert!(matches!(
+        GapError::from(VerifiedOpenError::Open(SnapshotOpenFailure::NotOpenable)),
+        GapError::Open(SnapshotOpenFailure::NotOpenable)
+    ));
+    assert!(matches!(
+        GapError::from(VerifiedOpenError::Snapshot(SnapshotError::TooLarge)),
+        GapError::Snapshot(SnapshotError::TooLarge)
+    ));
+}
+
+/// The genesis fetch is the pinned text: bounded, digest-checked, then the one call.
+#[test]
+fn the_genesis_fetch_is_the_pinned_forward_to_the_verified_open() {
+    let gap = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("sync_genesis_gap.rs");
+    let text = std::fs::read_to_string(gap).unwrap();
+    assert!(source_scan::gap_file_forwards_to_the_verified_open(&text));
+}
+
+#[test]
+fn the_genesis_container_bound_is_the_protocol_number() {
+    assert_eq!(MAX_GENESIS_CONTAINER_BYTES, 1_073_742_137);
 }
