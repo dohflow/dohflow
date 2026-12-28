@@ -1690,7 +1690,9 @@ and the blob sweep counts it as a name, so a retained row never loses its blob.
 Retention starts when the `sync_genesis` row exists (`Persisted`), not when the export's high-water mark is
 recorded, because the export read and the mark write are separate and a Create between them would otherwise be
 missed. Any transition that ends every such path clears the staging in its own transaction: the terminal genesis
-states today, and any future "cancel enable", "turn Sync off" or genesis reset.
+states today, and any future "cancel enable" or genesis reset. A Sync setting of off (vault-format Part D.2) that
+can be turned on again ends no such path, so it keeps the staging; only turning Sync off for good would clear it
+(clarified 2026-12-27, owner Decision 77, `personal-cfo-elciw`).
 
 **Rebase.** The staging is carried into the rebase scratch vault before the pulled envelopes apply, marked as
 inherited so the overlay does not collide with the live row. A pulled Create that applies on the scratch
