@@ -21,6 +21,112 @@ struct Image {
     decided_at: Option<String>,
 }
 
+impl Image {
+    // A Raise writes either nothing replicated, or just this pending row. Answers
+    // change its status and decision fields but retain the generation and created_at.
+    // Reconstruct the *pending* digest, not the answer's write set or an audit id.
+    fn raised_hash(&self) -> Result<[u8; 32], DbError> {
+        use crate::write_set::{digest_columns, to_columns, Owned, Row};
+        use sync_core::row_digest::{primary_key, row_digest, Kind};
+        use sync_core::write_set::{write_set_hash, Entry};
+
+        let table = "import_dispositions";
+        let spec = &crate::column_manifest::Manifest::get().tables[table];
+        let id = Owned::Blob(self.disposition_id.as_bytes().to_vec());
+        let key = primary_key(&[(Kind::Uuid, id.as_value())])
+            .map_err(|_| DbError::PrivateImportHistory)?;
+        // to_columns fills the four cleared optional columns with NULL.
+        let pending = Row::from([
+            ("disposition_id".into(), id),
+            (
+                "subject_id".into(),
+                Owned::Blob(self.subject_id.as_bytes().to_vec()),
+            ),
+            ("kind".into(), Owned::Text(b"restore_question".to_vec())),
+            ("status".into(), Owned::Text(b"pending".to_vec())),
+            ("generation".into(), Owned::Int(self.generation)),
+            (
+                "created_at".into(),
+                Owned::Text(self.created_at.as_bytes().to_vec()),
+            ),
+        ]);
+        let cols = digest_columns(spec, None);
+        let digest = row_digest(table, &to_columns(&cols, &pending))
+            .map_err(|_| DbError::PrivateImportHistory)?;
+        write_set_hash(&mut [Entry {
+            table: table.into(),
+            primary_key: key,
+            digest,
+        }])
+        .map_err(|_| DbError::PrivateImportHistory)
+    }
+
+    fn raising_upload(&self, tx: &Transaction<'_>, vault: Uuid) -> Result<Option<Uuid>, DbError> {
+        // Replay recomputes the log hash; overlay retains the ORIGINAL upload
+        // member (even a suppressed Raise with no original question id).
+        let mut stmt = tx.prepare(
+            "SELECT l.rebased_from IS NOT NULL, m.batch_id, m.owner_id, m.pre_effect_image,
+                    m.originating_command_id=l.command_id AND m.vault_id=?1 AND m.result='applied'
+                    AND m.correlation_id=l.correlation_id AND m.cause_id IS l.causation_id,
+                    l.command_id, l.idempotency_key, l.payload, m.content_digest
+               FROM operation_log l LEFT JOIN private_import_members m
+                 ON m.kind='command' AND m.member_id=l.command_id
+              WHERE l.operation_type='raise_restore_question' AND l.write_set_hash=?2
+                AND l.affected_entities=?3",
+        )?;
+        let hash = self.raised_hash()?;
+        let mut rows = stmt.query(params![
+            vault,
+            hash.as_slice(),
+            crate::affected_entities_json("import_dispositions", self.subject_id)
+        ])?;
+        // Missing history is not proof of a snapshot or an independent peer.
+        let row = rows.next()?.ok_or(DbError::PrivateImportHistory)?;
+        let replayed: bool = row.get(0)?;
+        let batch: Option<Uuid> = row.get(1)?;
+        let owner: Option<Uuid> = row.get(2)?;
+        let image: Option<Vec<u8>> = row.get(3)?;
+        let linked: Option<bool> = row.get(4)?;
+        let binding = super::command_binding(
+            row.get(5)?,
+            &row.get::<_, String>(6)?,
+            &row.get::<_, Vec<u8>>(7)?,
+            self.subject_id,
+        );
+        let stored: Option<Vec<u8>> = row.get(8)?;
+        if rows.next()?.is_some() {
+            return Err(DbError::PrivateImportHistory);
+        }
+        let Some(batch) = batch else {
+            // Peer or standalone Raise. A replayed local transition without
+            // its original attribution cannot establish independence.
+            return if replayed {
+                Err(DbError::PrivateImportHistory)
+            } else {
+                Ok(None)
+            };
+        };
+        let saved: Transition =
+            serde_json::from_slice(image.as_deref().ok_or(DbError::PrivateImportHistory)?)
+                .map_err(|_| DbError::PrivateImportHistory)?;
+        if owner != Some(batch)
+            || linked != Some(true)
+            || stored.as_deref() != Some(binding.as_slice())
+            || !matches!(saved.effect.as_str(), "raised" | "pending" | "suppressed")
+            || (!replayed
+                && (saved.effect != "raised"
+                    || !saved.after.as_ref().is_some_and(|old| {
+                        old.disposition_id == self.disposition_id
+                            && old.generation == self.generation
+                    })))
+        {
+            return Err(DbError::PrivateImportHistory);
+        }
+        super::finish::revision(tx, vault, batch)?;
+        Ok(Some(batch))
+    }
+}
+
 fn read(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Image>, DbError> {
     Ok(tx
         .query_row(
@@ -172,31 +278,7 @@ impl Dependencies {
                 if let Some(batch) = row.claimed_source_batch_id {
                     self.batches.insert(batch);
                 }
-                // A pending no-op on an accepted question does not own it. Only
-                // a transition still present in the applied audit can be a parent.
-                let mut stmt=tx.prepare("SELECT m.batch_id,m.pre_effect_image FROM private_import_members m
-                    JOIN audit_events a ON a.command_id=m.member_id AND a.event_type='import.restore_question_raised'
-                    JOIN operation_log l ON l.command_id=m.member_id AND l.operation_type='raise_restore_question'
-                    WHERE m.vault_id=?1 AND m.kind='command' AND m.question_id=?2 AND m.question_generation=?3")?;
-                let mut parent = None;
-                for item in stmt.query_map(params![vault, row.subject_id, row.generation], |r| {
-                    Ok((r.get::<_, Uuid>(0)?, r.get::<_, Vec<u8>>(1)?))
-                })? {
-                    let (batch, bytes) = item?;
-                    let saved: Transition = serde_json::from_slice(&bytes)
-                        .map_err(|_| DbError::PrivateImportHistory)?;
-                    if saved.effect == "raised"
-                        && saved.after.as_ref().is_some_and(|old| {
-                            old.disposition_id == id
-                                && old.generation == row.generation
-                                && old.created_at == row.created_at
-                        })
-                        && parent.replace(batch).is_some()
-                    {
-                        return Err(DbError::PrivateImportHistory);
-                    }
-                }
-                if let Some(batch) = parent {
+                if let Some(batch) = row.raising_upload(tx, vault)? {
                     self.batches.insert(batch);
                 }
             }

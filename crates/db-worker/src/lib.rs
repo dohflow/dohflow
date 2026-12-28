@@ -8977,16 +8977,27 @@ fn apply_command(
         WriteCommand::CommitStaged {
             staged_transaction_id,
             force,
-        } => apply::ingestion_cmds::apply_commit_staged(
-            &tx,
-            meta,
-            &ids,
-            staged_transaction_id,
-            force,
-        )?,
+        } => {
+            let staged = apply::ingestion_cmds::apply_commit_staged(
+                &tx,
+                meta,
+                &ids,
+                staged_transaction_id,
+                force,
+            )?;
+            let entity = staged.entity();
+            import_result = Some(private_import::OriginalResult::Staged(staged));
+            entity
+        }
         WriteCommand::SkipStaged {
             staged_transaction_id,
-        } => apply::ingestion_cmds::apply_skip_staged(&tx, meta, &ids, staged_transaction_id)?,
+        } => {
+            let staged =
+                apply::ingestion_cmds::apply_skip_staged(&tx, meta, &ids, staged_transaction_id)?;
+            let entity = staged.entity();
+            import_result = Some(private_import::OriginalResult::Staged(staged));
+            entity
+        }
         WriteCommand::CommitImportedTransaction {
             transaction_id,
             account_id,

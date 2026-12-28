@@ -405,8 +405,19 @@ pub(super) enum OriginalResult {
     Repoint(Vec<Uuid>),
     Raise(Uuid, crate::apply::restore_question::RaiseEffect),
     Promotion(Promotion),
+    Staged(crate::apply::ingestion_cmds::StagedResult),
     Commit(CommitResult),
     Claim(ClaimResult),
+}
+
+fn command_binding(command: Uuid, key: &str, payload: &[u8], entity: Uuid) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"command");
+    hash.update(command.as_bytes());
+    field(&mut hash, key.as_bytes());
+    field(&mut hash, payload);
+    hash.update(entity.as_bytes());
+    hash.finalize().into()
 }
 
 pub(super) fn record_command(
@@ -459,6 +470,35 @@ pub(super) fn record_command(
         WriteCommand::AttachSourceRecord { batch_id, id, .. } => {
             (batch_id.as_uuid(), entity, Some(id.as_uuid()))
         }
+        WriteCommand::CommitStaged {
+            staged_transaction_id,
+            ..
+        }
+        | WriteCommand::SkipStaged {
+            staged_transaction_id,
+        } => {
+            let Some(OriginalResult::Staged(staged)) = original else {
+                return Err(DbError::PrivateImportInvariant);
+            };
+            if staged.staged_id != staged_transaction_id.as_uuid() {
+                return Err(DbError::PrivateImportHistory);
+            }
+            check_staged(tx, vault, staged.staged_id, staged.record)?;
+            let batch = tx.query_row(
+                "SELECT source_batch_id FROM source_records WHERE id=?1",
+                [staged.record],
+                |r| r.get(0),
+            )?;
+            dependencies.image =
+                Some(serde_json::to_vec(&staged).map_err(|_| DbError::PrivateImportInvariant)?);
+            if let crate::apply::ingestion_cmds::StagedOutcome::Committed { transaction_id } =
+                staged.outcome
+            {
+                result = "new_transaction";
+                qualifying_transaction = Some(transaction_id);
+            }
+            (batch, staged.record, None)
+        }
         WriteCommand::CommitImportedTransaction {
             source_record_id, ..
         } => {
@@ -504,13 +544,12 @@ pub(super) fn record_command(
     if lineage(tx)? != vault {
         return Err(DbError::PrivateImportHistory);
     }
-    let mut hash = Sha256::new();
-    hash.update(b"command");
-    hash.update(meta.command_id.as_bytes());
-    field(&mut hash, meta.idempotency_key.as_bytes());
-    field(&mut hash, &prepared.bytes);
-    hash.update(entity.as_bytes());
-    let digest: [u8; 32] = hash.finalize().into();
+    let digest = command_binding(
+        meta.command_id,
+        &meta.idempotency_key,
+        &prepared.bytes,
+        entity,
+    );
     dependencies.batches.remove(&batch);
     for target in std::iter::once(batch).chain(dependencies.batches) {
         let primary = target == batch;
@@ -535,6 +574,8 @@ pub(super) fn record_command(
                 && matches!(
                     prepared.command,
                     WriteCommand::CommitImportedTransaction { .. }
+                        | WriteCommand::CommitStaged { .. }
+                        | WriteCommand::SkipStaged { .. }
                         | WriteCommand::ClaimImportAnyway { .. }
                 )
             {
