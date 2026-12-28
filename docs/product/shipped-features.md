@@ -13,7 +13,7 @@ A closed bead means the work merged. It does **not** by itself mean the feature
 is polished, discoverable, or worth putting on a marketing page. Use this list
 as a **ceiling on claims**, not a to-do list of things to advertise.
 
-Generated 2026-11-07 · 193 shipped features
+Generated 2026-12-27 · 193 shipped features
 
 | Bead | Feature |
 |---|---|

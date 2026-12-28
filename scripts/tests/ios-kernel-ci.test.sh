@@ -125,6 +125,46 @@ if grep -nE '^\s*(- )?uses: ' "$WORKFLOW" | grep -vE 'uses: [^ ]+@[0-9a-f]{40} #
 fi
 echo "    ok   — every action is pinned to a full commit SHA"
 
+# --- a missing or unknown input fails the gate instead of skipping the builds ---------
+# The decision script is read out of the workflow and run for real; `gh` is stubbed for the
+# scheduled run's visibility lookup.
+DECIDE="$(awk '/- name: Decide which jobs run/ { step = 1 } step && /^        run: \|$/ { body = 1; next }
+  body && /^          / { print substr($0, 11); next } body { exit }' "$WORKFLOW" | sed 's|\${{ github\.repository }}|o/r|g')"
+[ -n "$DECIDE" ] || { echo "    FAIL — could not read the gate's decision script" >&2; exit 1; }
+# decides <wanted> <event> <private> <base ref> <code changed> <simulator changed>
+decides() {
+  local want="$1" out got
+  out="$(mktemp)"
+  if EVENT="$2" PRIVATE="$3" BASE_REF="$4" CODE_CHANGED="$5" SIMULATOR_CHANGED="$6" WANT_SIMULATOR="" \
+    GITHUB_OUTPUT="$out" bash -c "gh() { echo false; }; $DECIDE" >/dev/null 2>&1; then
+    got="$(tr '\n' ' ' <"$out")"
+  else
+    got=error
+  fi
+  rm -f "$out"
+  CASES=$((CASES + 1))
+  if [ "$got" = "$want" ]; then
+    echo "    ok   — decision event='$2' private='$3' base='$4': $want"
+  else
+    echo "    FAIL — decision event='$2' private='$3' base='$4' (wanted '$want', got '$got')" >&2
+    exit 1
+  fi
+}
+decides error "" false main false false
+decides error pull_request_target false main true true
+decides error push false "" "" ""
+decides error pull_request "" main true true
+decides error merge_group maybe "" "" ""
+decides error pull_request false "" true true
+decides "check=true simulator=true " workflow_dispatch "" "" "" ""
+decides "check=false simulator=true " schedule "" "" "" ""
+decides "check=true simulator=false " merge_group false "" "" ""
+decides "check=false simulator=false " merge_group true "" "" ""
+decides "check=true simulator=true " pull_request false main true true
+decides "check=false simulator=false " pull_request false main false false
+decides "check=false simulator=false " pull_request true main true true
+require_text "the gate passes the base ref to the decision" "$WORKFLOW" 'BASE_REF: ${{ github.base_ref }}'
+
 # --- the required check fails closed (a skipped job reports Success) ------------------
 # personal-cfo-md8h2.26: the verdict job needs only the gate. It polls the run's jobs for a
 # bounded time (scripts/macos-pools-wait.sh), because a verdict that waits for both pools is as

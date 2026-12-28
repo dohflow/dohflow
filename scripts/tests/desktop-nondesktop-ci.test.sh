@@ -96,6 +96,44 @@ require_in "a private repository builds nothing on a pull request" "$GATE" 'if [
 require_in "push and the merge queue build on a public repository" "$GATE" "push | merge_group)"
 require_in "the gate skips scheduled runs (the weekly run is the security scan only)" "$GATE" "if: github.event_name != 'schedule'"
 
+# --- a missing or unknown input fails the gate instead of skipping the build ----------
+# The decision script is read out of ci.yml and run for real.
+DECIDE="$(awk '/^        run: \|$/ { body = 1; next } body && /^          / { print substr($0, 11); next } body { exit }' \
+  <<<"$(sed -n '/- name: Decide whether the build runs/,$p' <<<"$GATE")")"
+[ -n "$DECIDE" ] || bad "could not read the gate's decision script out of ci.yml"
+# decides <wanted> <event> <private> <base ref> <code changed>
+decides() {
+  local want="$1" out got
+  out="$(mktemp)"
+  if EVENT="$2" PRIVATE="$3" BASE_REF="$4" CODE_CHANGED="$5" GITHUB_OUTPUT="$out" bash -c "$DECIDE" >/dev/null 2>&1; then
+    got="$(cat "$out")"
+  else
+    got=error
+  fi
+  rm -f "$out"
+  CASES=$((CASES + 1))
+  if [ "$got" = "$want" ]; then
+    ok "decision event='$2' private='$3' base='$4' code='$5': $want"
+  else
+    bad "decision event='$2' private='$3' base='$4' code='$5' (wanted $want, got $got)"
+  fi
+}
+decides error "" false main true
+decides error pull_request_target false main true
+decides error schedule false "" ""
+decides error pull_request "" main true
+decides error push "" "" ""
+decides error merge_group maybe "" ""
+decides error pull_request false "" true
+decides check=true workflow_dispatch "" "" ""
+decides check=true push false "" ""
+decides check=true merge_group false "" ""
+decides check=false push true "" ""
+decides check=true pull_request false main true
+decides check=false pull_request false main false
+decides check=false pull_request true main true
+require_in "the gate passes the base ref to the decision" "$GATE" 'BASE_REF: ${{ github.base_ref }}'
+
 # --- the verdict fails closed, through the shared script ------------------------------
 # personal-cfo-md8h2.26: the verdict job needs only the gate and polls the run's jobs for a
 # bounded time (scripts/macos-pools-wait.sh); a verdict that waits for both pools is as slow as
