@@ -1982,6 +1982,9 @@ impl Fault {
 }
 
 struct Inner {
+    /// One-shot interleave for this worker, invoked only after staging releases the lock.
+    #[cfg(test)]
+    after_sync_staging: Option<fn(&DbWorker, Uuid)>,
     conn: Connection,
     state: WorkerState,
     /// Monotonic hybrid-logical-clock counter (sync-readiness, §9.1.2).
@@ -2328,6 +2331,8 @@ impl DbWorker {
         let last_hlc = current_max_hlc(&conn)?;
         let worker = Self {
             inner: Mutex::new(Inner {
+                #[cfg(test)]
+                after_sync_staging: None,
                 conn,
                 state: WorkerState::Healthy,
                 last_hlc,
@@ -4529,16 +4534,6 @@ impl DbWorker {
         batch: &ParsedBatch,
         account_map: &std::collections::BTreeMap<String, Uuid>,
     ) -> Result<(Vec<connectors::StagedSyncTxn>, usize), DbError> {
-        self.stage_sync_batch_with(batch_id, batch, account_map, || {})
-    }
-
-    fn stage_sync_batch_with(
-        &self,
-        batch_id: Uuid,
-        batch: &ParsedBatch,
-        account_map: &std::collections::BTreeMap<String, Uuid>,
-        after_staging: impl FnOnce(),
-    ) -> Result<(Vec<connectors::StagedSyncTxn>, usize), DbError> {
         let mut guard = self.lock();
         if guard.state != WorkerState::Healthy {
             return Err(DbError::WorkerUnavailable(guard.state));
@@ -4688,8 +4683,13 @@ impl DbWorker {
             input.promotion_cursor()?
         };
         tx.commit()?;
+        #[cfg(test)]
+        let after_staging = guard.after_sync_staging.take();
         drop(guard);
-        after_staging();
+        #[cfg(test)]
+        if let Some(interleave) = after_staging {
+            interleave(self, batch_id);
+        }
         // Each command consumes its own staged row atomically. Count only our
         // successful appends; never refresh the plan over an intervening writer.
         for (record, staged, account, observed_at, amount, meta) in promotions {
