@@ -10,7 +10,7 @@ specified content, kept apart on purpose:
 - **Part C** specifies the cryptographic framing, the canonical encodings and the
   Sync wire formats behind them. It is **not implemented** either.
 - **Part D** specifies the device-local record that keeps an unshared import on
-  its device. Only its tables exist; its behaviour is **not implemented**.
+  its device. Local recording is implemented; the full sharing policy is not.
 
 # Part A — Local vault and backup (shipped)
 
@@ -2589,8 +2589,8 @@ conflict, a discrepancy alone, a failed or a skipped attempt does not. An import
 shared only when it is also finished. A discarded import that was never shared stays
 discarded through catch-up, with a local discard record. Re-uploading a previously voided file
 without importing it does not share the restore question; shared questions that already exist are
-unaffected. Part D gives the terms and the local contract; only its tables exist, none of its
-behaviour is implemented, and none of it changes the wire.
+unaffected. Part D gives the terms and the local contract. Recording local import history
+does not itself enforce publication eligibility or change the wire.
 
 A batch that is finished, qualified and admitted to Sync (Part D.2) is then
 published as all its parts, with a durable receipt for each before the envelope that references it is
@@ -3428,12 +3428,13 @@ the canonical manifest whose bytes the export vectors seal.
 <!-- sync-vector: export_manifest_json=7b226170705f76657273696f6e223a22646f68666c6f772d302e332e30222c22617274696661637473223a5b5d2c22666f726d6174223a22646f68666c6f772d706f727461626c652d6578706f7274222c22666f726d61745f76657273696f6e223a2231222c22696e76656e746f72795f76657273696f6e223a2231222c226f626a6563745f636f756e74223a2232222c226f626a65637473223a5b7b226368756e6b223a2230222c22636970686572746578745f6c656e677468223a223435222c22636970686572746578745f736861323536223a2261366133396434316139656666333262653639626365376563373865376564666332376433383761396130376262366663653336666131356238646133316136222c22696e646578223a2231222c2270617468223a22646174612f6163636f756e74732e6a736f6e6c227d5d2c22736368656d615f76657273696f6e223a223535222c227461626c6573223a5b7b22636c617373223a2231222c22636f6c756d6e73223a5b7b226b696e64223a2274657874222c226e616d65223a226964227d2c7b226b696e64223a2274657874222c226e616d65223a226e616d65227d5d2c226e616d65223a226163636f756e7473222c22726f775f636f756e74223a2231222c22736861323536223a2266383134323961336333383632666137653463646361656439323462666339303439303931633466666566376537626230636364383439363065353233356562227d5d7d -->
 <!-- sync-vector: export_manifest_ciphertext=ff7c9d0f8f9d38240cc360284be24fb83451202bbb6d0980af71e19cea06f1a518130d91aee2c3aa3546cf7a3f5e73f99ac01d83d59749450e1c8987e4619b790695149664649d88470b509912a26c6856d733c0a1a4376f2c0e0c19cde5274ddd21fa985a419210256dd739b4ae6baf14ad0d4438876baefa46439eb38b9f1e7d62bc3c7b3f813076b69151cd5520359c929660e13385896ea03532ed126d5cf9f5eb2da291f52bf8575653033fe8237a9605e1224969cab2808d280b05f90e881e909843a5fb4e03a3b8d3ff496af8c0937eec8563b2fed4f0bf3bb789b6221f743a111b0fa9fd7dc69cde6a2dd0ce63c0a69fa3dcad09f37e980d4e0e340aed9bcd9c1399b3d72e9b475661f7e3a836c7f768e32fece07186c55932876b7823c30d096369262cfa73347d0f42d6af0439553ce5483b4adac8ef0f6e6f6a2f68e8b56a89d3c49cf0ba26d267f6977ff2c567f84aa90f272d3ba412f7812ffa444b1a899a7d8f2fb63f0a2d73520a8cc45f4be1f8efc1c22eaf8e4e5e592f0fe1b5aebba7898c39cf729725b8ae63eff7f217908339c27f96d79876868d52121a04ba3d993b3cec88c695d628d709a684a7a038717907f95b9957193965b718ab72c30878b925118eecde79f33f13c94eb0949d63903e55db9e4099eb39fa1247ecf8e169f4a577c71208a619bc2b96895b0d0fbd2b1eb9fd4f393bde7e597e4fe4edba70eb99be4ce97ed90501c7e269782d65c9def1727dc69c592925437acad2d54a12f818a6f133b33911c3262fc3c7de671ba611 -->
 
-# Part D — Private import history (tables created, behaviour not implemented)
+# Part D — Private import history (local recording implemented)
 
-Only the storage of D.3 exists: migration 82 creates its relations, empty. Apart
-from carrying them across a rebase, nothing reads or writes them. No code records
-these facts or retires a preview, the lifecycle mode of D.2 does not exist, and
-D.5's holds are not in place.
+Migration 82 creates the D.3 tables. The database worker binds the local epoch
+and records original local commands, direct inputs, their ownership and outcomes,
+and the first qualification. An explicit producer finish checks the revision and
+binds the input inventory; a workflow status change alone does not finish it.
+Preview retirement, the D.2 lifecycle mode and the D.5 sender holds are not in place.
 
 This part is the contract for keeping an import on the device that made it until
 it qualifies to be shared (C.9 "Publication and immutability", owner Decisions 64

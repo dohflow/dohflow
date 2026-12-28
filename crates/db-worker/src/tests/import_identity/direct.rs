@@ -40,6 +40,74 @@ fn producer_finish_requires_the_exact_revision_and_binds_the_complete_input() {
     worker.dispatch(super::meta(), update).unwrap();
 }
 
+fn late_attach(batch_id: core_ledger::SourceBatchId) -> crate::WriteCommand {
+    crate::WriteCommand::AttachSourceRecord {
+        id: core_ledger::SourceRecordId::new(),
+        batch_id,
+        external_id: Some("late".into()),
+        source_hash: "sha256:late".into(),
+        normalized_json: "{}".into(),
+        parse_confidence_bps: Some(10_000),
+    }
+}
+
+#[test]
+fn missing_finished_parent_holds_run_and_attach_atomically() {
+    let (_dir, worker) = worker();
+    let batch = connector(&worker).0;
+    let revision = worker.import_revision(batch.as_uuid()).unwrap();
+    worker
+        .finish_import(super::meta(), super::workflow_update(batch), revision)
+        .unwrap();
+    let removed = worker
+        .lock()
+        .conn
+        .execute(
+            "DELETE FROM private_imports WHERE batch_id=?1 AND phase='finished'",
+            [batch.as_uuid()],
+        )
+        .unwrap();
+    assert_eq!(removed, 1);
+    assert!(count(&worker, "SELECT count(*) FROM private_import_members") > 0);
+    let before = import_image(&worker);
+    assert!(matches!(
+        worker.record_connector_run(batch.as_uuid(), "simplefin", "1", 1),
+        Err(DbError::PrivateImportHistory)
+    ));
+    assert_eq!(import_image(&worker), before);
+    assert!(matches!(
+        worker.dispatch(super::meta(), late_attach(batch)),
+        Err(DbError::PrivateImportHistory)
+    ));
+    assert_eq!(import_image(&worker), before);
+}
+
+#[test]
+fn untracked_batch_accepts_run_and_attach_without_acquiring_local_history() {
+    let (_dir, worker) = worker();
+    let batch = core_ledger::SourceBatchId::new();
+    worker
+        .lock()
+        .conn
+        .execute(
+            "INSERT INTO source_batches (id, source_type, created_at, updated_at)
+             VALUES (?1, 'simplefin', '2026-03-04T12:00:00Z', '2026-03-04T12:00:00Z')",
+            [batch.as_uuid()],
+        )
+        .unwrap();
+    worker
+        .record_connector_run(batch.as_uuid(), "simplefin", "1", 1)
+        .unwrap();
+    worker.dispatch(super::meta(), late_attach(batch)).unwrap();
+    assert_eq!(count(&worker, "SELECT count(*) FROM parser_runs"), 1);
+    assert_eq!(count(&worker, "SELECT count(*) FROM source_records"), 1);
+    assert_eq!(count(&worker, "SELECT count(*) FROM private_imports"), 0);
+    assert_eq!(
+        count(&worker, "SELECT count(*) FROM private_import_members"),
+        0
+    );
+}
+
 #[test]
 fn a_failed_producer_is_terminal_without_a_finished_inventory() {
     let (_dir, worker) = worker();

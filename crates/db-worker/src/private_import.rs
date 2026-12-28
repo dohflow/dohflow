@@ -125,6 +125,19 @@ fn field(hash: &mut Sha256, bytes: &[u8]) {
     hash.update(bytes);
 }
 
+/// A missing or mismatched parent cannot turn surviving evidence into a legacy batch.
+/// Look across lineages: a foreign vault id is not proof that this batch is untracked.
+pub(super) fn has_history(tx: &Transaction<'_>, batch: Uuid) -> Result<bool, DbError> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM private_imports WHERE batch_id=?1)
+             OR EXISTS(SELECT 1 FROM private_import_members WHERE batch_id=?1)
+             OR EXISTS(SELECT 1 FROM private_import_discards WHERE batch_id=?1)
+             OR EXISTS(SELECT 1 FROM sync_publication_members WHERE batch_id=?1)",
+        [batch],
+        |row| row.get(0),
+    )?)
+}
+
 struct History {
     vault: Uuid,
     batch: Uuid,
@@ -144,6 +157,7 @@ impl History {
             )
             .optional()?;
         match state {
+            None if has_history(tx, self.batch)? => Err(DbError::PrivateImportHistory),
             None => Ok(false),
             Some((phase, false)) if !input || phase == "open" => Ok(true),
             Some((_, true)) => Err(DbError::PrivateImportRetired),
