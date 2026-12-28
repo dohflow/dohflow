@@ -157,6 +157,73 @@ fn voided_and_uploaded_again(
     (dir, kernel, account, again, question)
 }
 
+// D.3: the log payload identifies the file, not the upload. Check every Raise in
+// issue order, including an applied no-op, against the actual batch returned by ingest.
+fn assert_raise_uploads(kernel: &Kernel, question: Uuid, expected: &[(Uuid, i64)]) {
+    let conn = kernel.worker.read_connection().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.batch_id, m.question_generation,
+                    m.question_id=?1 AND m.originating_command_id=l.command_id
+                    AND m.result='applied' AND m.correlation_id=l.correlation_id
+                    AND m.cause_id=l.causation_id AND p.qualifying_member_id IS NULL
+                    AND COUNT(*) OVER (PARTITION BY l.command_id)=1
+               FROM operation_log l
+               JOIN private_import_members m ON m.member_id=l.command_id AND m.kind='command'
+               JOIN private_imports p ON p.batch_id=m.batch_id AND p.vault_id=m.vault_id
+              WHERE l.operation_type='raise_restore_question' ORDER BY l.op_seq",
+        )
+        .unwrap();
+    let actual: Vec<(Uuid, i64, bool)> = stmt
+        .query_map([question], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        actual,
+        expected
+            .iter()
+            .map(|&(id, generation)| (id, generation, true))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn private_import_pending_raise_belongs_only_to_the_new_upload() {
+    let (_dir, kernel, account, first, question) = voided_and_uploaded_again(&TWO_ROWS);
+    let second = ingest(&kernel, &TWO_ROWS, "a", account).unwrap();
+    assert_eq!(second.status, "restore_question");
+    let a = first.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    let b = second.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    assert_ne!(a, b);
+    let pending = kernel.restore_questions().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].question_id, question.question_id);
+    assert_eq!(pending[0].generation, 1);
+    assert_eq!(pending[0].state, RestoreQuestionState::Pending);
+    assert_eq!(logged(&kernel, "raise_restore_question"), 2);
+    assert_raise_uploads(&kernel, question.question_id, &[(a, 1), (b, 1)]);
+}
+
+#[test]
+fn private_import_reopened_raise_preserves_the_previous_upload_generation() {
+    let (_dir, kernel, account, first, question) = voided_and_uploaded_again(&TWO_ROWS);
+    let dismissed = kernel
+        .answer_restore_question(meta(), question.question_id, 1, RestoreAnswer::Dismiss)
+        .unwrap();
+    assert!(dismissed.won);
+    let second = ingest(&kernel, &TWO_ROWS, "a", account).unwrap();
+    assert_eq!(second.status, "restore_question");
+    let reopened = kernel.restore_questions().unwrap().remove(0);
+    assert_eq!(reopened.question_id, question.question_id);
+    assert_eq!(reopened.generation, 2);
+    assert_eq!(logged(&kernel, "raise_restore_question"), 2);
+    let a = first.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    let b = second.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    assert_ne!(a, b);
+    assert_raise_uploads(&kernel, question.question_id, &[(a, 1), (b, 2)]);
+}
+
 #[test]
 fn a_voided_file_uploaded_again_is_held_and_a_restore_brings_the_rows_back() {
     let (_dir, kernel, account, again, question) = voided_and_uploaded_again(&THREE_ROWS);
