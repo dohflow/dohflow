@@ -115,6 +115,11 @@ fn tag(key: &IdempotencyKey) -> IdempotencyKeyTag {
 
 /// Command `n` approved on `base_seq`. `revision` changes the bytes and nothing the index keys on.
 fn revised(n: u32, base_seq: u64, revision: u8) -> UploadApproved {
+    revised_in(VAULT, n, base_seq, revision)
+}
+
+/// [`revised`] for another vault.
+fn revised_in(vault_id: [u8; 16], n: u32, base_seq: u64, revision: u8) -> UploadApproved {
     let meta = ImmutableMeta {
         command_id: command_id(n),
         correlation_id: [0x22; 16],
@@ -127,7 +132,7 @@ fn revised(n: u32, base_seq: u64, revision: u8) -> UploadApproved {
     };
     let fingerprint = Fingerprint::from_derived([4; 32]);
     let header = ClearHeader {
-        vault_id: VAULT,
+        vault_id,
         key_epoch: 1,
         object: ObjectKind::Envelope {
             idempotency_key_tag: tag(&meta.idempotency_key),
@@ -138,7 +143,7 @@ fn revised(n: u32, base_seq: u64, revision: u8) -> UploadApproved {
         object_id: meta.command_id,
         device_id: DEVICE,
         device_key_fingerprint: fingerprint,
-        nonce_domain: NonceDomain::derive(&VAULT, 1, &fingerprint, OBJECT_ENVELOPE),
+        nonce_domain: NonceDomain::derive(&vault_id, 1, &fingerprint, OBJECT_ENVELOPE),
         invocation_counter: u64::from(n),
         base_seq,
         payload_schema_version: 1,
@@ -581,14 +586,14 @@ mod entry {
     use db_worker::sync_chain_refresh::ChainRefreshError;
     use db_worker::sync_epoch_map::{EpochMapEntry, VerifiedEpochMap};
     use db_worker::sync_genesis;
-    use db_worker::sync_loop::ServiceStop;
+    use db_worker::sync_loop::{CycleService, ServiceStop};
     use db_worker::sync_push::{LogError, LogService};
     use db_worker::DbWorker;
     use finance_kernel::sync_remote::{
         enter, AdmissionFailed, Entered, EntryStop, EvidenceAdmission, LocalDevice,
     };
     use platform_mock::MockWitness;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use sync_client::{Chain, ErrorCode, Method, Request, Response, Transport, TransportError};
     use vault_crypto::sync_counter::VerifiedStateGuard;
     use vault_crypto::sync_keys::DeviceKeys;
@@ -605,6 +610,9 @@ mod entry {
         refuse_save: Cell<bool>,
         rows_at_save: RefCell<Vec<i64>>,
         releases: Cell<u32>,
+        /// Run inside a save and inside a release, as something else using the vault would.
+        on_stage: Option<Box<dyn Fn() + 'a>>,
+        on_release: Option<Box<dyn Fn() + 'a>>,
     }
 
     impl<'a> Staging<'a> {
@@ -632,12 +640,18 @@ mod entry {
             let rows = self.worker.map_or(0, map_rows);
             self.rows_at_save.borrow_mut().push(rows);
             self.unresolved.set(true);
+            if let Some(meanwhile) = &self.on_stage {
+                meanwhile();
+            }
             Ok(())
         }
 
         fn release(&self) -> Result<(), AdmissionFailed> {
             self.unresolved.set(false);
             self.releases.set(self.releases.get() + 1);
+            if let Some(meanwhile) = &self.on_release {
+                meanwhile();
+            }
             Ok(())
         }
     }
@@ -922,19 +936,227 @@ mod entry {
         assert_eq!((map_rows(&worker), vault.mark()), (0, mark));
     }
 
-    #[test]
-    fn a_wrong_key_epoch_label_hands_out_no_log() {
-        let (vault, worker) = armed();
-        let mut answer = chain_json(&granted(&vault));
+    /// A chain answer whose second epoch record is labelled with a key epoch it does not name.
+    fn mislabelled(rows: &[EpochMapEntry]) -> Service {
+        let mut answer = chain_json(rows);
         answer["epochs"][1]["key_epoch"] = json!("9");
         let service = Service::default();
         service.serve_json(&answer);
+        service
+    }
+
+    #[test]
+    fn a_wrong_key_epoch_label_is_neither_adopted_nor_released() {
+        let (vault, worker) = armed();
+        let mark = vault.mark();
+        let service = mislabelled(&granted(&vault));
         let staging = Staging::over(&worker);
 
         assert_eq!(
             stop_of(&vault, &worker, &staging, &service),
             Some(EntryStop::Service(ServiceStop::BadAnswer))
         );
+        assert_eq!((staging.saves(), staging.releases.get()), (1, 0));
+        assert_eq!((map_rows(&worker), vault.mark()), (0, mark));
+    }
+
+    #[test]
+    fn a_mislabelled_rival_is_still_a_fork() {
+        let (vault, worker) = armed();
+        hold(&vault, &worker, &granted(&vault));
+        let held = (map_rows(&worker), vault.mark());
+        let staging = Staging::over(&worker);
+
+        let stop = stop_of(&vault, &worker, &staging, &mislabelled(&granted(&vault)));
+        assert!(
+            matches!(&stop, Some(EntryStop::Refresh(ChainRefreshError::Fork(_)))),
+            "{stop:?}"
+        );
+        assert_eq!((staging.saves(), staging.releases.get()), (1, 0));
+        assert_eq!((map_rows(&worker), vault.mark()), held);
+    }
+
+    /// Installs `rows` in the vault while the chain request is out.
+    struct Meddling<'a> {
+        service: &'a Service,
+        vault: &'a Published,
+        worker: &'a DbWorker,
+        rows: &'a [EpochMapEntry],
+    }
+
+    impl Transport for Meddling<'_> {
+        fn send(&self, request: &Request<'_>) -> Result<Response<'_>, TransportError> {
+            if request.path.contains("/chain?") {
+                hold(self.vault, self.worker, self.rows);
+            }
+            self.service.send(request)
+        }
+    }
+
+    /// The saved map is genesis alone, so it could not reproduce a fork against the grant that
+    /// arrived meanwhile: nothing is judged.
+    #[test]
+    fn a_map_that_moves_during_the_fetch_is_not_judged() {
+        let (vault, worker) = armed();
+        let ours = granted(&vault);
+        let service = Service::serving(&granted(&vault));
+        let staging = Staging::over(&worker);
+        let meddling = Meddling {
+            service: &service,
+            vault: &vault,
+            worker: &worker,
+            rows: &ours,
+        };
+
+        assert_eq!(
+            enter_as(
+                &worker,
+                &vault.witness,
+                &staging,
+                &founder(&vault),
+                meddling,
+                &|| true,
+            )
+            .err(),
+            Some(EntryStop::Changed)
+        );
+        assert_eq!((staging.saves(), staging.releases.get()), (1, 0));
+        assert_eq!(map_rows(&worker), 1);
+        assert_eq!(vault.mark(), Some(mark_of(vault.vault_id(), &ours)));
+    }
+
+    #[test]
+    fn a_map_that_moves_before_the_handout_gives_no_log() {
+        let (vault, worker) = armed();
+        let rows = granted(&vault);
+        let rotated = vault.founder.rotate(&rows, 9);
+        let service = Service::serving(&rows);
+        let mut staging = Staging::over(&worker);
+        staging.on_release = Some(Box::new(|| hold(&vault, &worker, &rotated)));
+
+        assert_eq!(
+            stop_of(&vault, &worker, &staging, &service),
+            Some(EntryStop::Changed)
+        );
+        assert_eq!(staging.releases.get(), 1);
+    }
+
+    /// The attempt appears after the first settlement has run, so only the second can report it.
+    #[test]
+    fn settlement_runs_again_after_the_refresh() {
+        let (vault, worker) = armed();
+        let service = Service::serving(&granted(&vault));
+        let mut staging = Staging::over(&worker);
+        staging.on_stage = Some(Box::new(|| attempt(&worker, [0x5a; 32], 2, 1)));
+
+        let entered = enter_as(
+            &worker,
+            &vault.witness,
+            &staging,
+            &founder(&vault),
+            &service,
+            &|| true,
+        )
+        .ok()
+        .unwrap();
+
+        assert_eq!(entered.settled.pending, vec![([0x5a; 32], 2)]);
+    }
+
+    /// Answers a push with a head mismatch that carries `entries`.
+    struct Mismatching<'a> {
+        service: &'a Service,
+        answer: &'a RefCell<Value>,
+    }
+
+    impl Transport for Mismatching<'_> {
+        fn send(&self, request: &Request<'_>) -> Result<Response<'_>, TransportError> {
+            if request.method != Method::Post {
+                return self.service.send(request);
+            }
+            let details = self.answer.borrow().clone();
+            Ok(Response {
+                status: ErrorCode::HeadMismatch.status(),
+                retry_after: None,
+                body: Box::new(Cursor::new(
+                    error_body(ErrorCode::HeadMismatch.name(), details).into_bytes(),
+                )),
+            })
+        }
+    }
+
+    /// The grant is row 2 at position 5. A marker that names it anywhere else is refused, on a
+    /// pull and on a head mismatch.
+    #[test]
+    fn an_entered_log_holds_each_marker_to_the_maps_ordinal_and_position() {
+        let (vault, worker) = armed();
+        let rows = granted(&vault);
+        let service = Service::serving(&rows);
+        let answer = RefCell::new(Value::Null);
+        let mut log = enter_as(
+            &worker,
+            &vault.witness,
+            &Staging::default(),
+            &founder(&vault),
+            Mismatching {
+                service: &service,
+                answer: &answer,
+            },
+            &|| true,
+        )
+        .ok()
+        .unwrap()
+        .log;
+        let grant = record_id(&rows[1].epoch_record);
+
+        // (position, ordinal, record id, the stop). The first is repeated: a boundary repeat.
+        for (position, ordinal, id, stop) in [
+            (5, 2, grant, None),
+            (5, 2, grant, None),
+            (5, 7, grant, Some(ServiceStop::BadAnswer)),
+            (6, 2, grant, Some(ServiceStop::BadAnswer)),
+            (5, 2, [0x99; 32], Some(ServiceStop::ChainBehind)),
+        ] {
+            let marker = [(position, ordinal, id)];
+
+            service.queue_page(marker_page(position, false, &marker));
+            let pulled = match stop {
+                None => Ok(Vec::new()),
+                Some(_) => Err(LogError::ResponseLost),
+            };
+            assert_eq!(log.pull(position), pulled, "{position} {ordinal}");
+            assert_eq!(log.take_stop(), stop, "{position} {ordinal}");
+
+            let entry = marker_page(position, false, &marker)["entries"][0].clone();
+            *answer.borrow_mut() = json!({
+                "head_seq": position.to_string(),
+                "floor_seq": "0",
+                "accepted": [],
+                "entries": [
+                    {
+                        "type": "envelope",
+                        "seq": position.to_string(),
+                        "envelope": "eA",
+                        "artifact_manifest": [],
+                    },
+                    entry,
+                ],
+                "has_more": false,
+                "snapshot_required": false,
+            });
+            let base = position - 1;
+            let envelope = super::revised_in(vault.vault_id(), 9, base, 0);
+            let pushed = match stop {
+                None => LogError::HeadMismatch { head_seq: position },
+                Some(_) => LogError::ResponseLost,
+            };
+            assert_eq!(
+                log.push(base, &[envelope]).err(),
+                Some(pushed),
+                "{position} {ordinal}"
+            );
+            assert_eq!(log.take_stop(), stop, "{position} {ordinal}");
+        }
     }
 
     fn commitment(vault: &Published, rows: &[EpochMapEntry]) -> [u8; 32] {
@@ -960,12 +1182,17 @@ mod entry {
         );
     }
 
-    fn promoted(worker: &DbWorker) -> i64 {
-        worker
-            .read_connection()
+    /// The ids of the promoted artifacts, in hex.
+    fn promoted(worker: &DbWorker) -> Vec<String> {
+        let connection = worker.read_connection().unwrap();
+        let mut statement = connection
+            .prepare("SELECT hex(sync_artifact_id) FROM sync_artifacts ORDER BY 1")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
             .unwrap()
-            .query_row("SELECT COUNT(*) FROM sync_artifacts", [], |row| row.get(0))
-            .unwrap()
+            .map(Result::unwrap)
+            .collect()
     }
 
     /// The map already holds the rotation; custody still has the old key. The attempts settle
@@ -989,7 +1216,11 @@ mod entry {
                 stop_of(&vault, &worker, &staging, &service),
                 Some(EntryStop::KeyMismatch)
             );
-            assert_eq!(promoted(&worker), 1, "the installed one, once");
+            assert_eq!(
+                promoted(&worker),
+                vec!["01".repeat(32)],
+                "the installed one, once"
+            );
             assert_eq!(
                 worker.cutover_attempts().unwrap(),
                 vec![([0x6b; 32], 3)],
