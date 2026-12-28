@@ -1211,7 +1211,69 @@ fn replay_with_damaged_upload_ownership_holds_the_answer_atomically() {
     changed_raise_replay(true, true);
 }
 
+fn stage_held_raise(w: &DbWorker, target: AccountId) -> (Uuid, Uuid) {
+    let held = upload(w, target, &[(1, -700)]);
+    let original = meta();
+    let command = original.command_id;
+    w.stage_file_batch(
+        held.batch.as_uuid(),
+        &importer_core::ParsedBatch {
+            source_format: "csv".into(),
+            accounts: vec![],
+            records: vec![],
+            warnings: vec![],
+            skipped: vec![],
+        },
+        &crate::FileImportTarget::Single(target.as_uuid()),
+        Some((original, FINGERPRINT.into())),
+    )
+    .unwrap();
+    (held.batch.as_uuid(), command)
+}
+
+fn assert_dismiss_held(w: &DbWorker, generation: u32) {
+    let before = super::import_identity::import_image(w);
+    let money = imported_transactions(w);
+    let audit = count(w, "SELECT count(*) FROM audit_events");
+    let result = w.dispatch(
+        meta(),
+        WriteCommand::DismissRestore {
+            question_id: question_id(w),
+            generation,
+        },
+    );
+    assert!(matches!(result, Err(crate::DbError::PrivateImportHistory)));
+    assert_eq!(question(w), pending(i64::from(generation)));
+    assert_eq!(super::import_identity::import_image(w), before);
+    assert_eq!(imported_transactions(w), money);
+    assert_eq!(count(w, "SELECT count(*) FROM audit_events"), audit);
+}
+
+#[test]
+fn missing_original_raise_member_does_not_prove_independence() {
+    let (_dir, w) = worker();
+    let target = account(&w, "Checking");
+    let first = imported(&w, target, &[(1, -700)]);
+    void(&w, first.ledger_id(&w, 1));
+    let (batch, command) = stage_held_raise(&w, target);
+    assert_eq!(question(&w), pending(1));
+    assert_eq!(w.lock().conn.execute(
+        "DELETE FROM private_import_members WHERE kind='command' AND batch_id=?1 AND member_id=?2",
+        [batch, command],
+    ).unwrap(), 1);
+    assert_dismiss_held(&w, 1);
+}
+
+#[test]
+fn swapped_pending_uploads_cannot_reparent_a_replayed_raise() {
+    changed_raise_replay_case(true, false, true);
+}
+
 fn changed_raise_replay(was_pending: bool, damage: bool) {
+    changed_raise_replay_case(was_pending, damage, false);
+}
+
+fn changed_raise_replay_case(was_pending: bool, damage: bool, swap: bool) {
     let (dir, live) = worker();
     let target = account(&live, "Checking");
     let first = imported(&live, target, &[(1, -700)]);
@@ -1246,6 +1308,7 @@ fn changed_raise_replay(was_pending: bool, damage: bool) {
     };
     let saved = evidence(&live);
     assert_eq!(saved.0, if was_pending { 1 } else { 2 });
+    let other = swap.then(|| stage_held_raise(&live, target));
     let image = live.capture_preservation().unwrap();
     let mut scratch = live
         .rollback_to(5, &dir.path().join("trial-raise.db"))
@@ -1261,6 +1324,27 @@ fn changed_raise_replay(was_pending: bool, damage: bool) {
     let w = scratch.worker();
     assert_eq!(question(w), pending(2));
     assert_eq!(evidence(w), saved);
+    if let Some((second, other_command)) = other {
+        let first = held.batch.as_uuid();
+        for (command, from, to) in [
+            (original.command_id, first, second),
+            (other_command, second, first),
+        ] {
+            assert_eq!(
+                w.lock()
+                    .conn
+                    .execute(
+                        "UPDATE private_import_members SET batch_id=?3,owner_id=?3
+                 WHERE kind='command' AND member_id=?1 AND batch_id=?2 AND owner_id=?2",
+                        [command, from, to],
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+        assert_dismiss_held(w, 2);
+        return;
+    }
     assert_eq!(w.read_connection().unwrap().query_row("SELECT count(*) FROM audit_events WHERE event_type='import.restore_question_raised' AND command_id=?1",[original.command_id],|r|r.get::<_,i64>(0)).unwrap(),1);
     if damage {
         w.lock().conn.execute("UPDATE private_import_members SET owner_id=NULL WHERE kind='command' AND member_id=?1",[original.command_id]).unwrap();
