@@ -552,23 +552,44 @@ pub(crate) fn commit_target(
 }
 
 /// The branch taken by generic dispatch, before any subsequent workflow mark.
-#[derive(serde::Serialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
 pub(crate) enum StagedOutcome {
     Committed { transaction_id: Uuid },
     Flagged,
     Skipped,
 }
 
-#[derive(serde::Serialize)]
 pub(crate) struct StagedResult {
     pub(crate) staged_id: Uuid,
     pub(crate) record: Uuid,
-    #[serde(flatten)]
     pub(crate) outcome: StagedOutcome,
 }
 
+/// What a member keeps of a [`StagedResult`]. Written out flat: the payload scan refuses
+/// serde's buffering representations anywhere in this crate.
+#[derive(serde::Serialize)]
+pub(crate) struct StagedImage {
+    staged_id: Uuid,
+    record: Uuid,
+    outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transaction_id: Option<Uuid>,
+}
+
 impl StagedResult {
+    pub(crate) fn image(&self) -> StagedImage {
+        let (outcome, transaction_id) = match self.outcome {
+            StagedOutcome::Committed { transaction_id } => ("committed", Some(transaction_id)),
+            StagedOutcome::Flagged => ("flagged", None),
+            StagedOutcome::Skipped => ("skipped", None),
+        };
+        StagedImage {
+            staged_id: self.staged_id,
+            record: self.record,
+            outcome,
+            transaction_id,
+        }
+    }
+
     pub(crate) fn entity(&self) -> Uuid {
         match self.outcome {
             StagedOutcome::Committed { transaction_id } => transaction_id,

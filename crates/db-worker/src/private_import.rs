@@ -499,8 +499,9 @@ pub(super) fn record_command(
                 [staged.record],
                 |r| r.get(0),
             )?;
-            dependencies.image =
-                Some(serde_json::to_vec(&staged).map_err(|_| DbError::PrivateImportInvariant)?);
+            dependencies.image = Some(
+                serde_json::to_vec(&staged.image()).map_err(|_| DbError::PrivateImportInvariant)?,
+            );
             if let crate::apply::ingestion_cmds::StagedOutcome::Committed { transaction_id } =
                 staged.outcome
             {
