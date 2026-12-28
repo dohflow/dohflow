@@ -4529,6 +4529,16 @@ impl DbWorker {
         batch: &ParsedBatch,
         account_map: &std::collections::BTreeMap<String, Uuid>,
     ) -> Result<(Vec<connectors::StagedSyncTxn>, usize), DbError> {
+        self.stage_sync_batch_with(batch_id, batch, account_map, || {})
+    }
+
+    fn stage_sync_batch_with(
+        &self,
+        batch_id: Uuid,
+        batch: &ParsedBatch,
+        account_map: &std::collections::BTreeMap<String, Uuid>,
+        after_staging: impl FnOnce(),
+    ) -> Result<(Vec<connectors::StagedSyncTxn>, usize), DbError> {
         let mut guard = self.lock();
         if guard.state != WorkerState::Healthy {
             return Err(DbError::WorkerUnavailable(guard.state));
@@ -4667,6 +4677,7 @@ impl DbWorker {
         }
         tx.commit()?;
         drop(guard);
+        after_staging();
         // Promote each staged balance, then consume its staged row (class 3). A refused command
         // (`DbError::Rejected`) leaves the balance staged and un-promoted, the same state as the
         // currency guard's, and the loop goes on: staging has already committed, so one refusal

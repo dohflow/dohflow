@@ -348,6 +348,34 @@ fn promotion_refuses_a_revision_gap_after_the_last_staged_member() {
 }
 
 #[test]
+fn promotion_refuses_a_valid_append_between_staging_and_dispatch() {
+    let (_dir, worker) = worker();
+    let map = BTreeMap::from([("A".to_owned(), account(&worker, "Checking").as_uuid())]);
+    let (batch, prior) = connector(&worker);
+    let batch = batch.as_uuid();
+    let mut input = parsed("simplefin", prior.as_uuid());
+    input.records[1].balance.as_mut().unwrap().amount = Money::new(500, Currency::Usd);
+    // A real second writer acquires the released lock. Its append leaves a
+    // consistent tail, so comparing revision to max(ordinal) alone won't do.
+    let result = worker.stage_sync_batch_with(batch, &input, &map, || {
+        worker
+            .record_connector_run(batch, "simplefin", "1", 2)
+            .unwrap();
+    });
+    assert!(matches!(result, Err(DbError::PrivateImportHistory)));
+    assert_only_staging_survives(&worker, 0);
+    assert_eq!(
+        count(
+            &worker,
+            "SELECT count(*) FROM parser_runs r
+        JOIN private_import_members m ON m.kind='parser_run' AND m.member_id=r.id
+        JOIN private_imports p USING(vault_id,batch_id) WHERE m.ordinal=p.revision"
+        ),
+        1
+    );
+}
+
+#[test]
 fn late_staging_member_fault_rolls_back_the_whole_file_pass() {
     let (_dir, worker) = worker();
     let target = account(&worker, "Checking").as_uuid();
