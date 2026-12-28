@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 mod dependencies;
 mod finish;
-pub(super) use dependencies::{check_staged, Dependencies};
+pub(super) use dependencies::{check_staged, record_independent_raise, Dependencies};
 
 pub(super) fn validate_merchant(
     tx: &Transaction<'_>,

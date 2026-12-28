@@ -9320,6 +9320,17 @@ fn apply_command(
 
     // The rows this command changed, as a state difference (vault-format.md C.1.5 and C.4).
     let write_set = write_set::finish(&tx)?;
+    // Only a bare original issue or a pulled peer establishes independence.
+    // A local re-apply (including our own accepted envelope) has no upload
+    // cursor here; its original evidence comes from the class-3 overlay.
+    if matches!(cmd, WriteCommand::RaiseRestoreQuestion { .. })
+        && upload.is_none()
+        && step.is_none_or(|s| {
+            !s.record_outbox && s.rebased_from.is_none() && s.applied_base_seq.is_some()
+        })
+    {
+        private_import::record_independent_raise(&tx, vault_id, meta, &prepared.bytes, entity_id)?;
+    }
     if let Some(dependencies) = dependencies {
         private_import::record_command(
             &tx,

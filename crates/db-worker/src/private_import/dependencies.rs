@@ -7,6 +7,37 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+// Stable class-3 issuer evidence, separate from the replay-dependent raised
+// event. An upload and a bare Raise have identical replicated payloads.
+const INDEPENDENT: &str = "import.raise_without_local_upload";
+
+fn independent_id(vault: Uuid, command: Uuid, binding: &[u8]) -> Result<Uuid, DbError> {
+    Ok(core_ids::DerivedIdKey::for_vault(&vault).keyed_id(&command, INDEPENDENT, &[binding])?)
+}
+
+pub(crate) fn record_independent_raise(
+    tx: &Transaction<'_>,
+    vault: Uuid,
+    meta: &crate::CommandMeta,
+    payload: &[u8],
+    question: Uuid,
+) -> Result<(), DbError> {
+    let binding = super::command_binding(meta.command_id, &meta.idempotency_key, payload, question);
+    let id = independent_id(vault, meta.command_id, &binding)?;
+    tx.execute(
+        "INSERT INTO audit_events (id,event_type,command_id,correlation_id,created_at)
+         VALUES (?1,?2,?3,?4,?5)",
+        params![
+            id,
+            INDEPENDENT,
+            meta.command_id,
+            meta.correlation_id,
+            crate::apply::issued_at_text(meta)
+        ],
+    )?;
+    Ok(())
+}
+
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct Image {
     disposition_id: Uuid,
@@ -68,7 +99,7 @@ impl Image {
             "SELECT l.rebased_from IS NOT NULL, m.batch_id, m.owner_id, m.pre_effect_image,
                     m.originating_command_id=l.command_id AND m.vault_id=?1 AND m.result='applied'
                     AND m.correlation_id=l.correlation_id AND m.cause_id IS l.causation_id,
-                    l.command_id, l.idempotency_key, l.payload, m.content_digest
+                    l.command_id, l.idempotency_key, l.payload, m.content_digest, l.correlation_id
                FROM operation_log l LEFT JOIN private_import_members m
                  ON m.kind='command' AND m.member_id=l.command_id
               WHERE l.operation_type='raise_restore_question' AND l.write_set_hash=?2
@@ -87,29 +118,39 @@ impl Image {
         let owner: Option<Uuid> = row.get(2)?;
         let image: Option<Vec<u8>> = row.get(3)?;
         let linked: Option<bool> = row.get(4)?;
+        let command = row.get(5)?;
         let binding = super::command_binding(
-            row.get(5)?,
+            command,
             &row.get::<_, String>(6)?,
             &row.get::<_, Vec<u8>>(7)?,
             self.subject_id,
         );
         let stored: Option<Vec<u8>> = row.get(8)?;
+        let correlation: Uuid = row.get(9)?;
         if rows.next()?.is_some() {
             return Err(DbError::PrivateImportHistory);
         }
+        let independent: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit_events WHERE id=?1 AND event_type=?2
+                AND command_id=?3 AND correlation_id=?4)",
+            params![
+                independent_id(vault, command, &binding)?,
+                INDEPENDENT,
+                command,
+                correlation
+            ],
+            |r| r.get(0),
+        )?;
         let Some(batch) = batch else {
-            // Peer or standalone Raise. A replayed local transition without
-            // its original attribution cannot establish independence.
-            return if replayed {
-                Err(DbError::PrivateImportHistory)
-            } else {
-                Ok(None)
-            };
+            return independent
+                .then_some(None)
+                .ok_or(DbError::PrivateImportHistory);
         };
         let saved: Transition =
             serde_json::from_slice(image.as_deref().ok_or(DbError::PrivateImportHistory)?)
                 .map_err(|_| DbError::PrivateImportHistory)?;
-        if owner != Some(batch)
+        if independent
+            || owner != Some(batch)
             || linked != Some(true)
             || stored.as_deref() != Some(binding.as_slice())
             || !matches!(saved.effect.as_str(), "raised" | "pending" | "suppressed")
