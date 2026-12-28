@@ -218,6 +218,32 @@ impl<'a, 'conn> DirectInput<'a, 'conn> {
         Ok(())
     }
 
+    /// Capture the actual member tail, not a possibly advanced revision counter.
+    /// A subsequent command must find that exact revision under its own lock.
+    pub(super) fn promotion_cursor(&self) -> Result<Option<PromotionCursor>, DbError> {
+        let Some(h) = &self.history else {
+            return Ok(None);
+        };
+        let cursor = self
+            .tx
+            .query_row(
+                "SELECT p.local_origin, max(m.ordinal) FROM private_imports p
+             JOIN private_import_members m USING(vault_id,batch_id)
+             WHERE p.vault_id=?1 AND p.batch_id=?2 GROUP BY p.local_origin",
+                [h.vault, h.batch],
+                |r| {
+                    Ok(PromotionCursor {
+                        vault: h.vault,
+                        origin: r.get(0)?,
+                        revision: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(DbError::PrivateImportHistory)?;
+        Ok(Some(cursor))
+    }
+
     pub(super) fn child(&self, kind: &str, owner: Uuid, id: Uuid) -> Result<(), DbError> {
         let Some(history) = &self.history else {
             return Ok(());
@@ -243,7 +269,72 @@ impl<'a, 'conn> DirectInput<'a, 'conn> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PromotionCursor {
+    vault: Uuid,
+    origin: Uuid,
+    revision: i64,
+}
+
+impl PromotionCursor {
+    pub(super) fn applied(&mut self) {
+        // The committed command appended exactly one member.
+        self.revision += 1;
+    }
+}
+
+/// Issuer-only context. No local staging identity travels in the payload.
+pub(super) struct Promotion {
+    pub(super) batch: Uuid,
+    pub(super) record: Uuid,
+    pub(super) staged: Uuid,
+    pub(super) cursor: Option<PromotionCursor>,
+}
+
+impl Promotion {
+    pub(super) fn validate(&self, tx: &Transaction<'_>, vault: Uuid) -> Result<(), DbError> {
+        let h = History {
+            vault,
+            batch: self.batch,
+        };
+        if lineage(tx)? != vault || h.tracked(tx, true)? != self.cursor.is_some() {
+            return Err(DbError::PrivateImportHistory);
+        }
+        let Some(cursor) = self.cursor else {
+            return Ok(()); // Legacy or peer input has no local Create.
+        };
+        let record = input_binding(tx, "record", self.batch, self.record)?;
+        let staged = input_binding(tx, "staged_balance", self.record, self.staged)?;
+        let matches: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM private_imports p
+             JOIN private_import_members m USING(vault_id,batch_id)
+             WHERE p.vault_id=?1 AND p.batch_id=?2 AND p.local_origin=?3 AND p.revision=?4
+               AND m.kind='staged_balance' AND m.member_id=?5 AND m.owner_id=?6
+               AND m.direct_writer='stage_sync_batch' AND m.content_digest=?7 AND m.ordinal<=p.revision)",
+            params![vault, self.batch, cursor.origin, cursor.revision, self.staged, self.record, staged.as_slice()],
+            |r| r.get(0),
+        )?;
+        if vault != cursor.vault || !matches || !h.owns_record(tx, self.record, &record)? {
+            return Err(DbError::PrivateImportHistory);
+        }
+        Ok(())
+    }
+
+    fn consume(&self, tx: &Transaction<'_>) -> Result<(), DbError> {
+        if tx.execute(
+            "DELETE FROM staged_balances WHERE id=?1 AND source_record_id=?2
+             AND EXISTS(SELECT 1 FROM source_records WHERE id=?2 AND source_batch_id=?3)",
+            [self.staged, self.record, self.batch],
+        )? != 1
+        {
+            return Err(DbError::PrivateImportHistory);
+        }
+        Ok(())
+    }
+}
+
 pub(super) enum OriginalResult {
+    Promotion(Promotion),
     Commit(CommitResult),
     Claim(ClaimResult),
 }
@@ -261,6 +352,13 @@ pub(super) fn record_command(
     let mut qualifying_transaction = None;
     let mut qualifying_question = None;
     let (batch, owner, requested) = match &prepared.command {
+        WriteCommand::RecordConnectorBalance { .. } => {
+            let Some(OriginalResult::Promotion(promotion)) = original else {
+                return Ok(()); // Standalone command, no staged input.
+            };
+            promotion.consume(tx)?;
+            (promotion.batch, promotion.staged, None)
+        }
         WriteCommand::CreateSourceBatch { .. } => (entity, entity, None),
         WriteCommand::UpdateBatchState { batch_id, .. } => (batch_id.as_uuid(), entity, None),
         WriteCommand::AttachSourceRecord { batch_id, id, .. } => {

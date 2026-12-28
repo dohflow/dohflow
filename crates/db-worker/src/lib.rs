@@ -4566,7 +4566,7 @@ impl DbWorker {
         let mut staged = Vec::new();
         let mut skipped_unmapped = 0_usize;
         let mut ordinal = ingestion::last_row_ordinal(&tx, batch_id)?;
-        let mut promotions: Vec<(Uuid, Uuid, NaiveDate, Money, CommandMeta)> = Vec::new();
+        let mut promotions = Vec::new();
         for rec in &batch.records {
             // Resolve the record's account up front: a record with no mapped
             // account cannot be staged (the commit path requires one).
@@ -4629,11 +4629,11 @@ impl DbWorker {
                 });
             }
             if let (Some(bal), Some(account)) = (&rec.balance, bal_account) {
-                // Stage, then promote in the SAME transaction (ADR 0027
+                // Stage, then promote in a command transaction (ADR 0027
                 // addendum, personal-cfo-yl53): a mapped account's provider
                 // balance becomes a balance_observation immediately —
-                // last-wins per (account, day), provenance via the source
-                // record, staged row consumed. Provider balances commit
+                // last-wins per (account, day), local provenance via the
+                // consumed staged row. Provider balances commit
                 // regardless of how the batch's transactions later triage.
                 // The provider's epoch collapses to a UTC date upstream; an
                 // evening sync west of UTC lands "tomorrow". A balance cannot
@@ -4672,37 +4672,47 @@ impl DbWorker {
                 }
                 // The promotion is a COMMAND on the bus (RecordConnectorBalance), which opens its
                 // own transaction, so it runs after this staging transaction commits.
-                promotions.push((staged_bal_id, account, observed, bal.amount, meta));
+                promotions.push((
+                    record_id,
+                    staged_bal_id,
+                    account,
+                    observed,
+                    bal.amount,
+                    meta,
+                ));
             }
         }
+        let mut cursor = if promotions.is_empty() {
+            None
+        } else {
+            input.promotion_cursor()?
+        };
         tx.commit()?;
         drop(guard);
         after_staging();
-        // Promote each staged balance, then consume its staged row (class 3). A refused command
-        // (`DbError::Rejected`) leaves the balance staged and un-promoted, the same state as the
-        // currency guard's, and the loop goes on: staging has already committed, so one refusal
-        // must not strand the rest of the batch. Only a promotion that never ran (a refusal, or a
-        // crash between the command and the delete) leaves a staged row behind, and nothing
-        // revisits it: promotions come only from the current batch and `stage_balance` does not
-        // dedupe, so a later sync stages its own rows. Sweeping such rows is a follow-up
-        // (personal-cfo-0g528 reshapes the import family).
-        for (staged_bal_id, account, observed, amount, meta) in promotions {
-            match self.dispatch(
-                meta,
-                WriteCommand::RecordConnectorBalance {
-                    account_id: AccountId::from_uuid(account),
-                    observed_at: observed,
-                    amount,
-                },
-            ) {
-                Ok(_) => {}
-                Err(DbError::Rejected { .. }) => continue,
+        // Each command consumes its own staged row atomically. Count only our
+        // successful appends; never refresh the plan over an intervening writer.
+        for (record, staged, account, observed_at, amount, meta) in promotions {
+            let command = WriteCommand::RecordConnectorBalance {
+                account_id: AccountId::from_uuid(account),
+                observed_at,
+                amount,
+            };
+            let effect = LocalEffect::Promote(private_import::Promotion {
+                batch: batch_id,
+                record,
+                staged,
+                cursor,
+            });
+            match self.dispatch_with_effect(meta, command, Fault::None, Some(effect)) {
+                Ok(Outcome::Applied { .. }) => {
+                    if let Some(position) = &mut cursor {
+                        position.applied();
+                    }
+                }
+                Ok(Outcome::Replayed { .. }) | Err(DbError::Rejected { .. }) => continue,
                 Err(other) => return Err(other),
             }
-            self.lock().conn.execute(
-                "DELETE FROM staged_balances WHERE id = ?1",
-                params![staged_bal_id],
-            )?;
         }
         Ok((staged, skipped_unmapped))
     }
@@ -5549,6 +5559,16 @@ impl DbWorker {
         fault: Fault,
         mark_job: Option<Uuid>,
     ) -> Result<Outcome, DbError> {
+        self.dispatch_with_effect(meta, cmd, fault, mark_job.map(LocalEffect::MarkJob))
+    }
+
+    fn dispatch_with_effect(
+        &self,
+        meta: CommandMeta,
+        cmd: WriteCommand,
+        fault: Fault,
+        effect: Option<LocalEffect>,
+    ) -> Result<Outcome, DbError> {
         meta.validate()?;
         let node_id = self.node_id;
         let schema_version = self.schema_version;
@@ -5584,7 +5604,7 @@ impl DbWorker {
                 node_id,
                 schema_version,
                 fault,
-                mark_job,
+                effect,
             )
         }));
 
@@ -8419,6 +8439,11 @@ fn read_vault_metadata(conn: &Connection) -> Result<VaultMetadata, DbError> {
     })
 }
 
+enum LocalEffect {
+    MarkJob(Uuid),
+    Promote(private_import::Promotion),
+}
+
 /// Apply one command together with its provenance link, operation-log row, and
 /// idempotency memo — all inside a single transaction (plan §2.6, §9.1.2). A
 /// panic at any point drops the transaction, rolling back the whole set. The
@@ -8430,7 +8455,7 @@ fn apply_command(
     node_id: Uuid,
     schema_version: i64,
     fault: Fault,
-    mark_job: Option<Uuid>,
+    effect: Option<LocalEffect>,
 ) -> Result<Outcome, DbError> {
     // Before anything else: `apply` converts `issued_at` to a calendar instant, and a command
     // from another device may carry any i64 (apply::require_issued_at).
@@ -8473,6 +8498,18 @@ fn apply_command(
     let cmd = &prepared.command;
 
     let mut import_result = None;
+    let mark_job = match effect {
+        Some(LocalEffect::MarkJob(id)) => Some(id),
+        Some(LocalEffect::Promote(promotion)) => {
+            if step.is_some() || !matches!(cmd, WriteCommand::RecordConnectorBalance { .. }) {
+                return Err(DbError::PrivateImportInvariant);
+            }
+            promotion.validate(&tx, vault_id)?;
+            import_result = Some(private_import::OriginalResult::Promotion(promotion));
+            None
+        }
+        None => None,
+    };
     // 1. Domain mutation. Each arm yields the affected entity id for provenance.
     let entity_id = match cmd {
         WriteCommand::CreateAccount {
