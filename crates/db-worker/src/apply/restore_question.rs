@@ -342,6 +342,13 @@ pub(crate) fn apply_dismiss(
     Ok(question_id)
 }
 
+/// The validated upload and the transition made by this invocation, not the
+/// current disposition (which can name the same batch on a stale repeat).
+pub(crate) struct ClaimResult {
+    pub(crate) batch: Uuid,
+    pub(crate) won: bool,
+}
+
 /// Applies `ClaimImportAnyway { question_id, generation, source_record_id }`: the third answer. The
 /// claimant's batch is derived from the record (never carried), must carry the question's fingerprint,
 /// and is stored as `claimed_source_batch_id`, which the row gate compares with each row's own batch.
@@ -352,7 +359,7 @@ pub(crate) fn apply_claim(
     question_id: Uuid,
     generation: u32,
     source_record_id: &SourceRecordId,
-) -> Result<Uuid, DbError> {
+) -> Result<ClaimResult, DbError> {
     require_generation(generation)?;
     let batch: Option<(Uuid, Option<String>)> = tx
         .query_row(
@@ -376,7 +383,10 @@ pub(crate) fn apply_claim(
     }
     let disposition = disposition_id(ids, question_id)?;
     if !pending_at(tx, disposition, generation)? {
-        return Ok(question_id);
+        return Ok(ClaimResult {
+            batch: batch_id,
+            won: false,
+        });
     }
     resolve_question(
         tx,
@@ -387,7 +397,10 @@ pub(crate) fn apply_claim(
         Some(&format!("claimed by batch {batch_id}")),
     )?;
     audit(tx, meta, EVENT_CLAIMED)?;
-    Ok(question_id)
+    Ok(ClaimResult {
+        batch: batch_id,
+        won: true,
+    })
 }
 
 /// Applies `ConfirmRestore { question_id, file_fingerprint, generation }`: a fresh copy of every voided

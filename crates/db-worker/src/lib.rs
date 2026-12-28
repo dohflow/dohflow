@@ -8817,7 +8817,7 @@ fn apply_command(
                 identity,
                 authorization,
             )?;
-            import_result = Some(result);
+            import_result = Some(private_import::OriginalResult::Commit(result));
             id
         }
         WriteCommand::SnoozeInboxItem { item_id, until } => {
@@ -9076,14 +9076,18 @@ fn apply_command(
             question_id,
             generation,
             source_record_id,
-        } => apply::restore_question::apply_claim(
-            &tx,
-            meta,
-            &ids,
-            *question_id,
-            *generation,
-            source_record_id,
-        )?,
+        } => {
+            let claim = apply::restore_question::apply_claim(
+                &tx,
+                meta,
+                &ids,
+                *question_id,
+                *generation,
+                source_record_id,
+            )?;
+            import_result = Some(private_import::OriginalResult::Claim(claim));
+            *question_id
+        }
         WriteCommand::RepointImportIdentities { file_fingerprint } => {
             apply::restore_question::apply_repoint(&tx, meta, &ids, file_fingerprint)?
         }

@@ -2,6 +2,7 @@
 //! not part of deterministic apply, and never a decision to publish.
 
 use crate::apply::import_identity::CommitResult;
+use crate::apply::restore_question::ClaimResult;
 use crate::{payload::PreparedPayload, CommandMeta, DbError, WriteCommand};
 use rusqlite::{params, types::ValueRef, Connection, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
@@ -176,17 +177,23 @@ pub(super) fn record_run(tx: &Transaction<'_>, batch: Uuid, id: Uuid) -> Result<
     Ok(())
 }
 
+pub(super) enum OriginalResult {
+    Commit(CommitResult),
+    Claim(ClaimResult),
+}
+
 pub(super) fn record_command(
     tx: &Transaction<'_>,
     vault: Uuid,
     meta: &CommandMeta,
     prepared: &PreparedPayload,
     entity: Uuid,
-    commit: Option<CommitResult>,
+    original: Option<OriginalResult>,
 ) -> Result<(), DbError> {
     let mut result = "applied";
     let mut question = None;
-    let mut qualifies = false;
+    let mut qualifying_transaction = None;
+    let mut qualifying_question = None;
     let (batch, owner, requested) = match &prepared.command {
         WriteCommand::CreateSourceBatch { .. } => (entity, entity, None),
         WriteCommand::UpdateBatchState { batch_id, .. } => (batch_id.as_uuid(), entity, None),
@@ -207,14 +214,34 @@ pub(super) fn record_command(
             question = authorization
                 .as_ref()
                 .map(|a| (a.question_id, i64::from(a.generation)));
-            (result, qualifies) = match commit.ok_or(DbError::PrivateImportInvariant)? {
-                CommitResult::NewTransaction => ("new_transaction", true),
-                CommitResult::Merged => ("merged", true),
-                CommitResult::Conflict => ("conflict", false),
-                CommitResult::Voided => ("voided", false),
-                CommitResult::AlreadyPresent => ("already_present", false),
+            let Some(OriginalResult::Commit(commit)) = original else {
+                return Err(DbError::PrivateImportInvariant);
+            };
+            (result, qualifying_transaction) = match commit {
+                CommitResult::NewTransaction => ("new_transaction", Some(entity)),
+                CommitResult::Merged => ("merged", Some(entity)),
+                CommitResult::Conflict => ("conflict", None),
+                CommitResult::Voided => ("voided", None),
+                CommitResult::AlreadyPresent => ("already_present", None),
             };
             (batch, record, None)
+        }
+        WriteCommand::ClaimImportAnyway {
+            question_id,
+            generation,
+            source_record_id,
+        } => {
+            let Some(OriginalResult::Claim(claim)) = original else {
+                return Err(DbError::PrivateImportInvariant);
+            };
+            question = Some((*question_id, i64::from(*generation)));
+            if claim.won {
+                result = "claim";
+                qualifying_question = question;
+            } else {
+                result = "stale";
+            }
+            (claim.batch, source_record_id.as_uuid(), None)
         }
         _ => return Ok(()),
     };
@@ -264,12 +291,22 @@ pub(super) fn record_command(
     if requested.is_some() {
         history.attach(tx, entity, meta)?;
     }
-    if qualifies {
+    if qualifying_transaction.is_some() || qualifying_question.is_some() {
         tx.execute(
             "UPDATE private_imports SET qualifying_member_id=?3,qualifying_outcome=?4,
-                    qualifying_record_id=?5,qualifying_transaction_id=?6
+                    qualifying_record_id=?5,qualifying_transaction_id=?6,
+                    qualifying_question_id=?7,qualifying_generation=?8
               WHERE vault_id=?1 AND batch_id=?2 AND qualifying_member_id IS NULL",
-            params![vault, batch, meta.command_id, result, owner, entity],
+            params![
+                vault,
+                batch,
+                meta.command_id,
+                result,
+                owner,
+                qualifying_transaction,
+                qualifying_question.map(|q| q.0),
+                qualifying_question.map(|q| q.1)
+            ],
         )?;
     }
     Ok(())
