@@ -11,15 +11,16 @@
 //! builds one [`RemoteLog`] per cycle.
 //!
 //! [`enter`] builds one in the order a restart needs: the vault's own map, saved evidence,
-//! settlement, then a fetched chain that is saved before it is judged. It has no caller either,
-//! and nothing implements its [`EvidenceAdmission`].
+//! settlement, then a fetched chain that is saved before it is judged. Its log holds each epoch
+//! marker to the map's ordinal and position. It has no caller either, and nothing implements its
+//! [`EvidenceAdmission`].
 
 use std::cell::Cell;
 
 use db_worker::base_image::BaseImageStatus;
 use db_worker::sync_chain_refresh::{ChainRefreshError, FetchedChain};
 use db_worker::sync_cutover::{resume_cutover, Settled};
-use db_worker::sync_epoch_map::{EpochMapError, VerifiedEpochMap};
+use db_worker::sync_epoch_map::{EpochMapEntry, EpochMapError, VerifiedEpochMap};
 use db_worker::sync_genesis::GenesisState;
 use db_worker::sync_loop::{CycleService, ServiceStop};
 use db_worker::sync_push::{Accepted, LogError, LogService, PulledEntry};
@@ -48,6 +49,9 @@ pub struct RemoteLog<T: Transport> {
     credential: Credential,
     /// The chain this device verified for itself. It names the vault.
     chain: VerifiedState,
+    /// The committed map of an entered log. A marker must name one of its rows as it stands
+    /// there; [`Self::connect`] has none and knows a marker by its record id only.
+    map: Option<VerifiedEpochMap>,
     push_batch_max: usize,
     stop: Option<ServiceStop>,
 }
@@ -74,6 +78,7 @@ impl<T: Transport> RemoteLog<T> {
             client,
             credential,
             chain: chain.clone(),
+            map: None,
             push_batch_max: usize::try_from(info.limits.push_batch_max_envelopes)
                 .unwrap_or(usize::MAX),
             stop: None,
@@ -85,8 +90,32 @@ impl<T: Transport> RemoteLog<T> {
         LogError::ResponseLost
     }
 
-    fn knows_epoch(&self, record_id: &[u8; 32]) -> bool {
-        EpochAtPosition::after_epoch_record(&self.chain, record_id).is_some()
+    /// The stop an epoch marker in the log comes to, or `None` if it can be passed over.
+    fn marker_stop(&self, entry: &LogEntry) -> Option<ServiceStop> {
+        let LogEntry::Epoch {
+            position,
+            ordinal,
+            record_id,
+        } = entry
+        else {
+            return None;
+        };
+        let Some(map) = &self.map else {
+            return EpochAtPosition::after_epoch_record(&self.chain, record_id)
+                .is_none()
+                .then_some(ServiceStop::ChainBehind);
+        };
+        let named = |row: &&EpochMapEntry| {
+            SignedRecord::parse(&row.epoch_record, MAX_EPOCH_BODY)
+                .is_ok_and(|record| record.id() == *record_id)
+        };
+        match map.entries().iter().find(named) {
+            None => Some(ServiceStop::ChainBehind),
+            Some(row) if (row.ordinal, row.position) != (*ordinal, *position) => {
+                Some(ServiceStop::BadAnswer)
+            }
+            Some(_) => None,
+        }
     }
 }
 
@@ -128,10 +157,12 @@ impl<T: Transport> LogService for RemoteLog<T> {
             // pull is certain to see what this page says. A stop in it is raised here.
             Err(ClientError::HeadMismatch(mismatch)) => Err(if mismatch.snapshot_required {
                 self.lost(ServiceStop::TooFarBehind)
-            } else if mismatch.entries.iter().any(|entry| {
-                matches!(entry, LogEntry::Epoch { record_id, .. } if !self.knows_epoch(record_id))
-            }) {
-                self.lost(ServiceStop::ChainBehind)
+            } else if let Some(stop) = mismatch
+                .entries
+                .iter()
+                .find_map(|entry| self.marker_stop(entry))
+            {
+                self.lost(stop)
             } else {
                 // Not a stop: the engine rebases, and pulls the envelopes again.
                 LogError::HeadMismatch {
@@ -163,19 +194,15 @@ impl<T: Transport> LogService for RemoteLog<T> {
                 .pull(&self.credential, self.chain.vault_id(), cursor)
                 .map_err(|error| self.lost(stop_of(&error)))?;
             for entry in page.entries {
-                match entry {
-                    LogEntry::Envelope { seq, container, .. } => {
-                        cursor = seq;
-                        pulled.push(PulledEntry {
-                            seq,
-                            envelope: container,
-                        });
-                    }
-                    LogEntry::Epoch { record_id, .. } => {
-                        if !self.knows_epoch(&record_id) {
-                            return Err(self.lost(ServiceStop::ChainBehind));
-                        }
-                    }
+                if let Some(stop) = self.marker_stop(&entry) {
+                    return Err(self.lost(stop));
+                }
+                if let LogEntry::Envelope { seq, container, .. } = entry {
+                    cursor = seq;
+                    pulled.push(PulledEntry {
+                        seq,
+                        envelope: container,
+                    });
                 }
             }
             if pulled.len() > MAX_CATCH_UP_ENVELOPES {
@@ -297,6 +324,10 @@ pub enum EntryStop {
     /// The fetched chain changes the key. It is not installed, and stays saved.
     #[error("the fetched chain changes the sync key, which is not supported yet")]
     KeyChange,
+    /// The vault's map moved during the entry, so what was saved or verified is not what it
+    /// holds now.
+    #[error("the sync map changed during entry")]
+    Changed,
     /// The fetched chain was not used.
     #[error("{0}")]
     Refresh(ChainRefreshError),
@@ -341,7 +372,13 @@ pub struct Entered<'p, T: Transport> {
 /// The order: the vault is armed and its map admitted against `witness`; saved evidence comes
 /// first; earlier key changes are settled from the map; the device and its keys are checked; then
 /// `getInfo` and the whole chain, which is saved before it is judged; the map is committed before
-/// the witness moves; and settlement runs again. A suffix that changes the key is refused.
+/// the witness moves; and settlement runs again. A suffix that changes the key is refused, as is
+/// a wrong key-epoch label; neither is committed.
+///
+/// The map is read again after the save and before the log is handed out, and a map that moved is
+/// [`EntryStop::Changed`]. That does not exclude another writer: [`DbWorker::refresh_chain`] reads
+/// the map for itself and takes no basis, so a write between the first re-read and that call is
+/// judged against a map that was not saved. The caller must hold the worker alone.
 ///
 /// # Errors
 /// An [`EntryStop`]. Settlement done before it stays done.
@@ -391,6 +428,8 @@ pub fn enter<'p, T: Transport, W: RollbackWitness, A: EvidenceAdmission>(
     settled.promoted.extend(after.promoted);
     settled.discarded.extend(after.discarded);
     settled.pending = after.pending;
+    unchanged(worker, witness, &map)?;
+    check_device(map.state(), device)?;
     Ok(Entered {
         log: RemoteLog {
             client: SyncClient::new(Gated {
@@ -400,6 +439,7 @@ pub fn enter<'p, T: Transport, W: RollbackWitness, A: EvidenceAdmission>(
             }),
             credential,
             chain: map.state().clone(),
+            map: Some(map.clone()),
             push_batch_max: usize::try_from(info.limits.push_batch_max_envelopes)
                 .unwrap_or(usize::MAX),
             stop: None,
@@ -427,14 +467,28 @@ fn check_device(chain: &VerifiedState, device: &LocalDevice<'_>) -> Result<(), E
     Ok(())
 }
 
+/// The vault's map still holds exactly the records of `expected`.
+fn unchanged<W: RollbackWitness>(
+    worker: &DbWorker,
+    witness: &W,
+    expected: &VerifiedEpochMap,
+) -> Result<(), EntryStop> {
+    let current = worker.admit_sync(witness).map_err(EntryStop::Map)?;
+    if current.entries() != expected.entries() {
+        return Err(EntryStop::Changed);
+    }
+    Ok(())
+}
+
 /// The key epoch an epoch record's body names. Not authenticated.
 fn named_key_epoch(record: &[u8]) -> Option<u64> {
     let signed = SignedRecord::parse(record, MAX_EPOCH_BODY).ok()?;
     Some(EpochBody::decode(&signed.body).ok()?.key_epoch)
 }
 
-/// Save the fetched chain, then judge it. The evidence is released only for a chain that was
-/// accepted and committed, or that merely ends early; every other outcome keeps it.
+/// Save the fetched chain, then judge it against the map it was saved with. The evidence is
+/// released only for a chain that was accepted and committed, or that merely ends early; every
+/// other outcome keeps it.
 fn judge<W: RollbackWitness, A: EvidenceAdmission>(
     worker: &DbWorker,
     witness: &W,
@@ -445,6 +499,7 @@ fn judge<W: RollbackWitness, A: EvidenceAdmission>(
     admission
         .stage(held, chain)
         .map_err(|_| EntryStop::NotSaved)?;
+    unchanged(worker, witness, held)?;
     let memberships: Vec<&[u8]> = chain
         .membership
         .iter()
@@ -458,9 +513,19 @@ fn judge<W: RollbackWitness, A: EvidenceAdmission>(
     let changes_key = chain.epochs.iter().skip(held.entries().len()).any(|entry| {
         named_key_epoch(&entry.record).is_some_and(|named| named > held.state().key_epoch())
     });
-    // A fork is named by the refresh below, whatever else the answer holds.
-    if changes_key && fork_evidence(held.state(), &memberships, &records).is_none() {
-        return Err(EntryStop::KeyChange);
+    let mislabelled = chain
+        .epochs
+        .iter()
+        .any(|entry| named_key_epoch(&entry.record) != Some(entry.key_epoch));
+    // A fork is named by the refresh below, whatever else the answer holds. Nothing else in a
+    // mislabelled or key-changing answer may reach it: it would commit the suffix.
+    if fork_evidence(held.state(), &memberships, &records).is_none() {
+        if mislabelled {
+            return Err(EntryStop::Service(ServiceStop::BadAnswer));
+        }
+        if changes_key {
+            return Err(EntryStop::KeyChange);
+        }
     }
     let epochs: Vec<(u64, &[u8])> = chain
         .epochs
@@ -477,14 +542,5 @@ fn judge<W: RollbackWitness, A: EvidenceAdmission>(
     if matches!(refreshed, Ok(_) | Err(ChainRefreshError::Older)) {
         admission.release().map_err(|_| EntryStop::NotSaved)?;
     }
-    let map = refreshed.map_err(EntryStop::Refresh)?;
-    // The records verified; a label that disagrees with its record is the service's fault.
-    if chain
-        .epochs
-        .iter()
-        .any(|entry| named_key_epoch(&entry.record) != Some(entry.key_epoch))
-    {
-        return Err(EntryStop::Service(ServiceStop::BadAnswer));
-    }
-    Ok(map)
+    refreshed.map_err(EntryStop::Refresh)
 }

@@ -1048,6 +1048,7 @@ mod entry {
         let service = Service::serving(&granted(&vault));
         let mut staging = Staging::over(&worker);
         staging.on_stage = Some(Box::new(|| attempt(&worker, [0x5a; 32], 2, 1)));
+        let permit = || true;
 
         let entered = enter_as(
             &worker,
@@ -1055,7 +1056,7 @@ mod entry {
             &staging,
             &founder(&vault),
             &service,
-            &|| true,
+            &permit,
         )
         .ok()
         .unwrap();
@@ -1093,6 +1094,7 @@ mod entry {
         let rows = granted(&vault);
         let service = Service::serving(&rows);
         let answer = RefCell::new(Value::Null);
+        let permit = || true;
         let mut log = enter_as(
             &worker,
             &vault.witness,
@@ -1102,7 +1104,7 @@ mod entry {
                 service: &service,
                 answer: &answer,
             },
-            &|| true,
+            &permit,
         )
         .ok()
         .unwrap()
@@ -1188,11 +1190,12 @@ mod entry {
         let mut statement = connection
             .prepare("SELECT hex(sync_artifact_id) FROM sync_artifacts ORDER BY 1")
             .unwrap();
-        statement
+        let ids = statement
             .query_map([], |row| row.get(0))
             .unwrap()
             .map(Result::unwrap)
-            .collect()
+            .collect();
+        ids
     }
 
     /// The map already holds the rotation; custody still has the old key. The attempts settle
