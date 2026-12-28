@@ -20,6 +20,8 @@ use crate::{
     WriteCommand,
 };
 
+mod direct;
+
 const CONNECTION: u128 = 0x0198_c2c1_5f0a_7c3d_8a4e_9b1d_0000_0c01;
 pub(super) const FINGERPRINT: &str =
     "sha256:2c30d6d4f9c6954bfc4f2e31460da5660e8d4aa9d893b6228eddc467516a6830";
