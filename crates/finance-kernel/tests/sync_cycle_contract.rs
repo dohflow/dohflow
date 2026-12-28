@@ -304,6 +304,7 @@ fn r2_a_grant_at_five_is_one_durable_row_and_mark_with_no_seq_movement() {
     let joiner = DeviceKeys::generate().unwrap();
     let granted = vault.founder.grant(&vault.genesis, &joiner, 5);
     let service = Service::serving(&granted);
+    let marks = vault.witness.mark_log().len();
 
     let map = refresh(&worker, &vault.witness, &service).unwrap();
     assert_eq!(map.entries(), granted.as_slice());
@@ -318,19 +319,22 @@ fn r2_a_grant_at_five_is_one_durable_row_and_mark_with_no_seq_movement() {
         .is_some());
     assert_eq!(map.entry_for_seq(5).map(|row| row.ordinal), Some(1));
     assert_eq!(map.entry_for_seq(6).map(|row| row.ordinal), Some(2));
-    assert_eq!((map_rows(&worker), local_work(&worker)), (1, work));
+    assert_eq!(map_rows(&worker), 1);
+    assert_eq!(local_work(&worker), work);
     assert_eq!(vault.mark(), Some(mark_of(vault.vault_id(), &granted)));
-    let marks = vault.witness.mark_log().len();
+    assert_eq!(vault.witness.mark_log().len(), marks + 1);
     drop(map);
     drop(worker);
 
     // The same answer after each of two reopens.
     for _ in 0..2 {
         let worker = vault.open();
+        assert_eq!(local_work(&worker), work);
         let again = refresh(&worker, &vault.witness, &service).unwrap();
         assert_eq!(again.entries(), granted.as_slice());
         assert_eq!(map_rows(&worker), 1);
-        assert_eq!(vault.witness.mark_log().len(), marks);
+        assert_eq!(local_work(&worker), work);
+        assert_eq!(vault.witness.mark_log().len(), marks + 1);
     }
     assert_eq!(chain_requests(&service), 3);
 }
@@ -513,8 +517,11 @@ fn r3_a_write_that_fails_midway_keeps_no_row_and_no_mark() {
 fn r3_a_failed_mark_releases_no_map_and_a_local_reopen_settles_it() {
     for takes_effect in [false, true] {
         let (vault, worker) = Published::new();
-        let basis = worker.admit_sync(&vault.witness).unwrap();
         let rows = two_key_changes(&vault);
+        let old = vault.mark().unwrap();
+        let advanced = mark_of(vault.vault_id(), &rows);
+        assert_ne!(old, advanced);
+        let marks = vault.witness.mark_log().len();
         let service = Service::serving(&rows);
         let witness = FailingAdvance {
             inner: &vault.witness,
@@ -528,22 +535,53 @@ fn r3_a_failed_mark_releases_no_map_and_a_local_reopen_settles_it() {
             ))),
         );
         assert_eq!(map_rows(&worker), 2, "committed before the mark");
+        // What the witness holds at the cut, before any admission can repair it.
+        let (at_cut, advances) = if takes_effect {
+            (advanced, 1)
+        } else {
+            (old, 0)
+        };
+        assert_eq!(vault.mark(), Some(at_cut));
+        assert_eq!(vault.witness.mark_log().len(), marks + advances);
         drop(worker);
 
         // Admission alone, with no request, reconciles the mark.
         let worker = vault.open();
         let map = worker.admit_sync(&vault.witness).unwrap();
         assert_eq!(map.entries(), rows.as_slice());
-        assert_eq!(vault.mark(), map.mark());
+        assert_eq!(map.mark(), Some(advanced));
+        assert_eq!(vault.mark(), Some(advanced));
         assert_eq!(chain_requests(&service), 1);
-        assert_eq!(
-            worker.append_epoch_records(&vault.witness, &basis, &[]),
-            Err(EpochMapError::Stale)
-        );
 
         refresh(&worker, &vault.witness, &service).unwrap();
         assert_eq!(map_rows(&worker), 2, "no duplicate");
+        assert_eq!(vault.mark(), Some(advanced));
+        assert_eq!(vault.witness.mark_log().len(), marks + 1, "one advance");
     }
+}
+
+#[test]
+fn r3_a_basis_from_an_earlier_open_is_stale_though_nothing_changed() {
+    let (vault, worker) = Published::new();
+    let rows = two_key_changes(&vault);
+    let earlier = worker.admit_sync(&vault.witness).unwrap();
+    drop(worker);
+
+    let worker = vault.open();
+    let fresh = worker.admit_sync(&vault.witness).unwrap();
+    assert_eq!(fresh.entries(), earlier.entries());
+    assert_eq!(
+        worker.append_epoch_records(&vault.witness, &earlier, &rows[1..]),
+        Err(EpochMapError::Stale)
+    );
+    assert_eq!(map_rows(&worker), 0);
+
+    // Control: the same records over a basis from this open.
+    let map = worker
+        .append_epoch_records(&vault.witness, &fresh, &rows[1..])
+        .unwrap();
+    assert_eq!(map.entries(), rows.as_slice());
+    assert_eq!(map_rows(&worker), 2);
 }
 
 #[test]
