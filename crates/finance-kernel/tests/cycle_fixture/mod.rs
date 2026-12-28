@@ -313,7 +313,7 @@ pub fn create_accounts(worker: &DbWorker, how_many: usize) {
         let account = Account::new(
             AccountId::new(),
             LedgerAccountId::new(),
-            &format!("Synthetic {n}"),
+            format!("Synthetic {n}"),
             CashflowRole::LiquidCash,
             Currency::Usd,
             AccountFlags::default(),
