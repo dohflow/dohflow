@@ -420,6 +420,21 @@ fn import_image(worker: &DbWorker) -> [Vec<ImportRow>; 9] {
 }
 
 #[test]
+fn private_import_errors_are_not_command_refusals_during_rebase() {
+    for error in [
+        DbError::PrivateImportHistory,
+        DbError::PrivateImportInvariant,
+        DbError::PrivateImportClosed,
+        DbError::PrivateImportRetired,
+    ] {
+        assert!(!crate::rebase::is_command_refusal(&error), "{error:?}");
+    }
+    assert!(crate::rebase::is_command_refusal(
+        &DbError::InvalidIdempotencyKey
+    ));
+}
+
+#[test]
 fn private_import_alias_digest_mismatch_rolls_back_the_command_member() {
     let (_dir, worker) = worker();
     // Exercise the existing outbox writer too, not only an always-empty table.
