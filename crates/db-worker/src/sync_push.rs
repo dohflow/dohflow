@@ -716,3 +716,6 @@ fn confirm<L: LogService>(
         })
         .collect())
 }
+
+#[cfg(test)]
+mod private_order;

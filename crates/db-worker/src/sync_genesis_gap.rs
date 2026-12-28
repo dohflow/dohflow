@@ -55,7 +55,7 @@ use sync_core::status::EngineVersion;
 use thiserror::Error;
 use uuid::Uuid;
 use vault_crypto::sync_envelope::EpochKey;
-use vault_crypto::sync_snapshot::{SnapshotOpenFailure, SnapshotOpener};
+use vault_crypto::sync_snapshot::{SnapshotOpenFailure, VerifiedOpenError};
 use vault_crypto::{Dek, StorageId, VaultCryptoError, WrappedContentKey};
 
 use crate::base_image::{
@@ -230,6 +230,15 @@ pub enum GapError {
     Io(#[from] io::Error),
 }
 
+impl From<VerifiedOpenError> for GapError {
+    fn from(error: VerifiedOpenError) -> Self {
+        match error {
+            VerifiedOpenError::Open(failure) => Self::Open(failure),
+            VerifiedOpenError::Snapshot(error) => Self::Snapshot(error),
+        }
+    }
+}
+
 impl From<rusqlite::Error> for GapError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Db(error.into())
@@ -376,12 +385,8 @@ pub fn fetch_genesis<S: SnapshotService>(
     File::open(dest)?.read_to_end(&mut bytes)?;
     let parsed =
         parse_container(&bytes).map_err(|_| GapError::Open(SnapshotOpenFailure::NotASnapshot))?;
-    let plaintext = SnapshotOpener::new(proof.epoch_key, proof.chain)
-        .open(&parsed)
-        .map_err(GapError::Open)?;
-    let engine = EngineVersion::new(&parsed.header.engine_version)
-        .map_err(|_| GapError::Open(SnapshotOpenFailure::NotASnapshot))?;
-    Ok((verify(&plaintext)?, engine))
+    vault_crypto::sync_snapshot::open_verified_snapshot(proof.epoch_key, proof.chain, &parsed)
+        .map_err(GapError::from)
 }
 
 /// Install the verified genesis into a throwaway replica at `replica_path` and return the path of

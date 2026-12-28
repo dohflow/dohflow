@@ -732,7 +732,8 @@ fn crate_sources() -> Vec<(String, String)> {
 }
 
 /// vault-format.md C.4 "The counter is reserved at the seal": the two seals are the only places
-/// that reserve. The third file is the store conformance suite.
+/// that reserve. The snapshot seal has two callers, `sync_cutover.rs` and `sync_enable.rs`;
+/// `sync_push.rs` is the other seal's. `sync_counter.rs` is the store conformance suite.
 #[test]
 fn only_the_two_seals_build_a_counter_register() {
     let mut found: Vec<String> = crate_sources()
@@ -744,6 +745,7 @@ fn only_the_two_seals_build_a_counter_register() {
     assert_eq!(
         found,
         [
+            "db-worker/src/sync_cutover.rs",
             "db-worker/src/sync_enable.rs",
             "db-worker/src/sync_push.rs",
             "vault-crypto/src/sync_counter.rs",

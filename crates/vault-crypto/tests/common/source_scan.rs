@@ -7,7 +7,7 @@
 //! The predicates are pure functions of (relative components, test roots, file text), so that the
 //! real scans and their fixtures call the same code. There are no tests here.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Fewer guarded files than this means a scan is exempting what it should read.
@@ -16,6 +16,27 @@ pub const MIN_GUARDED_FILES: usize = 100;
 pub const PRODUCER_WINDOW_OPENER: &str = "ReceiverOpener::for_producer(";
 
 const RECEIVER_FILE: [&str; 4] = ["crates", "vault-crypto", "src", "sync_envelope.rs"];
+
+pub const SNAPSHOT_OPENER_CTOR: &str = "SnapshotOpener::new(";
+const HAND_ROLLED_OPEN: &str = "fn open(&self, container: &ParsedContainer";
+const SNAPSHOT_OBJECT_TYPE: &str = "OBJECT_SNAPSHOT";
+
+/// The one function through which code outside `vault-crypto` may open a snapshot. Every
+/// occurrence of the name counts, in code, comments and longer names.
+pub const VERIFIED_OPEN: &str = "open_verified_snapshot";
+
+const VERIFIED_OPEN_HEADER: &str = "pub fn open_verified_snapshot(";
+const FORWARD_HEADER: &str = "pub fn fetch_genesis<";
+
+const GAP_FILE: [&str; 4] = ["crates", "db-worker", "src", "sync_genesis_gap.rs"];
+const SNAPSHOT_FILE: [&str; 4] = ["crates", "vault-crypto", "src", "sync_snapshot.rs"];
+
+/// The whole of the function, in [`normal_form`].
+pub const PINNED_VERIFIED_OPEN: &str = "pub fn open_verified_snapshot(key:&EpochKey,chain:&VerifiedState,container:&ParsedContainer<'_>)->Result<(Verified,EngineVersion),VerifiedOpenError>{let plaintext=SnapshotOpener::new(key,chain).open(container).map_err(VerifiedOpenError::Open)?;let engine=EngineVersion::new(&container.header.engine_version).map_err(|_|VerifiedOpenError::Open(SnapshotOpenFailure::NotASnapshot))?;Ok((verify_plaintext(&plaintext)?,engine))}";
+
+/// The whole of its one caller, in [`normal_form`]: the call sits behind the bounded,
+/// digest-checked copy and nothing follows it.
+pub const PINNED_FORWARD: &str = "pub fn fetch_genesis<S:SnapshotService>(service:&S,vault_id:&[u8;16],snapshot_id:&[u8;16],container_sha256:&[u8;32],proof:&GenesisProof<'_>,dest:&Path)->Result<(Verified,EngineVersion),GapError>{{let mut reader=service.get_snapshot(vault_id,snapshot_id)?;let mut file=File::create(dest)?;copy_snapshot_container(&mut reader,&mut file,MAX_GENESIS_CONTAINER_BYTES,Some(container_sha256))?;file.sync_all()?;}let mut bytes=Vec::new();File::open(dest)?.read_to_end(&mut bytes)?;let parsed=parse_container(&bytes).map_err(|_|GapError::Open(SnapshotOpenFailure::NotASnapshot))?;vault_crypto::sync_snapshot::open_verified_snapshot(proof.epoch_key,proof.chain,&parsed).map_err(GapError::from)}";
 
 pub struct SourceFile {
     pub rel: Vec<String>,
@@ -146,4 +167,136 @@ pub fn envelope_opener_impls(
         }
     }
     allowed
+}
+
+/// Whether this file constructs the snapshot opener where it may not.
+pub fn constructs_snapshot_opener(
+    rel: &[String],
+    test_roots: &BTreeSet<Vec<String>>,
+    text: &str,
+) -> bool {
+    !is_exempt(rel, test_roots) && text.contains(SNAPSHOT_OPENER_CTOR)
+}
+
+/// Whether this file implements a snapshot opener by hand where it may not.
+pub fn hand_rolls_snapshot_opener(
+    rel: &[String],
+    test_roots: &BTreeSet<Vec<String>>,
+    text: &str,
+) -> bool {
+    !is_exempt(rel, test_roots)
+        && text.contains(HAND_ROLLED_OPEN)
+        && text.contains(SNAPSHOT_OBJECT_TYPE)
+}
+
+/// `text` up to layout: runs of whitespace become one space, a space stays only between two word
+/// characters, and a comma directly before `)` is dropped.
+pub fn normal_form(text: &str) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::new();
+    let mut spaced = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            spaced = true;
+            continue;
+        }
+        if spaced && word(c) && out.chars().next_back().is_some_and(word) {
+            out.push(' ');
+        }
+        spaced = false;
+        if c == ')' && out.ends_with(',') {
+            out.pop();
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The one line of `text` that starts with `header`, through the first later line that is exactly
+/// `}`. No such line, two such lines or no closing line: `None`.
+pub fn block(text: &str, header: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut headers = (0..lines.len()).filter(|&i| lines[i].starts_with(header));
+    let (Some(start), None) = (headers.next(), headers.next()) else {
+        return None;
+    };
+    let end = (start + 1..lines.len()).find(|&i| lines[i] == "}")?;
+    Some(lines[start..=end].join("\n"))
+}
+
+fn holds_block(text: &str, header: &str, pinned: &str) -> bool {
+    block(text, header).is_some_and(|found| normal_form(&found) == pinned)
+}
+
+/// Guarded code names the verified open exactly once, inside the pinned `fetch_genesis` of the
+/// gap file. On failure: every guarded file that names it, with its count.
+pub fn verified_open_has_one_pinned_caller(
+    files: &[SourceFile],
+    test_roots: &BTreeSet<Vec<String>>,
+) -> Result<(), Vec<(String, usize)>> {
+    let hits: Vec<(&SourceFile, usize)> = files
+        .iter()
+        .filter(|file| !is_exempt(&file.rel, test_roots))
+        .map(|file| (file, file.text.matches(VERIFIED_OPEN).count()))
+        .filter(|&(_, count)| count > 0)
+        .collect();
+    match hits[..] {
+        [(file, 1)]
+            if holds_block(&file.text, FORWARD_HEADER, PINNED_FORWARD) && file.rel == GAP_FILE =>
+        {
+            Ok(())
+        }
+        _ => Err(hits
+            .iter()
+            .map(|&(file, count)| (file.shown(), count))
+            .collect()),
+    }
+}
+
+fn vault_crypto_sources(files: &[SourceFile]) -> impl Iterator<Item = &SourceFile> {
+    files
+        .iter()
+        .filter(|file| in_vault_crypto(&file.rel) && file.rel[2] == "src")
+}
+
+/// The lines that construct the snapshot opener in each file under `crates/vault-crypto/src`,
+/// keyed by repository-relative path.
+pub fn vault_crypto_opener_lines(files: &[SourceFile]) -> BTreeMap<String, usize> {
+    vault_crypto_sources(files)
+        .map(|file| {
+            let lines = file.text.lines();
+            let count = lines
+                .filter(|line| line.contains(SNAPSHOT_OPENER_CTOR))
+                .count();
+            (file.shown(), count)
+        })
+        .filter(|&(_, count)| count > 0)
+        .collect()
+}
+
+/// Under `crates/vault-crypto/src` the verified open is named once, by its definition: no
+/// re-export, wrapper, macro or second definition.
+pub fn verified_open_is_named_once_in_vault_crypto(files: &[SourceFile]) -> bool {
+    let named: usize = vault_crypto_sources(files)
+        .map(|file| file.text.matches(VERIFIED_OPEN).count())
+        .sum();
+    let defined = vault_crypto_sources(files)
+        .flat_map(|file| file.text.lines())
+        .filter(|line| line.starts_with(VERIFIED_OPEN_HEADER))
+        .count();
+    named == 1 && defined == 1
+}
+
+/// The verified open is, token for token, the pinned one.
+pub fn verified_open_is_pinned(files: &[SourceFile]) -> bool {
+    files.iter().any(|file| {
+        file.rel == SNAPSHOT_FILE
+            && holds_block(&file.text, VERIFIED_OPEN_HEADER, PINNED_VERIFIED_OPEN)
+    })
+}
+
+/// The gap file's own half of the caller rule, for the crate that owns it: it names the verified
+/// open once, and its `fetch_genesis` is the pinned one.
+pub fn gap_file_forwards_to_the_verified_open(text: &str) -> bool {
+    text.matches(VERIFIED_OPEN).count() == 1 && holds_block(text, FORWARD_HEADER, PINNED_FORWARD)
 }
