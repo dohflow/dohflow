@@ -2030,6 +2030,14 @@ enum OpenMode {
     Replica,
 }
 
+/// Where the rows of a parsed file land.
+pub enum FileImportTarget<'a> {
+    /// Every row goes to one account.
+    Single(Uuid),
+    /// Unmapped source labels are counted and left unstaged.
+    Routed(&'a std::collections::BTreeMap<String, Uuid>),
+}
+
 /// The database worker. Cheap to share across threads behind an `Arc`.
 pub struct DbWorker {
     inner: Mutex<Inner>,
@@ -4386,8 +4394,13 @@ impl DbWorker {
         batch: &ParsedBatch,
         target_account: Uuid,
     ) -> Result<Vec<Uuid>, DbError> {
-        self.stage_file_batch(batch_id, batch, |_| Some(target_account))
-            .map(|(staged, _)| staged)
+        self.stage_file_batch(
+            batch_id,
+            batch,
+            &FileImportTarget::Single(target_account),
+            None,
+        )
+        .map(|(staged, _)| staged)
     }
 
     /// Bulk-stage a parsed file whose rows span several accounts
@@ -4409,20 +4422,30 @@ impl DbWorker {
         batch: &ParsedBatch,
         account_map: &std::collections::BTreeMap<String, Uuid>,
     ) -> Result<(Vec<Uuid>, usize), DbError> {
-        self.stage_file_batch(batch_id, batch, |label| {
-            label.and_then(|key| account_map.get(key)).copied()
-        })
+        self.stage_file_batch(
+            batch_id,
+            batch,
+            &FileImportTarget::Routed(account_map),
+            None,
+        )
     }
 
-    /// The file-import staging both entry points share: `route` resolves a
-    /// source account label to the real account a row is proposed against,
-    /// or `None` to leave the row unstaged (counted in the returned total).
-    fn stage_file_batch(
+    /// Stage the file, counting unmapped rows. For a held upload, dispatch
+    /// Raise after staging commits, bound to this exact batch and member tail.
+    ///
+    /// # Errors
+    /// Staging or dispatch errors, including a changed upload at dispatch.
+    pub fn stage_file_batch(
         &self,
         batch_id: Uuid,
         batch: &ParsedBatch,
-        route: impl Fn(Option<&str>) -> Option<Uuid>,
+        target: &FileImportTarget<'_>,
+        raise: Option<(CommandMeta, String)>,
     ) -> Result<(Vec<Uuid>, usize), DbError> {
+        let route = |label: Option<&str>| match target {
+            FileImportTarget::Single(account) => Some(*account),
+            FileImportTarget::Routed(map) => label.and_then(|key| map.get(key)).copied(),
+        };
         let mut guard = self.lock();
         if guard.state != WorkerState::Healthy {
             return Err(DbError::WorkerUnavailable(guard.state));
@@ -4513,7 +4536,22 @@ impl DbWorker {
                 input.child("staged_balance", record_id, id)?;
             }
         }
+        let held = if let Some((meta, fingerprint)) = raise {
+            let cursor = input.cursor()?.ok_or(DbError::PrivateImportHistory)?;
+            Some((meta, fingerprint, cursor))
+        } else {
+            None
+        };
         tx.commit()?;
+        drop(guard);
+        if let Some((meta, file_fingerprint, cursor)) = held {
+            self.dispatch_with_effect(
+                meta,
+                WriteCommand::RaiseRestoreQuestion { file_fingerprint },
+                Fault::None,
+                Some(LocalEffect::Raise(batch_id, cursor)),
+            )?;
+        }
         Ok((staged, not_routed))
     }
 
@@ -4680,7 +4718,7 @@ impl DbWorker {
         let mut cursor = if promotions.is_empty() {
             None
         } else {
-            input.promotion_cursor()?
+            input.cursor()?
         };
         tx.commit()?;
         #[cfg(test)]
@@ -8441,6 +8479,7 @@ fn read_vault_metadata(conn: &Connection) -> Result<VaultMetadata, DbError> {
 
 enum LocalEffect {
     MarkJob(Uuid),
+    Raise(Uuid, private_import::InputCursor),
     Promote(private_import::Promotion),
 }
 
@@ -8500,6 +8539,17 @@ fn apply_command(
     let mut import_result = None;
     let mark_job = match effect {
         Some(LocalEffect::MarkJob(id)) => Some(id),
+        Some(LocalEffect::Raise(batch, cursor)) => {
+            let WriteCommand::RaiseRestoreQuestion { file_fingerprint } = cmd else {
+                return Err(DbError::PrivateImportInvariant);
+            };
+            if step.is_some() {
+                return Err(DbError::PrivateImportInvariant);
+            }
+            cursor.validate_upload(&tx, vault_id, batch, file_fingerprint)?;
+            import_result = Some(private_import::OriginalResult::Raise(batch));
+            None
+        }
         Some(LocalEffect::Promote(promotion)) => {
             if step.is_some() || !matches!(cmd, WriteCommand::RecordConnectorBalance { .. }) {
                 return Err(DbError::PrivateImportInvariant);
@@ -9166,7 +9216,15 @@ fn apply_command(
     // The rows this command changed, as a state difference (vault-format.md C.1.5 and C.4).
     let write_set = write_set::finish(&tx)?;
     if step.is_none() {
-        private_import::record_command(&tx, vault_id, meta, &prepared, entity_id, import_result)?;
+        private_import::record_command(
+            &tx,
+            vault_id,
+            meta,
+            &prepared,
+            entity_id,
+            import_result,
+            &ids,
+        )?;
     }
 
     // 2. Operation-log row (full §9.1.2 / ADR 0011 metadata, system-stamped).

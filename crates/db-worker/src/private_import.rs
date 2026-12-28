@@ -220,7 +220,7 @@ impl<'a, 'conn> DirectInput<'a, 'conn> {
 
     /// Capture the actual member tail, not a possibly advanced revision counter.
     /// A subsequent command must find that exact revision under its own lock.
-    pub(super) fn promotion_cursor(&self) -> Result<Option<PromotionCursor>, DbError> {
+    pub(super) fn cursor(&self) -> Result<Option<InputCursor>, DbError> {
         let Some(h) = &self.history else {
             return Ok(None);
         };
@@ -232,7 +232,7 @@ impl<'a, 'conn> DirectInput<'a, 'conn> {
              WHERE p.vault_id=?1 AND p.batch_id=?2 GROUP BY p.local_origin",
                 [h.vault, h.batch],
                 |r| {
-                    Ok(PromotionCursor {
+                    Ok(InputCursor {
                         vault: h.vault,
                         origin: r.get(0)?,
                         revision: r.get(1)?,
@@ -270,13 +270,40 @@ impl<'a, 'conn> DirectInput<'a, 'conn> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct PromotionCursor {
+pub(super) struct InputCursor {
     vault: Uuid,
     origin: Uuid,
     revision: i64,
 }
 
-impl PromotionCursor {
+impl InputCursor {
+    pub(super) fn validate_upload(
+        &self,
+        tx: &Transaction<'_>,
+        vault: Uuid,
+        batch: Uuid,
+        fingerprint: &str,
+    ) -> Result<(), DbError> {
+        let history = History { vault, batch };
+        if self.vault != vault || lineage(tx)? != vault || !history.tracked(tx, true)? {
+            return Err(DbError::PrivateImportHistory);
+        }
+        let matches: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM private_imports p
+             JOIN source_batches b ON b.id=p.batch_id
+             WHERE p.vault_id=?1 AND p.batch_id=?2 AND p.local_origin=?3
+               AND p.revision=?4 AND b.file_fingerprint=?5
+               AND p.revision=(SELECT max(m.ordinal) FROM private_import_members m
+                               WHERE m.vault_id=p.vault_id AND m.batch_id=p.batch_id))",
+            params![vault, batch, self.origin, self.revision, fingerprint],
+            |r| r.get(0),
+        )?;
+        if !matches {
+            return Err(DbError::PrivateImportHistory);
+        }
+        Ok(())
+    }
+
     pub(super) fn applied(&mut self) {
         // The committed command appended exactly one member.
         self.revision += 1;
@@ -288,7 +315,7 @@ pub(super) struct Promotion {
     pub(super) batch: Uuid,
     pub(super) record: Uuid,
     pub(super) staged: Uuid,
-    pub(super) cursor: Option<PromotionCursor>,
+    pub(super) cursor: Option<InputCursor>,
 }
 
 impl Promotion {
@@ -334,6 +361,7 @@ impl Promotion {
 }
 
 pub(super) enum OriginalResult {
+    Raise(Uuid),
     Promotion(Promotion),
     Commit(CommitResult),
     Claim(ClaimResult),
@@ -346,12 +374,30 @@ pub(super) fn record_command(
     prepared: &PreparedPayload,
     entity: Uuid,
     original: Option<OriginalResult>,
+    ids: &core_ids::DerivedIds,
 ) -> Result<(), DbError> {
     let mut result = "applied";
     let mut question = None;
     let mut qualifying_transaction = None;
     let mut qualifying_question = None;
     let (batch, owner, requested) = match &prepared.command {
+        WriteCommand::RaiseRestoreQuestion { .. } => {
+            let Some(OriginalResult::Raise(batch)) = original else {
+                return Ok(()); // No upload context: never guess from a fingerprint.
+            };
+            // Read under the original apply lock, even when a pending Raise had
+            // no write set. A suppressed Raise may have no disposition at all.
+            let disposition = crate::apply::restore_question::disposition_id(ids, entity)?;
+            question = tx
+                .query_row(
+                    "SELECT subject_id, generation FROM import_dispositions
+                 WHERE disposition_id=?1 AND subject_id=?2 AND kind='restore_question'",
+                    [disposition, entity],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            (batch, batch, None)
+        }
         WriteCommand::RecordConnectorBalance { .. } => {
             let Some(OriginalResult::Promotion(promotion)) = original else {
                 return Ok(()); // Standalone command, no staged input.

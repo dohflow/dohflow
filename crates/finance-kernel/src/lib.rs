@@ -77,7 +77,7 @@ pub use vault_crypto::CANONICAL_NO_RESET_WARNING;
 /// (personal-cfo-n7bo), stored in `audit_events.event_type`.
 pub const NO_RESET_WARNING_ACKNOWLEDGED: &str = "no_reset_warning_acknowledged";
 
-use db_worker::{DbError, DbWorker, WriteCommand};
+use db_worker::{DbError, DbWorker, FileImportTarget, WriteCommand};
 use observability::diagnostics::{
     Diagnostics, FailureCategory, Metric, Outcome as DiagnosticOutcome,
 };
@@ -2664,14 +2664,6 @@ pub struct RestoreAnswerResult {
     pub skipped: u32,
 }
 
-/// Where a file import's rows land (personal-cfo-tulv).
-enum FileImportTarget<'a> {
-    /// Every row into one account (the original file-import path).
-    Single(AccountId),
-    /// Each row by its source account label; unmapped labels are left out.
-    Routed(&'a std::collections::BTreeMap<String, uuid::Uuid>),
-}
-
 /// The most [`ImportWarning`]s a [`BatchResult`] carries. A file with more
 /// still reports its full [`BatchResult::skipped_rows`] count.
 pub const MAX_IMPORT_WARNINGS: usize = 20;
@@ -3380,7 +3372,7 @@ impl Kernel {
             plugin,
             input,
             hints,
-            &FileImportTarget::Single(target_account),
+            &FileImportTarget::Single(target_account.as_uuid()),
             limits,
             meta,
         )
@@ -3502,27 +3494,14 @@ impl Kernel {
         };
 
         // Bulk-stage, then commit each clean transaction (duplicates self-flag).
-        let (staged_ids, not_routed) = match target {
-            FileImportTarget::Single(account) => (
-                self.worker
-                    .stage_parsed_batch(batch_id.as_uuid(), &parsed, account.as_uuid())?,
-                0,
-            ),
-            FileImportTarget::Routed(map) => {
-                self.worker
-                    .stage_parsed_batch_routed(batch_id.as_uuid(), &parsed, map)?
-            }
-        };
+        let (staged_ids, not_routed) = self.worker.stage_file_batch(
+            batch_id.as_uuid(),
+            &parsed,
+            target,
+            held.then(|| (next_meta(meta), fingerprint)),
+        )?;
         if held {
-            // The re-upload of a file whose rows were all voided: raise the question (apply decides
-            // whether it opens, and at which generation), then leave the staged rows alone until it
-            // is answered. Staged and held, never dropped and never silently restored (C3).
-            self.worker.dispatch(
-                next_meta(meta),
-                WriteCommand::RaiseRestoreQuestion {
-                    file_fingerprint: fingerprint.clone(),
-                },
-            )?;
+            // Raise has been applied. Leave the rows staged until the answer (C3).
             let (total, _, _) = self.worker.staged_commit_tally(batch_id.as_uuid())?;
             self.dispatch(CommandEnvelope::new(
                 next_meta(meta),
