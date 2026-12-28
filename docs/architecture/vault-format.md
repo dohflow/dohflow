@@ -3702,8 +3702,9 @@ fact as ordinary work. Unarmed local use stays available.
 # Part E — Local admission of Sync evidence (specified, not implemented)
 
 Owner Decision 78. This is a local rule of the receiving device. It refers to the
-checks of C.6 and changes nothing in Part C. A service need not show the same bytes twice,
-so a verdict reached before its evidence is on disk can be lost in a restart.
+checks of C.6 and changes nothing in Part C. A service need not show the same
+bytes twice, so a verdict reached before its evidence is on disk can be lost in
+a restart.
 
 - Before any check that can reach a verdict which a later fetch might not
   reproduce (equivocation or a chain fork in C.6, and likewise a log or
