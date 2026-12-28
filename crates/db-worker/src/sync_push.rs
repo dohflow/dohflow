@@ -267,8 +267,29 @@ impl Admission {
     pub(crate) const HISTORICAL: Self = Self(|_| Ok(()));
 
     pub(crate) fn check(self, local: &[LocalCommand]) -> Result<(), PushError> {
+        // Not admission policy: every sender needs it, before any service call.
+        saved_for_their_commands(local)?;
         (self.0)(local)
     }
+}
+
+/// A saved envelope belongs to the command its outbox row names. Otherwise the row is damaged,
+/// and what [`admit`] reads from the command says nothing about the bytes that would be sent.
+fn saved_for_their_commands(local: &[LocalCommand]) -> Result<(), PushError> {
+    for command in local {
+        let (OutboxEntryState::Approved { sealed } | OutboxEntryState::Bound { sealed, .. }) =
+            &command.entry
+        else {
+            continue;
+        };
+        let header = parse_container(sealed)
+            .map_err(|_| PushError::Vault)?
+            .header;
+        if header.object_id != *command.meta.command_id.as_bytes() {
+            return Err(PushError::Vault);
+        }
+    }
+    Ok(())
 }
 
 fn admit(local: &[LocalCommand]) -> Result<(), PushError> {
