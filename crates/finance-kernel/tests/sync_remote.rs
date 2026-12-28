@@ -7,6 +7,11 @@
 #[path = "../../sync-client/tests/support/fake_service.rs"]
 mod fake_service;
 
+// Read-only reuse of the founder chain, vault, witness and recording transport of
+// `sync_cycle_contract`; not every item is used here.
+#[allow(dead_code)]
+mod cycle_fixture;
+
 use db_worker::sync_loop::{CycleService, ServiceStop};
 use db_worker::sync_push::{LogError, LogService};
 use ed25519_dalek::{Signer, SigningKey};
@@ -564,4 +569,540 @@ fn no_credential_or_path_is_in_any_debug_text() {
         service.seen.borrow().last().unwrap().bearer.as_deref(),
         Some(TOKEN)
     );
+}
+
+/// The order of local admission, settlement, fetch and refresh before a log is handed out. All
+/// inputs are synthetic and the evidence store is a test double: a pass shows the order of the
+/// calls, not that anything is durable, restart-safe or admitted for the app.
+mod entry {
+    use std::cell::{Cell, RefCell};
+    use std::io::Cursor;
+
+    use db_worker::sync_chain_refresh::ChainRefreshError;
+    use db_worker::sync_epoch_map::{EpochMapEntry, VerifiedEpochMap};
+    use db_worker::sync_genesis;
+    use db_worker::sync_loop::ServiceStop;
+    use db_worker::sync_push::{LogError, LogService};
+    use db_worker::DbWorker;
+    use finance_kernel::sync_remote::{
+        enter, AdmissionFailed, Entered, EntryStop, EvidenceAdmission, LocalDevice,
+    };
+    use platform_mock::MockWitness;
+    use serde_json::json;
+    use sync_client::{Chain, ErrorCode, Method, Request, Response, Transport, TransportError};
+    use vault_crypto::sync_counter::VerifiedStateGuard;
+    use vault_crypto::sync_keys::DeviceKeys;
+
+    use super::cycle_fixture::*;
+    use super::error_body;
+
+    /// TEST DOUBLE for the Part E admission. It keeps nothing on disk. Each save records how many
+    /// map rows the vault held when it was asked.
+    #[derive(Default)]
+    struct Staging<'a> {
+        worker: Option<&'a DbWorker>,
+        unresolved: Cell<bool>,
+        refuse_save: Cell<bool>,
+        rows_at_save: RefCell<Vec<i64>>,
+        releases: Cell<u32>,
+    }
+
+    impl<'a> Staging<'a> {
+        fn over(worker: &'a DbWorker) -> Self {
+            Self {
+                worker: Some(worker),
+                ..Self::default()
+            }
+        }
+
+        fn saves(&self) -> usize {
+            self.rows_at_save.borrow().len()
+        }
+    }
+
+    impl EvidenceAdmission for Staging<'_> {
+        fn unresolved(&self) -> Result<bool, AdmissionFailed> {
+            Ok(self.unresolved.get())
+        }
+
+        fn stage(&self, _: &VerifiedEpochMap, _: &Chain) -> Result<(), AdmissionFailed> {
+            if self.refuse_save.get() {
+                return Err(AdmissionFailed);
+            }
+            let rows = self.worker.map_or(0, map_rows);
+            self.rows_at_save.borrow_mut().push(rows);
+            self.unresolved.set(true);
+            Ok(())
+        }
+
+        fn release(&self) -> Result<(), AdmissionFailed> {
+            self.unresolved.set(false);
+            self.releases.set(self.releases.get() + 1);
+            Ok(())
+        }
+    }
+
+    /// A published founder whose vault has a base, which is what arms it.
+    fn armed() -> (Published, DbWorker) {
+        let (vault, worker) = Published::new();
+        worker.initialize_base_image(0).unwrap();
+        (vault, worker)
+    }
+
+    fn founder(vault: &Published) -> LocalDevice<'_> {
+        LocalDevice {
+            device_id: FOUNDER_DEVICE,
+            keys: &vault.founder.keys,
+            epoch_key: &vault.founder.epoch_key,
+            tag_secret: &vault.founder.tag_secret,
+        }
+    }
+
+    fn enter_as<'p, T: Transport>(
+        worker: &DbWorker,
+        witness: &MockWitness,
+        staging: &Staging<'_>,
+        device: &LocalDevice<'_>,
+        transport: T,
+        permit: &'p dyn Fn() -> bool,
+    ) -> Result<Entered<'p, T>, EntryStop> {
+        enter(
+            worker,
+            witness,
+            staging,
+            device,
+            transport,
+            credential(),
+            permit,
+        )
+    }
+
+    /// The founder's entry with the permit given.
+    fn stop_of(
+        vault: &Published,
+        worker: &DbWorker,
+        staging: &Staging<'_>,
+        service: &Service,
+    ) -> Option<EntryStop> {
+        enter_as(
+            worker,
+            &vault.witness,
+            staging,
+            &founder(vault),
+            service,
+            &|| true,
+        )
+        .err()
+    }
+
+    /// Put `rows` in the vault's map as trusted synthetic local state.
+    fn hold(vault: &Published, worker: &DbWorker, rows: &[EpochMapEntry]) {
+        refresh(worker, &vault.witness, &Service::serving(rows)).unwrap();
+    }
+
+    fn granted(vault: &Published) -> Vec<EpochMapEntry> {
+        vault
+            .founder
+            .grant(&vault.genesis, &DeviceKeys::generate().unwrap(), 5)
+    }
+
+    #[test]
+    fn an_unarmed_vault_an_off_permit_and_a_bad_mark_send_nothing() {
+        let service = Service::default();
+
+        // Published but with no base: not armed.
+        let (vault, worker) = Published::new();
+        let staging = Staging::default();
+        assert_eq!(
+            stop_of(&vault, &worker, &staging, &service),
+            Some(EntryStop::NotSetUp)
+        );
+
+        // Armed, and no genesis or map at all.
+        let (_dir, empty, _) = new_vault();
+        empty.initialize_base_image(0).unwrap();
+        assert_eq!(
+            enter_as(
+                &empty,
+                &MockWitness::new(),
+                &staging,
+                &founder(&vault),
+                &service,
+                &|| true,
+            )
+            .err(),
+            Some(EntryStop::NotSetUp)
+        );
+
+        // Armed, with a genesis that was never published.
+        let (_dir, unpublished, vault_id) = new_vault();
+        let (_, genesis) = Founder::new(vault_id);
+        let witness = MockWitness::new();
+        VerifiedStateGuard::new(&witness).begin(&vault_id).unwrap();
+        unpublished
+            .write_sync_state(|tx| {
+                sync_genesis::persist(
+                    tx,
+                    &vault_id,
+                    genesis[0].membership_record.as_deref().unwrap(),
+                    &genesis[0].epoch_record,
+                    "2026-12-28T00:00:00+00:00",
+                )
+            })
+            .unwrap();
+        unpublished.initialize_base_image(0).unwrap();
+        assert_eq!(
+            enter_as(
+                &unpublished,
+                &witness,
+                &staging,
+                &founder(&vault),
+                &service,
+                &|| true,
+            )
+            .err(),
+            Some(EntryStop::NotSetUp)
+        );
+
+        let (vault, worker) = armed();
+        assert_eq!(
+            enter_as(
+                &worker,
+                &vault.witness,
+                &staging,
+                &founder(&vault),
+                &service,
+                &|| false,
+            )
+            .err(),
+            Some(EntryStop::Off)
+        );
+        vault.witness.forget_mark(&vault.vault_id());
+        assert_eq!(
+            stop_of(&vault, &worker, &staging, &service),
+            Some(EntryStop::Map(ROLLED_BACK))
+        );
+
+        assert!(service.requests().is_empty());
+        assert_eq!(staging.saves(), 0);
+    }
+
+    #[test]
+    fn a_grant_at_five_is_saved_then_committed_before_the_log_is_handed_out() {
+        let (vault, worker) = armed();
+        let rows = granted(&vault);
+        let service = Service::serving(&rows);
+        let staging = Staging::over(&worker);
+        let permit = || true;
+
+        let mut entered = enter_as(
+            &worker,
+            &vault.witness,
+            &staging,
+            &founder(&vault),
+            &service,
+            &permit,
+        )
+        .ok()
+        .unwrap();
+
+        assert_eq!(entered.map.entries(), rows.as_slice());
+        assert_eq!(entered.map.state().key_epoch(), 1);
+        assert!(entered.settled.promoted.is_empty() && entered.settled.pending.is_empty());
+        assert_eq!(
+            *staging.rows_at_save.borrow(),
+            [0],
+            "saved before the commit"
+        );
+        assert_eq!(staging.releases.get(), 1);
+        assert_eq!(map_rows(&worker), 1);
+        assert_eq!(vault.mark(), Some(mark_of(vault.vault_id(), &rows)));
+        let requests = service.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], (Method::Get, "/info".to_owned()));
+        assert!(requests[1]
+            .1
+            .ends_with("/chain?after_version=0&after_ordinal=0"));
+
+        // The log is over the refreshed chain: the new marker is known to it.
+        let marker = record_id(&rows[1].epoch_record);
+        service.queue_page(marker_page(5, false, &[(5, 2, marker)]));
+        assert_eq!(entered.log.pull(5), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn unresolved_evidence_comes_before_settlement_and_any_request() {
+        let (vault, worker) = armed();
+        let rotated = vault.founder.rotate(&vault.genesis, 3);
+        hold(&vault, &worker, &rotated);
+        attempt(&worker, commitment(&vault, &rotated), 2, 1);
+        let service = Service::serving(&rotated);
+        let staging = Staging::default();
+        staging.unresolved.set(true);
+
+        assert_eq!(
+            stop_of(&vault, &worker, &staging, &service),
+            Some(EntryStop::Unresolved)
+        );
+        assert!(service.requests().is_empty());
+        assert_eq!(worker.cutover_attempts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_save_that_is_not_confirmed_means_nothing_is_judged() {
+        let (vault, worker) = armed();
+        let mark = vault.mark();
+        let service = Service::serving(&granted(&vault));
+        let staging = Staging::over(&worker);
+        staging.refuse_save.set(true);
+
+        assert_eq!(
+            stop_of(&vault, &worker, &staging, &service),
+            Some(EntryStop::NotSaved)
+        );
+        assert_eq!((map_rows(&worker), vault.mark()), (0, mark));
+    }
+
+    #[test]
+    fn a_fork_stays_held_and_blocks_the_next_entry() {
+        let (vault, worker) = armed();
+        let rows = granted(&vault);
+        hold(&vault, &worker, &rows);
+        let held = (map_rows(&worker), vault.mark());
+        // A rival grant with a key change above it: the fork is named, not the key change.
+        let rival = vault.founder.rotate(&granted(&vault), 9);
+        let staging = Staging::over(&worker);
+
+        let stop = stop_of(&vault, &worker, &staging, &Service::serving(&rival));
+        assert!(
+            matches!(&stop, Some(EntryStop::Refresh(ChainRefreshError::Fork(fork))) if fork.halts_sync()),
+            "{stop:?}"
+        );
+        assert_eq!((staging.saves(), staging.releases.get()), (1, 0));
+        assert_eq!((map_rows(&worker), vault.mark()), held);
+
+        let healthy = Service::serving(&rows);
+        assert_eq!(
+            stop_of(&vault, &worker, &staging, &healthy),
+            Some(EntryStop::Unresolved)
+        );
+        assert!(healthy.requests().is_empty());
+    }
+
+    #[test]
+    fn an_older_chain_is_released_and_a_later_entry_retries() {
+        let (vault, worker) = armed();
+        let rows = granted(&vault);
+        hold(&vault, &worker, &rows);
+        let staging = Staging::over(&worker);
+
+        assert_eq!(
+            stop_of(&vault, &worker, &staging, &Service::serving(&vault.genesis)),
+            Some(EntryStop::Refresh(ChainRefreshError::Older))
+        );
+        assert_eq!((staging.saves(), staging.releases.get()), (1, 1));
+        assert_eq!(
+            stop_of(&vault, &worker, &staging, &Service::serving(&rows)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_suffix_that_changes_the_key_is_saved_and_not_installed() {
+        let (vault, worker) = armed();
+        let mark = vault.mark();
+        let service = Service::serving(&vault.founder.rotate(&vault.genesis, 3));
+        let staging = Staging::over(&worker);
+
+        assert_eq!(
+            stop_of(&vault, &worker, &staging, &service),
+            Some(EntryStop::KeyChange)
+        );
+        assert_eq!((staging.saves(), staging.releases.get()), (1, 0));
+        assert_eq!((map_rows(&worker), vault.mark()), (0, mark));
+    }
+
+    #[test]
+    fn a_wrong_key_epoch_label_hands_out_no_log() {
+        let (vault, worker) = armed();
+        let mut answer = chain_json(&granted(&vault));
+        answer["epochs"][1]["key_epoch"] = json!("9");
+        let service = Service::default();
+        service.serve_json(&answer);
+        let staging = Staging::over(&worker);
+
+        assert_eq!(
+            stop_of(&vault, &worker, &staging, &service),
+            Some(EntryStop::Service(ServiceStop::BadAnswer))
+        );
+    }
+
+    fn commitment(vault: &Published, rows: &[EpochMapEntry]) -> [u8; 32] {
+        state_of(vault.vault_id(), rows)
+            .epoch_key_commitment(2)
+            .unwrap()
+    }
+
+    /// The row a cutover leaves behind when its answer is lost. `n` keeps the ids apart.
+    fn attempt(worker: &DbWorker, commitment: [u8; 32], key_epoch: u64, n: u8) {
+        let commitment: String = commitment.iter().map(|b| format!("{b:02x}")).collect();
+        sql(
+            worker,
+            &format!(
+                "INSERT INTO sync_cutover_artifacts
+                     (attempt_commitment, key_epoch, sync_artifact_id, ciphertext_sha256, kind,
+                      logical_id, transport_plaintext_sha256, logical_metadata)
+                 VALUES (X'{commitment}', {key_epoch}, X'{id}', zeroblob(32), 1, X'{logical}',
+                         zeroblob(32), X'00')",
+                id = format!("{n:02x}").repeat(32),
+                logical = format!("{n:02x}").repeat(16),
+            ),
+        );
+    }
+
+    fn promoted(worker: &DbWorker) -> i64 {
+        worker
+            .read_connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sync_artifacts", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// The map already holds the rotation; custody still has the old key. The attempts settle
+    /// from the vault alone, once, and the entry then holds before any request.
+    #[test]
+    fn a_lost_reply_is_settled_once_from_local_state_across_reopen() {
+        let (vault, worker) = armed();
+        let rotated = vault.founder.rotate(&vault.genesis, 3);
+        hold(&vault, &worker, &rotated);
+        let installed = commitment(&vault, &rotated);
+        attempt(&worker, installed, 2, 1);
+        attempt(&worker, [0x5a; 32], 2, 2);
+        attempt(&worker, [0x6b; 32], 3, 3);
+        drop(worker);
+
+        let service = Service::serving(&rotated);
+        for _ in 0..2 {
+            let worker = vault.open();
+            let staging = Staging::default();
+            assert_eq!(
+                stop_of(&vault, &worker, &staging, &service),
+                Some(EntryStop::KeyMismatch)
+            );
+            assert_eq!(promoted(&worker), 1, "the installed one, once");
+            assert_eq!(
+                worker.cutover_attempts().unwrap(),
+                vec![([0x6b; 32], 3)],
+                "the loser is gone and the absent one is pending"
+            );
+        }
+        assert!(service.requests().is_empty());
+    }
+
+    #[test]
+    fn a_revoked_or_unknown_device_sends_nothing() {
+        let (vault, worker) = armed();
+        let joiner = DeviceKeys::generate().unwrap();
+        let joined = vault.founder.grant(&vault.genesis, &joiner, 5);
+        hold(&vault, &worker, &vault.founder.revoke(&joined, 9));
+        let service = Service::default();
+        let staging = Staging::default();
+
+        for device_id in [SECOND_DEVICE, FOUNDER_DEVICE] {
+            // The revoked device, then the founder's id under keys that are not its own.
+            let device = LocalDevice {
+                device_id,
+                keys: &joiner,
+                epoch_key: &vault.founder.epoch_key,
+                tag_secret: &vault.founder.tag_secret,
+            };
+            assert_eq!(
+                enter_as(
+                    &worker,
+                    &vault.witness,
+                    &staging,
+                    &device,
+                    &service,
+                    &|| true
+                )
+                .err(),
+                Some(EntryStop::NotAuthorized)
+            );
+        }
+        assert!(service.requests().is_empty());
+    }
+
+    /// Answers `getInfo` and refuses the chain as a revoked device's.
+    struct Revoking<'a>(&'a Service);
+
+    impl Transport for Revoking<'_> {
+        fn send(&self, request: &Request<'_>) -> Result<Response<'_>, TransportError> {
+            if request.path == "/info" {
+                return self.0.send(request);
+            }
+            Ok(Response {
+                status: ErrorCode::DeviceRevoked.status(),
+                retry_after: None,
+                body: Box::new(Cursor::new(
+                    error_body(ErrorCode::DeviceRevoked.name(), json!({})).into_bytes(),
+                )),
+            })
+        }
+    }
+
+    #[test]
+    fn a_denied_fetch_is_a_named_stop_and_judges_nothing() {
+        let (vault, worker) = armed();
+        let service = Service::default();
+        let staging = Staging::default();
+
+        assert_eq!(
+            enter_as(
+                &worker,
+                &vault.witness,
+                &staging,
+                &founder(&vault),
+                Revoking(&service),
+                &|| true,
+            )
+            .err(),
+            Some(EntryStop::Service(ServiceStop::Denied("DeviceRevoked")))
+        );
+        assert_eq!(staging.saves(), 0);
+    }
+
+    #[test]
+    fn the_permit_is_asked_before_every_request_and_one_refusal_holds() {
+        // Refused at the question numbered `refused_at` only.
+        for refused_at in [1, 2, 3] {
+            let (vault, worker) = armed();
+            let service = Service::serving(&vault.genesis);
+            let staging = Staging::default();
+            let asked = Cell::new(0);
+            let permit = || {
+                asked.set(asked.get() + 1);
+                asked.get() != refused_at
+            };
+
+            let entered = enter_as(
+                &worker,
+                &vault.witness,
+                &staging,
+                &founder(&vault),
+                &service,
+                &permit,
+            );
+
+            if refused_at < 3 {
+                assert_eq!(entered.err(), Some(EntryStop::Off));
+                assert_eq!(staging.saves(), 0);
+            } else {
+                let mut log = entered.ok().unwrap().log;
+                for _ in 0..2 {
+                    assert_eq!(log.pull(0), Err(LogError::ResponseLost));
+                }
+            }
+            assert_eq!(service.requests().len(), refused_at - 1);
+        }
+    }
 }
