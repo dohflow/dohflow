@@ -14,7 +14,7 @@ use platform_traits::{CounterContext, WitnessError};
 use sync_core::envelope::ArtifactManifest;
 use sync_core::header::{
     encode_container, parse_container, ClearHeader, IdempotencyKeyTag, ManifestCommitment,
-    MetadataCommitment, NonceDomain, ObjectKind, OBJECT_ENVELOPE, OBJECT_SNAPSHOT,
+    MetadataCommitment, NonceDomain, ObjectKind, ParsedContainer, OBJECT_ENVELOPE, OBJECT_SNAPSHOT,
 };
 use sync_core::membership::{verify_chain, VerifiedState};
 use sync_core::snapshot::Verified;
