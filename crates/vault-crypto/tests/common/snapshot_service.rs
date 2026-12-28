@@ -89,6 +89,9 @@ pub struct FakeSnapshotService {
     hook: Mutex<Option<Hook>>,
 }
 
+/// The membership records and the epoch records, in chain order.
+pub type ChainRecords = (Vec<Vec<u8>>, Vec<Vec<u8>>);
+
 impl FakeSnapshotService {
     pub fn new(credential: Credential) -> Self {
         Self {
@@ -158,6 +161,31 @@ impl FakeSnapshotService {
         });
     }
 
+    /// Another device was added (what an enrollment leaves behind): its `add` record and the
+    /// `grant` that names it join the chain, which is verified as an install's is. A grant keeps
+    /// the key epoch in force; anything else is refused and the chain is as it was.
+    pub fn add_device(
+        &self,
+        vault_id: &[u8; 16],
+        membership: Vec<u8>,
+        grant: Vec<u8>,
+    ) -> Result<(), ServiceError> {
+        let mut state = self.state.lock().unwrap();
+        let vault = state.vault.as_mut().ok_or(ServiceError::VaultNotFound)?;
+        let mut memberships: Vec<&[u8]> = vault.memberships.iter().map(Vec::as_slice).collect();
+        memberships.push(&membership);
+        let mut epochs: Vec<&[u8]> = vault.epochs.iter().map(Vec::as_slice).collect();
+        epochs.push(&grant);
+        let chain = verify_chain(vault_id, &memberships, &epochs)
+            .map_err(|_| ServiceError::EpochRecordInvalid)?;
+        if chain.key_epoch() != vault.key_epoch {
+            return Err(ServiceError::EpochRejected);
+        }
+        vault.memberships.push(membership);
+        vault.epochs.push(grant);
+        Ok(())
+    }
+
     /// A client put this artifact (it has a durable receipt).
     pub fn receipt(&self, id: ArtifactId) {
         // The hash a test binds by default is `common::bound`'s: derived from the id.
@@ -175,6 +203,14 @@ impl FakeSnapshotService {
 
     pub fn is_pinned(&self, id: &ArtifactId) -> bool {
         self.state.lock().unwrap().pins.contains(id)
+    }
+
+    /// The membership and epoch records the service holds, in chain order: what `getChain` returns
+    /// (protocol 4.3), so a test can verify the chain a device would fetch after an install.
+    pub fn chain_records(&self) -> Option<ChainRecords> {
+        let state = self.state.lock().unwrap();
+        let vault = state.vault.as_ref()?;
+        Some((vault.memberships.clone(), vault.epochs.clone()))
     }
 
     pub fn head(&self) -> Option<u64> {
