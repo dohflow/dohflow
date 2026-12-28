@@ -7,6 +7,79 @@ use importer_core::{ParsedAccount, ParsedBalance, ParsedBatch, ParsedRecord, Par
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+#[test]
+fn producer_finish_requires_the_exact_revision_and_binds_the_complete_input() {
+    let (_dir, worker) = worker();
+    let batch = connector(&worker).0;
+    let update = super::workflow_update(batch);
+    worker.dispatch(super::meta(), update.clone()).unwrap();
+    let old = worker.import_revision(batch.as_uuid()).unwrap();
+    worker
+        .record_connector_run(batch.as_uuid(), "simplefin", "1", 1)
+        .unwrap();
+    let before = import_image(&worker);
+    let finish = super::meta();
+    assert!(matches!(
+        worker.finish_import(finish.clone(), update.clone(), old),
+        Err(DbError::PrivateImportHistory)
+    ));
+    assert_eq!(before, import_image(&worker));
+    let revision = worker.import_revision(batch.as_uuid()).unwrap();
+    worker
+        .finish_import(finish.clone(), update.clone(), revision)
+        .unwrap();
+    assert_eq!(count(&worker,"SELECT count(*) FROM private_imports WHERE phase='finished' AND record_count=1 AND run_count=1 AND length(input_digest)=32 AND qualifying_member_id IS NULL"),1);
+    assert!(matches!(
+        worker.finish_import(finish, update.clone(), revision),
+        Ok(crate::Outcome::Replayed { .. })
+    ));
+    assert!(matches!(
+        worker.record_connector_run(batch.as_uuid(), "simplefin", "1", 1),
+        Err(DbError::PrivateImportClosed)
+    ));
+    worker.dispatch(super::meta(), update).unwrap();
+}
+
+#[test]
+fn finish_refuses_changed_input_and_rolls_back_the_status_and_memo() {
+    for sql in ["UPDATE source_records SET normalized_json='changed'", "UPDATE source_batches SET source_name='changed'", "CREATE TEMP TRIGGER stop_finish BEFORE UPDATE OF phase ON private_imports BEGIN SELECT RAISE(ABORT,'finish fault'); END;"] {
+        let (_dir, worker) = worker();
+        let batch = connector(&worker).0;
+        let revision = worker.import_revision(batch.as_uuid()).unwrap();
+        worker.lock().conn.execute_batch(sql).unwrap();
+        let before=import_image(&worker);
+        let err=worker.finish_import(super::meta(),super::workflow_update(batch),revision).unwrap_err();
+        if sql.starts_with("CREATE") {assert!(err.to_string().contains("finish fault"));} else {assert!(matches!(err,DbError::PrivateImportHistory));}
+        assert_eq!(before,import_image(&worker));
+        assert_eq!(count(&worker,"SELECT count(*) FROM source_batches WHERE status='parsing'"),1);
+    }
+}
+
+#[test]
+fn staged_commit_refuses_a_changed_plan_input_before_qualification() {
+    let (_dir, worker) = worker();
+    let target = account(&worker, "Checking").as_uuid();
+    let (batch, prior, _) = stage(&worker, "csv", Some(FINGERPRINT), None, Some("prior"), "{}");
+    let ids = worker
+        .stage_parsed_batch(batch.as_uuid(), &parsed("csv", prior.as_uuid()), target)
+        .unwrap();
+    worker
+        .lock()
+        .conn
+        .execute_batch("UPDATE staged_transactions SET amount_minor=amount_minor+1")
+        .unwrap();
+    let before = import_image(&worker);
+    assert!(matches!(
+        worker.commit_staged(
+            super::meta(),
+            core_ledger::StagedTransactionId::from_uuid(ids[0]),
+            true
+        ),
+        Err(DbError::PrivateImportHistory)
+    ));
+    assert_eq!(before, import_image(&worker));
+}
+
 fn connector(worker: &DbWorker) -> (core_ledger::SourceBatchId, core_ledger::SourceRecordId) {
     let (batch, prior, _) = stage(
         worker,

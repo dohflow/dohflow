@@ -225,6 +225,72 @@ fn private_import_reopened_raise_preserves_the_previous_upload_generation() {
 }
 
 #[test]
+fn private_import_answers_depend_on_the_transition_not_a_second_pending_upload() {
+    for answer in [RestoreAnswer::Restore, RestoreAnswer::Dismiss] {
+        let (_dir, kernel, account, first, question) = voided_and_uploaded_again(&TWO_ROWS);
+        let second = ingest(&kernel, &TWO_ROWS, "a", account).unwrap();
+        let a = first.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+        let b = second.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+        let issued = meta();
+        assert!(
+            kernel
+                .answer_restore_question(issued.clone(), question.question_id, 1, answer)
+                .unwrap()
+                .won
+        );
+        let conn = kernel.worker.read_connection().unwrap();
+        let image = |batch| -> serde_json::Value {
+            let data:Vec<u8>=conn.query_row("SELECT m.pre_effect_image FROM private_import_members m JOIN operation_log l ON m.member_id=l.command_id JOIN private_imports p USING(batch_id) WHERE m.batch_id=?1 AND m.kind='command' AND l.operation_type='raise_restore_question' AND p.phase='finished' AND p.run_count=1 AND p.record_count=2 AND p.qualifying_member_id IS NULL",[batch],|r|r.get(0)).unwrap();
+            serde_json::from_slice(&data).unwrap()
+        };
+        let opened = image(a);
+        let unchanged = image(b);
+        assert_eq!(opened["effect"], "raised");
+        assert!(opened["before"].is_null());
+        assert_eq!(opened["after"]["status"], "pending");
+        assert_eq!(unchanged["effect"], "pending");
+        assert_eq!(unchanged["before"], opened["after"]);
+        assert_eq!(unchanged["after"], opened["after"]);
+        let mut stmt=conn.prepare("SELECT batch_id FROM private_import_members WHERE originating_command_id=?1 AND question_generation=1 AND batch_id IN (?2,?3)").unwrap();
+        let owners: Vec<Uuid> = stmt
+            .query_map([issued.command_id, a, b], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(owners, vec![a]);
+    }
+}
+
+#[test]
+fn private_import_suppressed_raise_does_not_acquire_the_claimed_generation() {
+    let (_dir, kernel, account, first, question) = voided_and_uploaded_again(&TWO_ROWS);
+    let batch = first.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    let candidate = kernel
+        .worker
+        .restore_claim_candidates(batch)
+        .unwrap()
+        .remove(0);
+    kernel
+        .worker
+        .dispatch(
+            meta(),
+            WriteCommand::ClaimImportAnyway {
+                question_id: question.question_id,
+                generation: 1,
+                source_record_id: candidate.source_record_id,
+            },
+        )
+        .unwrap();
+    let again = ingest(&kernel, &TWO_ROWS, "a", account).unwrap();
+    let new_batch = again.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    let data:Vec<u8>=kernel.worker.read_connection().unwrap().query_row("SELECT m.pre_effect_image FROM private_import_members m JOIN operation_log l ON m.member_id=l.command_id WHERE m.kind='command' AND m.batch_id=?1 AND l.operation_type='raise_restore_question' AND m.question_generation IS NULL",[new_batch],|r|r.get(0)).unwrap();
+    let image: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(image["effect"], "suppressed");
+    assert_eq!(image["before"]["outcome"], "import_anyway");
+    assert_eq!(image["before"], image["after"]);
+}
+
+#[test]
 fn a_voided_file_uploaded_again_is_held_and_a_restore_brings_the_rows_back() {
     let (_dir, kernel, account, again, question) = voided_and_uploaded_again(&THREE_ROWS);
     assert_eq!(again.status, "restore_question");
