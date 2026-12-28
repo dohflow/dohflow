@@ -10,7 +10,7 @@ specified content, kept apart on purpose:
 - **Part C** specifies the cryptographic framing, the canonical encodings and the
   Sync wire formats behind them. It is **not implemented** either.
 - **Part D** specifies the device-local record that keeps an unshared import on
-  its device. It is **not implemented**.
+  its device. Local recording is implemented; the full sharing policy is not.
 
 # Part A — Local vault and backup (shipped)
 
@@ -26,7 +26,7 @@ and its real-SQLCipher test are the exhaustive table and field inventory; this
 document defines the meaning and compatibility of those bytes.
 
 <!-- vault-format: spec-version=57 -->
-<!-- vault-format: schema-version=81 -->
+<!-- vault-format: schema-version=82 -->
 <!-- vault-format: envelope-version=1 -->
 <!-- vault-format: backup-write-version=2 -->
 <!-- vault-format: backup-read-versions=1,2 -->
@@ -297,6 +297,7 @@ synthetic no-app recovery test before any such public claim.
   receiver-check rule set to `engine_version`, and adds the typed failure
   `AuthenticatedEnvelopeInvalid` to C.11. No wire layout or vector changes.
 - `spec-version = 68` (personal-cfo-elciw, spec only; provisional: it settles at merge, in merge order with 55 to 67) records owner Decisions 77 and 78. Part D.2 specifies the stored Sync setting and its lifecycle rules (upgrade, turning on, an interrupted enable, refusal and failure, restore or device change, and carry), B.2 excludes the setting from the portable export and the Sync genesis, and Part E adds the local rule that Sync evidence is saved on the device before it is judged, with Part C unchanged. Nothing is implemented. No schema, wire layout, vector, write-set rule or `engine_version` change.
+- `spec-version = 67` (personal-cfo-elciw, schema version 82; provisional: it settles at merge, in merge order with 55 to 66) adds migration 82, the six device-local class-3 relations of Part D.3 (B.2). They start empty on every vault. Original issuers record local import membership and outcomes; no existing row moves and recording does not enable publication. No wire layout, write-set rule, vector or `engine_version` change.
 - `spec-version = 66` (personal-cfo-elciw, spec only; provisional: it settles at merge, in merge order with 55 to 65; schema version 82, provisional, for the device-local tables the build adds) adds Part D (private import history: terms, the Sync lifecycle mode contract, the migration 82 schema and recording contract, and retirement), records owner Decision 74 beside Decision 64 in C.9 "Publication and immutability", and qualifies C.9's staging bounds: they refuse a write while Sync is enabled, and while it is off the batch is accepted, marked and named at enable or re-enable. The part cap, canonical split, whole-batch delivery and receiver checks are unchanged. Nothing is implemented; the build updates the version pins and fixtures. No wire layout, format, vector, write-set rule, `engine_version` or current schema change.
 - `spec-version = 65` (personal-cfo-elciw, no schema change; provisional: it settles at merge, in merge order with 55 to 64) records owner Decision 64 in C.9 "Publication and immutability": an imported batch is disclosed to other devices only once a finished import has its first durable local record-referencing commit or claim (a transaction added, or a match to an existing transaction confirmed); preview, parsing or an unfinished import shares nothing. The C.9 member-denial-of-service note now names the same point. Progress of later unrelated edits past an import that never qualifies is still to be designed. No wire layout, format, vector, write-set rule, `engine_version` or schema change.
 - `spec-version = 64` (personal-cfo-elciw, schema version 81; provisional: it settles at merge, in merge order with 55 to 63, and `spec-version = 58` names schema version 81 provisionally too, so whichever merges second renumbers) adds the device-local class-3 table `sync_epoch_map` (B.2), the durable home of the per-position record map of C.6 freshness rule 5 after the genesis row. The table starts empty on every vault and no existing row moves. No host calls the code that reads or extends it yet. No wire layout, write-set rule, vector or `engine_version` change, and no change to any check or rollback claim of C.6.
@@ -760,6 +761,12 @@ therefore requires reviewing this inventory.
 | `sync_saved_snapshot` | 3 | exclude | exclude | Device-local state: the sealed snapshot saved beside the register for an exact-byte retransmission, with the hashes of what it was sealed from. |
 | `sync_genesis` | 3 | exclude | exclude | Device-local state: the genesis records this device minted at sync-enable, persisted before any key is installed from them, how far enabling got (`Persisted`, `Installed`, `Published`, or a terminal `VaultKnown` or `GenesisResumeLost`), the `operation_log` high-water mark of the export, and, once the genesis is `Published`, the id of the genesis snapshot and the SHA-256 of the container this device sent for it (`genesis_snapshot_id`, `genesis_container_sha256`; both or neither, NULL for a genesis recorded by an earlier build). The records never change. |
 | `sync_epoch_map` | 3 | exclude | exclude | Device-local state: the per-position epoch record map of C.6 freshness rule 5 after its first row, which for the founding device is its `sync_genesis` row at position 0. One row per later accepted epoch record, keyed by its place in the chain (`ordinal`), with the log position of its boundary (`position_be`, unsigned 64-bit big-endian, not authenticated; positions never decrease and may repeat) and the membership record it brought (NULL for a forced rotation). Sealed key sets only, never a plaintext key. Rows are only added, and are committed durably before the witness is raised. The down migration refuses a row. |
+| `private_imports` | 3 | exclude | exclude | Device-local: one row per local import batch, with its input phase and binding, first qualification and oversize marks (Part D.3). |
+| `private_import_members` | 3 | exclude | exclude | Device-local: the typed inventory of an import batch, ids and digests only (Part D.3). |
+| `private_import_discards` | 3 | exclude | exclude | Device-local: the immutable retirement of a never-shared preview (Part D.4). |
+| `sync_publication_units` | 3 | exclude | exclude | Device-local: publication intent recorded before a first external effect (Part D.3). |
+| `sync_publication_members` | 3 | exclude | exclude | Device-local: the ordered members of a publication unit (Part D.3). |
+| `private_import_epoch` | 3 | exclude | exclude | Device-local singleton: the log boundary and vault lineage from which private-import facts are complete (Part D.3). |
 | `sync_notices` | 3 | exclude | exclude | Device-local notices that Sync discarded something the user was in the middle of. The only kind is `import_discarded`: a received batch replaced the rows of an import still being reviewed on this device, and the staged import for that batch (`staged_transactions`, whose flag columns go with it, `staged_balances` and `staged_accounts`) was removed in the same transaction (C.9), so the user must run the import again. `source_name` is the file name the user chose, so the notice can name it; it is shown to the user and never logged. |
 | `sync_artifacts` | 3 | exclude | exclude | Device-local mapping from a class-1b artifact's service address in an epoch (`sync_artifact_id_e`) to the local identity that carries it, with the `ciphertext_sha256` this device verified when it published the artifact or fetched it (the only hash a producer binds; a cache for the no-refetch rule that never decides a verdict, C.9) and, for a producer, whether a durable receipt matched, the `transport_plaintext_sha256` of the complete transport plaintext at the address and the `logical_metadata` bytes that plaintext carried (written by a producer at its first seal and before the put, and by a receiver at materialization from the plaintext it opened; C.9 "Fixed plaintext"). `origin` (`produced` or `received`, NOT NULL, default `received`) says who sealed it: only a `produced` row is ever re-sealed from, and descriptor presence says nothing about it; a `produced` row always carries the pair. A row's `ciphertext_sha256`, `transport_plaintext_sha256` and `logical_metadata` change only together: a mapping written for an address whose row binds a different hash is a different object there (C.9's squat), so the row takes the new hash with the new object's pair, becomes `received` and loses its receipt, and a row never pairs one object's hash with another object's descriptor. A row from before the receiver stored the pair has both NULL and falls back to a fetch at a cutover (development and test vaults only). For an attachment received from a peer, the `staged_*` columns hold the receiver-local crypto fields from materialization until the attach command's `apply` creates the class-1 `attachments` row from them; the same transaction sets them to `NULL`. On a vault with a base image the fields move into a retained `attachment_staging` row (`create_applied = 1`) that the base advance clears (spec-version 57); on a vault without one the `attachments` row is the only long-lived copy of the key material. While staged, a key rotation re-wraps and re-addresses them like an `attachments` row. A backup carries the database and every blob as they are, so a restore returns a staged row together with its blob; a staged row whose blob is missing is a cache miss, and the artifact is fetched again from the retained closure. The portable export and every Sync snapshot exclude the table. Their presence is tied to `kind` = attachment, all present or all absent. |
 | `attachment_staging` | 3 | exclude | exclude | Device-local: the origin's receiver-local crypto fields (`storage_id`, `wrapped_content_key`, `content_key_nonce`, `content_nonce`, `content_alg`), the size and media type of an attachment its attach command creates, keyed by `attachment_id`, with `create_applied`. A peer's attachment stages the same fields in `sync_artifacts`. On a vault with a base image a row is retained after the Create applies, pinning the blob and keeping the wrapped key, until the base image passes the Create; a rotation re-wraps and re-addresses it. |
@@ -2582,8 +2589,8 @@ conflict, a discrepancy alone, a failed or a skipped attempt does not. An import
 shared only when it is also finished. A discarded import that was never shared stays
 discarded through catch-up, with a local discard record. Re-uploading a previously voided file
 without importing it does not share the restore question; shared questions that already exist are
-unaffected. Part D gives the terms and the local contract; none of it is implemented, and none of it
-changes the wire.
+unaffected. Part D gives the terms and the local contract. Recording local import history
+does not itself enforce publication eligibility or change the wire.
 
 A batch that is finished, qualified and admitted to Sync (Part D.2) is then
 published as all its parts, with a durable receipt for each before the envelope that references it is
@@ -3421,14 +3428,19 @@ the canonical manifest whose bytes the export vectors seal.
 <!-- sync-vector: export_manifest_json=7b226170705f76657273696f6e223a22646f68666c6f772d302e332e30222c22617274696661637473223a5b5d2c22666f726d6174223a22646f68666c6f772d706f727461626c652d6578706f7274222c22666f726d61745f76657273696f6e223a2231222c22696e76656e746f72795f76657273696f6e223a2231222c226f626a6563745f636f756e74223a2232222c226f626a65637473223a5b7b226368756e6b223a2230222c22636970686572746578745f6c656e677468223a223435222c22636970686572746578745f736861323536223a2261366133396434316139656666333262653639626365376563373865376564666332376433383761396130376262366663653336666131356238646133316136222c22696e646578223a2231222c2270617468223a22646174612f6163636f756e74732e6a736f6e6c227d5d2c22736368656d615f76657273696f6e223a223535222c227461626c6573223a5b7b22636c617373223a2231222c22636f6c756d6e73223a5b7b226b696e64223a2274657874222c226e616d65223a226964227d2c7b226b696e64223a2274657874222c226e616d65223a226e616d65227d5d2c226e616d65223a226163636f756e7473222c22726f775f636f756e74223a2231222c22736861323536223a2266383134323961336333383632666137653463646361656439323462666339303439303931633466666566376537626230636364383439363065353233356562227d5d7d -->
 <!-- sync-vector: export_manifest_ciphertext=ff7c9d0f8f9d38240cc360284be24fb83451202bbb6d0980af71e19cea06f1a518130d91aee2c3aa3546cf7a3f5e73f99ac01d83d59749450e1c8987e4619b790695149664649d88470b509912a26c6856d733c0a1a4376f2c0e0c19cde5274ddd21fa985a419210256dd739b4ae6baf14ad0d4438876baefa46439eb38b9f1e7d62bc3c7b3f813076b69151cd5520359c929660e13385896ea03532ed126d5cf9f5eb2da291f52bf8575653033fe8237a9605e1224969cab2808d280b05f90e881e909843a5fb4e03a3b8d3ff496af8c0937eec8563b2fed4f0bf3bb789b6221f743a111b0fa9fd7dc69cde6a2dd0ce63c0a69fa3dcad09f37e980d4e0e340aed9bcd9c1399b3d72e9b475661f7e3a836c7f768e32fece07186c55932876b7823c30d096369262cfa73347d0f42d6af0439553ce5483b4adac8ef0f6e6f6a2f68e8b56a89d3c49cf0ba26d267f6977ff2c567f84aa90f272d3ba412f7812ffa444b1a899a7d8f2fb63f0a2d73520a8cc45f4be1f8efc1c22eaf8e4e5e592f0fe1b5aebba7898c39cf729725b8ae63eff7f217908339c27f96d79876868d52121a04ba3d993b3cec88c695d628d709a684a7a038717907f95b9957193965b718ab72c30878b925118eecde79f33f13c94eb0949d63903e55db9e4099eb39fa1247ecf8e169f4a577c71208a619bc2b96895b0d0fbd2b1eb9fd4f393bde7e597e4fe4edba70eb99be4ce97ed90501c7e269782d65c9def1727dc69c592925437acad2d54a12f818a6f133b33911c3262fc3c7de671ba611 -->
 
-# Part D — Private import history (specified, not implemented)
+# Part D — Private import history (local recording implemented)
 
-Nothing in this part is implemented: no build has migration 82, records these
-facts or retires a preview. It is the contract for keeping an import on the device
-that made it until it qualifies to be shared (C.9 "Publication and
-immutability", owner Decisions 64 and 74), and for discarding one that never did.
-It adds no wire layout, command, payload, write-set rule or `engine_version`
-change.
+Migration 82 creates the D.3 tables. The database worker binds the local epoch
+and records original local commands, direct inputs, their ownership and outcomes,
+and the first qualification. An explicit producer finish checks the revision and
+binds the input inventory; a workflow status change alone does not finish it.
+The D.5 outbox sender holds are in place. Preview retirement and the D.2
+lifecycle mode are not.
+
+This part is the contract for keeping an import on the device that made it until
+it qualifies to be shared (C.9 "Publication and immutability", owner Decisions 64
+and 74), and for discarding one that never did. It adds no wire layout, command,
+payload, write-set rule or `engine_version` change.
 
 ## D.1 Terms
 
@@ -3584,6 +3596,19 @@ fixed.
 | `sync_publication_units` / `unit_id` and `sync_publication_members` / `unit_id`, `ordinal` | Durable local intent recorded before the first external effect: the kind (log, genesis, snapshot, cutover, artifact repair), vault and device, epoch, verified base and head, engine and schema, capture binding, state; the ordered command identities, tags, exact container references and bindings, and the frozen set of batches, parts and attachments, with the saved snapshot's identity where it applies. It links the existing sealed outbox, mapping, receipt and saved-file storage and duplicates no secret. At most one log unit is outstanding per vault. Prepared and unsent, `Approved`, `Bound` and settled are distinct states. Approval and membership are bound atomically; evidence is recorded per member, and the history of exposure is kept after the active unit is retired. No ownership is ambiguous or dangling. |
 | `private_import_epoch` / singleton | The migration's local log boundary and the vault lineage, set on the first bound vault use before any new import write, also on new and installed vaults. A rebuild keeps the original lineage; it is not compared with a later, renumbered sequence. |
 
+**Closed values.** A member written without a command names its writer:
+`record_parser_run`, `record_connector_run`, `stage_parsed_batch` or
+`stage_sync_batch`. A command member, and no other kind, carries a result:
+`applied` (it decides no match), `new_transaction`, `merged`, `claim`, `conflict`
+(the identity exists with other fields), `voided` (the identity's transaction is
+voided), `already_present` (the transaction exists and no identity decided it) or
+`stale` (a claim that did not win). Only `new_transaction`, `merged` and `claim`
+qualify. A publication member belongs by foreign key to a unit of its vault,
+whose key epoch is at least 1; its tag is 32 bytes. An artifact member carries the
+16-byte `logical_id` and, once sealed, the 32-byte `artifact_address`. The unit's
+key epoch and this address form the primary key (`key_epoch`, `sync_artifact_id`)
+of its `sync_artifacts` receipt row.
+
 **Recording.** Every writer of import data records each member in the transaction
 of its effect, also while Sync is off or unarmed: file, routed, connector and job
 imports, resumed held rows, manual, forced and automatic paths, direct record and
@@ -3697,7 +3722,11 @@ repeated catch-up keeps both distinctions.
 Recording and retirement alone do not make Sync safe. Until the publication rules
 of C.9 are enforced by every publisher and rebuild path, the dormant Sync
 boundaries fail closed for affected work: today's sender must not treat a private
-fact as ordinary work. Unarmed local use stays available.
+fact as ordinary work. Unarmed local use stays available. The outbox sender
+holds the whole outbox before publication, retry, rebase probe or confirmation if any
+command can carry import work, including restore, connector balance and merchant
+effects. It cannot yet distinguish independent uses of those commands safely.
+Neither a finished input nor missing local history grants permission to send.
 
 # Part E — Local admission of Sync evidence (specified, not implemented)
 

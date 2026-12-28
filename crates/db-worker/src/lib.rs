@@ -88,6 +88,7 @@ mod merchant_identity;
 mod merchant_memory;
 mod migrations;
 mod money_inbox;
+mod private_import;
 mod projection;
 pub mod rebase;
 mod recurring_debt;
@@ -1813,6 +1814,18 @@ pub enum DbError {
     /// provenance links name the batch, so discarding it would leave them dangling.
     #[error("a batch with committed rows cannot be discarded")]
     BatchHasCommittedRows,
+    /// Evidence needed for a local import write is missing or inconsistent (D.3).
+    #[error("private import history needs recovery")]
+    PrivateImportHistory,
+    /// The local writer supplied an unsupported input kind or omitted its outcome.
+    #[error("private import bookkeeping failed")]
+    PrivateImportInvariant,
+    /// A finished or failed import cannot acquire more inputs.
+    #[error("private import input is closed")]
+    PrivateImportClosed,
+    /// A retired local incarnation cannot acquire any more members.
+    #[error("private import has been retired")]
+    PrivateImportRetired,
     /// The worker is not in a state that accepts writes.
     #[error("worker unavailable for writes: {0:?}")]
     WorkerUnavailable(WorkerState),
@@ -1969,6 +1982,9 @@ impl Fault {
 }
 
 struct Inner {
+    /// One-shot interleave for this worker, invoked only after staging releases the lock.
+    #[cfg(test)]
+    after_sync_staging: Option<fn(&DbWorker, Uuid)>,
     conn: Connection,
     state: WorkerState,
     /// Monotonic hybrid-logical-clock counter (sync-readiness, §9.1.2).
@@ -2012,6 +2028,14 @@ enum OpenMode {
     Scratch,
     /// A replica being born from a snapshot: its rows are installed, so nothing is seeded.
     Replica,
+}
+
+/// Where the rows of a parsed file land.
+pub enum FileImportTarget<'a> {
+    /// Every row goes to one account.
+    Single(Uuid),
+    /// Unmapped source labels are counted and left unstaged.
+    Routed(&'a std::collections::BTreeMap<String, Uuid>),
 }
 
 /// The database worker. Cheap to share across threads behind an `Arc`.
@@ -2306,12 +2330,17 @@ impl DbWorker {
         } else {
             create_vault_rows_if_new(&mut conn)?;
         }
+        if mode != OpenMode::Scratch {
+            private_import::bind_epoch(&conn)?;
+        }
         // The write-set capture (vault-format.md C.1.5): temp triggers on the writer
         // connection, installed after the migrations and the seed writes so neither is captured.
         write_set::install(&conn)?;
         let last_hlc = current_max_hlc(&conn)?;
         let worker = Self {
             inner: Mutex::new(Inner {
+                #[cfg(test)]
+                after_sync_staging: None,
                 conn,
                 state: WorkerState::Healthy,
                 last_hlc,
@@ -2828,6 +2857,38 @@ impl DbWorker {
         &self,
         cause: Option<&CommandMeta>,
     ) -> Result<u32, DbError> {
+        self.run_merchant_memory(cause, None)
+    }
+
+    /// Apply the merchant work of this exact producer, not every operation
+    /// sharing a correlation or reusing its seed.
+    ///
+    /// # Errors
+    /// Refuses changed ownership or a dispatch failure.
+    pub fn apply_import_merchant_memory(
+        &self,
+        cause: &CommandMeta,
+        batch: Uuid,
+    ) -> Result<u32, DbError> {
+        self.run_merchant_memory(Some(cause), Some(batch))
+    }
+
+    fn run_merchant_memory(
+        &self,
+        cause: Option<&CommandMeta>,
+        batch: Option<Uuid>,
+    ) -> Result<u32, DbError> {
+        let dispatch = |meta, cmd, revision| {
+            self.dispatch_with_effect(
+                meta,
+                cmd,
+                Fault::None,
+                batch
+                    .zip(revision)
+                    .map(|(id, rev)| LocalEffect::Merchant(id, rev)),
+            )
+        };
+        let mut revision = batch.map(|id| self.import_revision(id)).transpose()?;
         let meta = || {
             let mut meta = connectors::local_meta(ActorType::User, "user");
             if let Some(cause) = cause {
@@ -2842,12 +2903,16 @@ impl DbWorker {
             .plan_merchant_anchors()?
             .chunks(apply::merchant_cmds::MAX_MERCHANT_COMMAND_ENTRIES)
         {
-            self.dispatch(
+            dispatch(
                 meta(),
                 WriteCommand::MintMerchantAnchors {
                     anchors: chunk.to_vec(),
                 },
+                revision,
             )?;
+            if let Some(r) = &mut revision {
+                *r += 1;
+            }
         }
         let mut applied = 0u32;
         for chunk in self
@@ -2856,12 +2921,16 @@ impl DbWorker {
         {
             let meta = meta();
             let assigned_at = apply::issued_at_text(&meta);
-            self.dispatch(
+            dispatch(
                 meta,
                 WriteCommand::ApplyMerchantMemory {
                     assignments: chunk.to_vec(),
                 },
+                revision,
             )?;
+            if let Some(r) = &mut revision {
+                *r += 1;
+            }
             // What the command wrote, not what it was asked to: it skips a transaction that was
             // voided or categorized between the plan and the apply.
             let written: i64 = self.read_connection()?.query_row(
@@ -4330,9 +4399,13 @@ impl DbWorker {
         report: &ParserRunReport,
     ) -> Result<(), DbError> {
         let now = Utc::now().to_rfc3339();
-        let guard = self.lock();
-        ingestion::record_parser_run(
-            &guard.conn,
+        let mut guard = self.lock();
+        if guard.state != WorkerState::Healthy {
+            return Err(DbError::WorkerUnavailable(guard.state));
+        }
+        let tx = guard.conn.transaction()?;
+        let run_id = ingestion::record_parser_run(
+            &tx,
             &ingestion::NewParserRun {
                 source_batch_id: batch_id,
                 parser_name: report.plugin_id,
@@ -4344,6 +4417,9 @@ impl DbWorker {
                 finished_at: Some(&now),
             },
         )?;
+        let input = private_import::DirectInput::begin(&tx, batch_id, "record_parser_run")?;
+        input.child("parser_run", batch_id, run_id)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -4358,8 +4434,13 @@ impl DbWorker {
         batch: &ParsedBatch,
         target_account: Uuid,
     ) -> Result<Vec<Uuid>, DbError> {
-        self.stage_file_batch(batch_id, batch, |_| Some(target_account))
-            .map(|(staged, _)| staged)
+        self.stage_file_batch(
+            batch_id,
+            batch,
+            &FileImportTarget::Single(target_account),
+            None,
+        )
+        .map(|(staged, _)| staged)
     }
 
     /// Bulk-stage a parsed file whose rows span several accounts
@@ -4381,24 +4462,38 @@ impl DbWorker {
         batch: &ParsedBatch,
         account_map: &std::collections::BTreeMap<String, Uuid>,
     ) -> Result<(Vec<Uuid>, usize), DbError> {
-        self.stage_file_batch(batch_id, batch, |label| {
-            label.and_then(|key| account_map.get(key)).copied()
-        })
+        self.stage_file_batch(
+            batch_id,
+            batch,
+            &FileImportTarget::Routed(account_map),
+            None,
+        )
     }
 
-    /// The file-import staging both entry points share: `route` resolves a
-    /// source account label to the real account a row is proposed against,
-    /// or `None` to leave the row unstaged (counted in the returned total).
-    fn stage_file_batch(
+    /// Stage the file, counting unmapped rows. For a held upload, dispatch
+    /// Raise after staging commits, bound to this exact batch and member tail.
+    ///
+    /// # Errors
+    /// Staging or dispatch errors, including a changed upload at dispatch.
+    pub fn stage_file_batch(
         &self,
         batch_id: Uuid,
         batch: &ParsedBatch,
-        route: impl Fn(Option<&str>) -> Option<Uuid>,
+        target: &FileImportTarget<'_>,
+        raise: Option<(CommandMeta, String)>,
     ) -> Result<(Vec<Uuid>, usize), DbError> {
-        let guard = self.lock();
-        let tx = guard.conn.unchecked_transaction()?;
+        let route = |label: Option<&str>| match target {
+            FileImportTarget::Single(account) => Some(*account),
+            FileImportTarget::Routed(map) => label.and_then(|key| map.get(key)).copied(),
+        };
+        let mut guard = self.lock();
+        if guard.state != WorkerState::Healthy {
+            return Err(DbError::WorkerUnavailable(guard.state));
+        }
+        let tx = guard.conn.transaction()?;
+        let input = private_import::DirectInput::begin(&tx, batch_id, "stage_parsed_batch")?;
         for acct in &batch.accounts {
-            ingestion::stage_account(
+            let id = ingestion::stage_account(
                 &tx,
                 &ingestion::NewStagedAccount {
                     source_batch_id: batch_id,
@@ -4408,6 +4503,7 @@ impl DbWorker {
                     matched_account_id: route(acct.external_id.as_deref()),
                 },
             )?;
+            input.child("staged_account", batch_id, id)?;
         }
         let mut staged = Vec::new();
         let mut not_routed = 0_usize;
@@ -4428,9 +4524,10 @@ impl DbWorker {
             // insert_source_record dedupes on (batch, source_hash) and returns
             // the EFFECTIVE id — staged rows must reference that, never a
             // freshly-minted id that was not inserted.
+            let requested = Uuid::now_v7();
             let record_id = ingestion::insert_source_record(
                 &tx,
-                Uuid::now_v7(),
+                requested,
                 &ingestion::NewSourceRecord {
                     source_batch_id: batch_id,
                     external_id: rec.external_id.as_deref(),
@@ -4440,6 +4537,7 @@ impl DbWorker {
                 },
                 &Utc::now().to_rfc3339(),
             )?;
+            input.record(requested, record_id)?;
             if let (Some(txn), Some(Some(account))) = (&rec.transaction, txn_account) {
                 let posted = txn.posted_date.to_string();
                 let transaction_date = txn.transaction_date.map(|d| d.to_string());
@@ -4460,11 +4558,12 @@ impl DbWorker {
                         row_ordinal: ordinal,
                     },
                 )?;
+                input.child("staged_transaction", record_id, id)?;
                 staged.push(id);
             }
             if let (Some(bal), Some(Some(account))) = (&rec.balance, bal_account) {
                 let observed = bal.observed_at.to_string();
-                ingestion::stage_balance(
+                let id = ingestion::stage_balance(
                     &tx,
                     &ingestion::NewStagedBalance {
                         source_record_id: record_id,
@@ -4474,9 +4573,31 @@ impl DbWorker {
                         currency: bal.amount.currency().code(),
                     },
                 )?;
+                input.child("staged_balance", record_id, id)?;
             }
         }
+        let held = if let Some((meta, fingerprint)) = raise {
+            let cursor = input.cursor()?.ok_or(DbError::PrivateImportHistory)?;
+            Some((meta, fingerprint, cursor))
+        } else {
+            None
+        };
         tx.commit()?;
+        #[cfg(test)]
+        let interleave = guard.after_sync_staging.take();
+        drop(guard);
+        if let Some((meta, file_fingerprint, cursor)) = held {
+            #[cfg(test)]
+            if let Some(append) = interleave {
+                append(self, batch_id);
+            }
+            self.dispatch_with_effect(
+                meta,
+                WriteCommand::RaiseRestoreQuestion { file_fingerprint },
+                Fault::None,
+                Some(LocalEffect::Raise(batch_id, cursor)),
+            )?;
+        }
         Ok((staged, not_routed))
     }
 
@@ -4497,15 +4618,19 @@ impl DbWorker {
         batch: &ParsedBatch,
         account_map: &std::collections::BTreeMap<String, Uuid>,
     ) -> Result<(Vec<connectors::StagedSyncTxn>, usize), DbError> {
-        let guard = self.lock();
-        let tx = guard.conn.unchecked_transaction()?;
+        let mut guard = self.lock();
+        if guard.state != WorkerState::Healthy {
+            return Err(DbError::WorkerUnavailable(guard.state));
+        }
+        let tx = guard.conn.transaction()?;
+        let input = private_import::DirectInput::begin(&tx, batch_id, "stage_sync_batch")?;
         for acct in &batch.accounts {
             let mapped = acct
                 .external_id
                 .as_deref()
                 .and_then(|key| account_map.get(key))
                 .copied();
-            ingestion::stage_account(
+            let id = ingestion::stage_account(
                 &tx,
                 &ingestion::NewStagedAccount {
                     source_batch_id: batch_id,
@@ -4515,11 +4640,12 @@ impl DbWorker {
                     matched_account_id: mapped,
                 },
             )?;
+            input.child("staged_account", batch_id, id)?;
         }
         let mut staged = Vec::new();
         let mut skipped_unmapped = 0_usize;
         let mut ordinal = ingestion::last_row_ordinal(&tx, batch_id)?;
-        let mut promotions: Vec<(Uuid, Uuid, NaiveDate, Money, CommandMeta)> = Vec::new();
+        let mut promotions = Vec::new();
         for rec in &batch.records {
             // Resolve the record's account up front: a record with no mapped
             // account cannot be staged (the commit path requires one).
@@ -4540,9 +4666,10 @@ impl DbWorker {
                 continue;
             }
 
+            let requested = Uuid::now_v7();
             let record_id = ingestion::insert_source_record(
                 &tx,
-                Uuid::now_v7(),
+                requested,
                 &ingestion::NewSourceRecord {
                     source_batch_id: batch_id,
                     external_id: rec.external_id.as_deref(),
@@ -4552,6 +4679,7 @@ impl DbWorker {
                 },
                 &Utc::now().to_rfc3339(),
             )?;
+            input.record(requested, record_id)?;
             if let (Some(txn), Some(account)) = (&rec.transaction, txn_account) {
                 let posted = txn.posted_date.to_string();
                 let transaction_date = txn.transaction_date.map(|d| d.to_string());
@@ -4572,6 +4700,7 @@ impl DbWorker {
                         row_ordinal: ordinal,
                     },
                 )?;
+                input.child("staged_transaction", record_id, id)?;
                 staged.push(connectors::StagedSyncTxn {
                     staged_id: id,
                     txn_fingerprint: txn.txn_fingerprint.clone(),
@@ -4579,11 +4708,11 @@ impl DbWorker {
                 });
             }
             if let (Some(bal), Some(account)) = (&rec.balance, bal_account) {
-                // Stage, then promote in the SAME transaction (ADR 0027
+                // Stage, then promote in a command transaction (ADR 0027
                 // addendum, personal-cfo-yl53): a mapped account's provider
                 // balance becomes a balance_observation immediately —
-                // last-wins per (account, day), provenance via the source
-                // record, staged row consumed. Provider balances commit
+                // last-wins per (account, day), local provenance via the
+                // consumed staged row. Provider balances commit
                 // regardless of how the batch's transactions later triage.
                 // The provider's epoch collapses to a UTC date upstream; an
                 // evening sync west of UTC lands "tomorrow". A balance cannot
@@ -4606,6 +4735,7 @@ impl DbWorker {
                         currency: bal.amount.currency().code(),
                     },
                 )?;
+                input.child("staged_balance", record_id, staged_bal_id)?;
                 // Currency guard (parity with record_balance_assertion and the
                 // txn commit path): a cross-currency provider balance must not
                 // silently anchor the account. It stays staged, un-promoted.
@@ -4621,36 +4751,52 @@ impl DbWorker {
                 }
                 // The promotion is a COMMAND on the bus (RecordConnectorBalance), which opens its
                 // own transaction, so it runs after this staging transaction commits.
-                promotions.push((staged_bal_id, account, observed, bal.amount, meta));
+                promotions.push((
+                    record_id,
+                    staged_bal_id,
+                    account,
+                    observed,
+                    bal.amount,
+                    meta,
+                ));
             }
         }
+        let mut cursor = if promotions.is_empty() {
+            None
+        } else {
+            input.cursor()?
+        };
         tx.commit()?;
+        #[cfg(test)]
+        let after_staging = guard.after_sync_staging.take();
         drop(guard);
-        // Promote each staged balance, then consume its staged row (class 3). A refused command
-        // (`DbError::Rejected`) leaves the balance staged and un-promoted, the same state as the
-        // currency guard's, and the loop goes on: staging has already committed, so one refusal
-        // must not strand the rest of the batch. Only a promotion that never ran (a refusal, or a
-        // crash between the command and the delete) leaves a staged row behind, and nothing
-        // revisits it: promotions come only from the current batch and `stage_balance` does not
-        // dedupe, so a later sync stages its own rows. Sweeping such rows is a follow-up
-        // (personal-cfo-0g528 reshapes the import family).
-        for (staged_bal_id, account, observed, amount, meta) in promotions {
-            match self.dispatch(
-                meta,
-                WriteCommand::RecordConnectorBalance {
-                    account_id: AccountId::from_uuid(account),
-                    observed_at: observed,
-                    amount,
-                },
-            ) {
-                Ok(_) => {}
-                Err(DbError::Rejected { .. }) => continue,
+        #[cfg(test)]
+        if let Some(interleave) = after_staging {
+            interleave(self, batch_id);
+        }
+        // Each command consumes its own staged row atomically. Count only our
+        // successful appends; never refresh the plan over an intervening writer.
+        for (record, staged, account, observed_at, amount, meta) in promotions {
+            let command = WriteCommand::RecordConnectorBalance {
+                account_id: AccountId::from_uuid(account),
+                observed_at,
+                amount,
+            };
+            let effect = LocalEffect::Promote(private_import::Promotion {
+                batch: batch_id,
+                record,
+                staged,
+                cursor,
+            });
+            match self.dispatch_with_effect(meta, command, Fault::None, Some(effect)) {
+                Ok(Outcome::Applied { .. }) => {
+                    if let Some(position) = &mut cursor {
+                        position.applied();
+                    }
+                }
+                Ok(Outcome::Replayed { .. }) | Err(DbError::Rejected { .. }) => continue,
                 Err(other) => return Err(other),
             }
-            self.lock().conn.execute(
-                "DELETE FROM staged_balances WHERE id = ?1",
-                params![staged_bal_id],
-            )?;
         }
         Ok((staged, skipped_unmapped))
     }
@@ -5497,10 +5643,31 @@ impl DbWorker {
         fault: Fault,
         mark_job: Option<Uuid>,
     ) -> Result<Outcome, DbError> {
+        self.dispatch_with_effect(meta, cmd, fault, mark_job.map(LocalEffect::MarkJob))
+    }
+
+    fn dispatch_with_effect(
+        &self,
+        meta: CommandMeta,
+        cmd: WriteCommand,
+        fault: Fault,
+        effect: Option<LocalEffect>,
+    ) -> Result<Outcome, DbError> {
+        self.dispatch_locked(&mut self.lock(), meta, cmd, fault, effect)
+    }
+
+    // Let a staged planner keep writer exclusion through dispatch and marking.
+    fn dispatch_locked(
+        &self,
+        guard: &mut Inner,
+        meta: CommandMeta,
+        cmd: WriteCommand,
+        fault: Fault,
+        effect: Option<LocalEffect>,
+    ) -> Result<Outcome, DbError> {
         meta.validate()?;
         let node_id = self.node_id;
         let schema_version = self.schema_version;
-        let mut guard = self.lock();
         if guard.state != WorkerState::Healthy {
             return Err(DbError::WorkerUnavailable(guard.state));
         }
@@ -5525,15 +5692,7 @@ impl DbWorker {
         }
 
         let result = catch_unwind(AssertUnwindSafe(|| {
-            apply_command(
-                &mut guard,
-                &meta,
-                &cmd,
-                node_id,
-                schema_version,
-                fault,
-                mark_job,
-            )
+            apply_command(guard, &meta, &cmd, node_id, schema_version, fault, effect)
         }));
 
         match result {
@@ -8367,6 +8526,15 @@ fn read_vault_metadata(conn: &Connection) -> Result<VaultMetadata, DbError> {
     })
 }
 
+enum LocalEffect {
+    Merchant(Uuid, i64),
+    Finish(i64),
+    Staged(Uuid),
+    MarkJob(Uuid),
+    Raise(Uuid, private_import::InputCursor),
+    Promote(private_import::Promotion),
+}
+
 /// Apply one command together with its provenance link, operation-log row, and
 /// idempotency memo — all inside a single transaction (plan §2.6, §9.1.2). A
 /// panic at any point drops the transaction, rolling back the whole set. The
@@ -8378,7 +8546,7 @@ fn apply_command(
     node_id: Uuid,
     schema_version: i64,
     fault: Fault,
-    mark_job: Option<Uuid>,
+    effect: Option<LocalEffect>,
 ) -> Result<Outcome, DbError> {
     // Before anything else: `apply` converts `issued_at` to a calendar instant, and a command
     // from another device may carry any i64 (apply::require_issued_at).
@@ -8420,6 +8588,61 @@ fn apply_command(
     tests::tweak_decoded_command(&mut prepared.command);
     let cmd = &prepared.command;
 
+    let mut import_result = None;
+    let mut upload = None;
+    let dependencies = if step.is_none() {
+        Some(private_import::Dependencies::capture(&tx, &ids, cmd)?)
+    } else {
+        None
+    };
+    let mark_job = match effect {
+        Some(LocalEffect::Merchant(batch, revision)) => {
+            private_import::validate_merchant(&tx, vault_id, batch, revision, meta)?;
+            import_result = Some(private_import::OriginalResult::Merchant(batch));
+            None
+        }
+        Some(LocalEffect::Finish(expected)) => {
+            if step.is_some() || !matches!(cmd, WriteCommand::UpdateBatchState { .. }) {
+                return Err(DbError::PrivateImportInvariant);
+            }
+            import_result = Some(private_import::OriginalResult::Finish(expected));
+            None
+        }
+        Some(LocalEffect::Staged(staged)) => {
+            let (WriteCommand::CommitImportedTransaction {
+                source_record_id, ..
+            }
+            | WriteCommand::ClaimImportAnyway {
+                source_record_id, ..
+            }) = cmd
+            else {
+                return Err(DbError::PrivateImportInvariant);
+            };
+            private_import::check_staged(&tx, vault_id, staged, source_record_id.as_uuid())?;
+            None
+        }
+        Some(LocalEffect::MarkJob(id)) => Some(id),
+        Some(LocalEffect::Raise(batch, cursor)) => {
+            let WriteCommand::RaiseRestoreQuestion { file_fingerprint } = cmd else {
+                return Err(DbError::PrivateImportInvariant);
+            };
+            if step.is_some() {
+                return Err(DbError::PrivateImportInvariant);
+            }
+            cursor.validate_upload(&tx, vault_id, batch, file_fingerprint)?;
+            upload = Some(batch);
+            None
+        }
+        Some(LocalEffect::Promote(promotion)) => {
+            if step.is_some() || !matches!(cmd, WriteCommand::RecordConnectorBalance { .. }) {
+                return Err(DbError::PrivateImportInvariant);
+            }
+            promotion.validate(&tx, vault_id)?;
+            import_result = Some(private_import::OriginalResult::Promotion(promotion));
+            None
+        }
+        None => None,
+    };
     // 1. Domain mutation. Each arm yields the affected entity id for provenance.
     let entity_id = match cmd {
         WriteCommand::CreateAccount {
@@ -8754,16 +8977,27 @@ fn apply_command(
         WriteCommand::CommitStaged {
             staged_transaction_id,
             force,
-        } => apply::ingestion_cmds::apply_commit_staged(
-            &tx,
-            meta,
-            &ids,
-            staged_transaction_id,
-            force,
-        )?,
+        } => {
+            let staged = apply::ingestion_cmds::apply_commit_staged(
+                &tx,
+                meta,
+                &ids,
+                staged_transaction_id,
+                force,
+            )?;
+            let entity = staged.entity();
+            import_result = Some(private_import::OriginalResult::Staged(staged));
+            entity
+        }
         WriteCommand::SkipStaged {
             staged_transaction_id,
-        } => apply::ingestion_cmds::apply_skip_staged(&tx, meta, &ids, staged_transaction_id)?,
+        } => {
+            let staged =
+                apply::ingestion_cmds::apply_skip_staged(&tx, meta, &ids, staged_transaction_id)?;
+            let entity = staged.entity();
+            import_result = Some(private_import::OriginalResult::Staged(staged));
+            entity
+        }
         WriteCommand::CommitImportedTransaction {
             transaction_id,
             account_id,
@@ -8777,23 +9011,27 @@ fn apply_command(
             forced,
             identity,
             authorization,
-        } => apply::ingestion_cmds::apply_commit_imported_transaction(
-            &tx,
-            meta,
-            &ids,
-            transaction_id,
-            account_id,
-            source_record_id,
-            occurred_at,
-            amount,
-            counterparty,
-            memo,
-            transaction_date,
-            category_id,
-            forced,
-            identity,
-            authorization,
-        )?,
+        } => {
+            let (id, result) = apply::ingestion_cmds::apply_commit_imported_transaction(
+                &tx,
+                meta,
+                &ids,
+                transaction_id,
+                account_id,
+                source_record_id,
+                occurred_at,
+                amount,
+                counterparty,
+                memo,
+                transaction_date,
+                category_id,
+                forced,
+                identity,
+                authorization,
+            )?;
+            import_result = Some(private_import::OriginalResult::Commit(result));
+            id
+        }
         WriteCommand::SnoozeInboxItem { item_id, until } => {
             apply::inbox::apply_snooze_inbox_item(&tx, meta, &mut ids, item_id, until)?
         }
@@ -9028,20 +9266,28 @@ fn apply_command(
             entity_id,
         } => apply::attachment_cmds::apply_unlink(&tx, *attachment_id, entity_kind, *entity_id)?,
         WriteCommand::RaiseRestoreQuestion { file_fingerprint } => {
-            apply::restore_question::apply_raise(&tx, meta, &ids, file_fingerprint)?
+            let (question, effect) =
+                apply::restore_question::apply_raise(&tx, meta, &ids, file_fingerprint)?;
+            import_result =
+                upload.map(|batch| private_import::OriginalResult::Raise(batch, effect));
+            question
         }
         WriteCommand::ConfirmRestore {
             question_id,
             file_fingerprint,
             generation,
-        } => apply::restore_question::apply_confirm(
-            &tx,
-            meta,
-            &ids,
-            *question_id,
-            file_fingerprint,
-            *generation,
-        )?,
+        } => {
+            let originals = apply::restore_question::apply_confirm(
+                &tx,
+                meta,
+                &ids,
+                *question_id,
+                file_fingerprint,
+                *generation,
+            )?;
+            import_result = Some(private_import::OriginalResult::Confirm(originals));
+            *question_id
+        }
         WriteCommand::DismissRestore {
             question_id,
             generation,
@@ -9050,16 +9296,23 @@ fn apply_command(
             question_id,
             generation,
             source_record_id,
-        } => apply::restore_question::apply_claim(
-            &tx,
-            meta,
-            &ids,
-            *question_id,
-            *generation,
-            source_record_id,
-        )?,
+        } => {
+            let claim = apply::restore_question::apply_claim(
+                &tx,
+                meta,
+                &ids,
+                *question_id,
+                *generation,
+                source_record_id,
+            )?;
+            import_result = Some(private_import::OriginalResult::Claim(claim));
+            *question_id
+        }
         WriteCommand::RepointImportIdentities { file_fingerprint } => {
-            apply::restore_question::apply_repoint(&tx, meta, &ids, file_fingerprint)?
+            let (question, batches) =
+                apply::restore_question::apply_repoint(&tx, meta, &ids, file_fingerprint)?;
+            import_result = Some(private_import::OriginalResult::Repoint(batches));
+            question
         }
     };
 
@@ -9067,6 +9320,28 @@ fn apply_command(
 
     // The rows this command changed, as a state difference (vault-format.md C.1.5 and C.4).
     let write_set = write_set::finish(&tx)?;
+    // Only a bare original issue or a pulled peer establishes independence.
+    // A local re-apply (including our own accepted envelope) has no upload
+    // cursor here; its original evidence comes from the class-3 overlay.
+    if matches!(cmd, WriteCommand::RaiseRestoreQuestion { .. })
+        && upload.is_none()
+        && step.is_none_or(|s| {
+            !s.record_outbox && s.rebased_from.is_none() && s.applied_base_seq.is_some()
+        })
+    {
+        private_import::record_independent_raise(&tx, vault_id, meta, &prepared.bytes, entity_id)?;
+    }
+    if let Some(dependencies) = dependencies {
+        private_import::record_command(
+            &tx,
+            vault_id,
+            meta,
+            &prepared,
+            entity_id,
+            import_result,
+            dependencies,
+        )?;
+    }
 
     // 2. Operation-log row (full §9.1.2 / ADR 0011 metadata, system-stamped).
     //    Provenance UUIDs bind as BLOBs; affected_entities is JSON bytes. Most
@@ -9284,6 +9559,14 @@ fn apply_command(
     inner.last_write_set = Some(write_set);
     Ok(Outcome::Applied { op_seq })
 }
+
+#[cfg(test)]
+extern crate self as db_worker;
+
+/// The fake artifact service, loaded once for every crate-private test that uses it.
+#[cfg(test)]
+#[path = "../tests/support/artifacts.rs"]
+mod test_artifacts;
 
 #[cfg(test)]
 mod tests;

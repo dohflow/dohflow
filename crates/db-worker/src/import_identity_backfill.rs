@@ -937,10 +937,10 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 1, "a refused down drops no row");
         conn.execute("DELETE FROM import_dispositions", []).unwrap();
-        // The refused down left the vault at 77 (81's, 80's, 79's and 78's own downs had already
-        // run); now it can go.
+        // The refused down left the vault at 77 (82's, 81's, 80's, 79's and 78's own downs had
+        // already run); now it can go.
         assert_eq!(migrate_down(&mut conn, 76).unwrap(), 1);
-        assert_eq!(apply(&mut conn, MIGRATIONS).unwrap(), 5, "and up again");
+        assert_eq!(apply(&mut conn, MIGRATIONS).unwrap(), 6, "and up again");
     }
 
     /// Apply a commit that claims `claim`, directly on the migrated connection.
@@ -979,6 +979,7 @@ mod tests {
             &Some(claim),
             &None,
         )
+        .map(|(id, _)| id)
     }
 
     fn at(day: u32, hour: u32) -> chrono::DateTime<chrono::Utc> {

@@ -258,6 +258,45 @@ const OVERLAID: &[Spec] = &[
         kind: Kind::Keyed,
         refs: &[],
     },
+    // The private-import record (vault-format D.3): the inventory, its retirements and the
+    // publication intent. All device-local and only the live vault's copy is current, so each row
+    // crosses the swap as it stands.
+    Spec {
+        table: "private_imports",
+        filter: None,
+        kind: Kind::Keyed,
+        refs: &[],
+    },
+    Spec {
+        table: "private_import_members",
+        filter: None,
+        kind: Kind::Keyed,
+        refs: &[],
+    },
+    Spec {
+        table: "private_import_discards",
+        filter: None,
+        kind: Kind::Keyed,
+        refs: &[],
+    },
+    Spec {
+        table: "sync_publication_units",
+        filter: None,
+        kind: Kind::Keyed,
+        refs: &[],
+    },
+    Spec {
+        table: "sync_publication_members",
+        filter: None,
+        kind: Kind::Keyed,
+        refs: &[],
+    },
+    Spec {
+        table: "private_import_epoch",
+        filter: None,
+        kind: Kind::Keyed,
+        refs: &[],
+    },
     Spec {
         table: "sync_notices",
         filter: None,
@@ -435,6 +474,11 @@ pub enum BlockCause {
         /// The cursors.
         rows: Offending,
     },
+    /// A private-import row names another vault, or a publication member has no unit.
+    UnownedPrivateRecord {
+        /// The rows.
+        rows: Offending,
+    },
 }
 
 /// How many rows offended, and a few tags to tell them apart in the evidence.
@@ -504,6 +548,10 @@ impl BlockCause {
                     rows.count
                 )
             }
+            Self::UnownedPrivateRecord { rows } => format!(
+                "{} private-import row(s) belong to another vault or have no unit",
+                rows.count
+            ),
         }
     }
 }
@@ -1081,6 +1129,7 @@ fn overlay_in(
 
     check_outbox(&tx, &blocked)?;
     check_cursors(&tx, &blocked)?;
+    check_private_records(&tx, &blocked)?;
     tx.commit()?;
     Ok(report)
 }
@@ -1108,9 +1157,9 @@ fn drop_inherited(
     for key in inherited.get(spec.table).into_iter().flatten() {
         match tx.execute(&sql, params_from_iter(key.iter())) {
             Ok(n) => removed += n,
-            // A defensive net, unreachable at schema 78: nothing references a table the overlay drops
-            // (the only such foreign key was the old `dedupe_decisions.staged_transaction_id`), and
-            // `carry_sources` only adds source rows. `fk_classes` (its empty `KNOWN_VIOLATIONS`) stops
+            // A defensive net, unreachable: nothing references a table the overlay drops with an
+            // immediate foreign key (`sync_publication_members` to its unit is deferred to commit),
+            // and `carry_sources` only adds source rows. `fk_classes` (its empty `KNOWN_VIOLATIONS`) stops
             // a replicated table from gaining a foreign key into a class-3 one, so it stays that way.
             Err(rusqlite::Error::SqliteFailure(error, _))
                 if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY =>
@@ -1500,6 +1549,41 @@ fn check_outbox(
             },
         ))
     }
+}
+
+/// Every private-import row names this vault (D.3), and every publication member its unit. The
+/// foreign key would refuse an orphan at commit; this names it first.
+fn check_private_records(
+    tx: &Connection,
+    blocked: &dyn Fn(&'static str, BlockCause) -> RebaseError,
+) -> Result<(), RebaseError> {
+    const FOREIGN: &str = "vault_id IS NOT (SELECT vault_id FROM vault_metadata)";
+    const ORPHAN: &str = "vault_id IS NOT (SELECT vault_id FROM vault_metadata)
+        OR NOT EXISTS (SELECT 1 FROM sync_publication_units u
+                        WHERE u.vault_id = sync_publication_members.vault_id
+                          AND u.unit_id = sync_publication_members.unit_id)";
+    for (table, condition) in [
+        ("private_imports", FOREIGN),
+        ("private_import_members", FOREIGN),
+        ("private_import_discards", FOREIGN),
+        ("sync_publication_units", FOREIGN),
+        ("sync_publication_members", ORPHAN),
+        ("private_import_epoch", FOREIGN),
+    ] {
+        let keys = tx
+            .prepare(&format!("SELECT vault_id FROM {table} WHERE {condition}"))?
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !keys.is_empty() {
+            return Err(blocked(
+                table,
+                BlockCause::UnownedPrivateRecord {
+                    rows: Offending::from_keys(&keys),
+                },
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The rebuild wrote the projection cursors; one ahead of the rebuilt log is not valid evidence.

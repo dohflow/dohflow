@@ -8,7 +8,7 @@ use db_worker::sync_loop::{CycleService, ServiceStop};
 use db_worker::sync_push::{Accepted, LogError, LogService as ClientLog, PulledEntry};
 use sync_core::producer::UploadApproved;
 
-use crate::log_service::{LogService, Refused};
+use super::log_service::{LogService, Refused};
 
 /// A call that reached the service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

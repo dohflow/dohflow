@@ -23,10 +23,9 @@ fn tag_for(key: &IdempotencyKey) -> IdempotencyKeyTag {
     IdempotencyKeyTag::from_derived(bytes)
 }
 
-/// The artifact receiver's test support (a fake artifact service and real attachment artifacts),
-/// shared with the integration tests.
-#[path = "../../tests/support/artifacts.rs"]
-mod artifacts;
+// The artifact receiver's test support (a fake artifact service and real attachment artifacts),
+// shared with the integration tests.
+use crate::test_artifacts as artifacts;
 
 /// A sealed envelope as the server hands it back: the header and the decrypted plaintext.
 struct Sealed {
@@ -4526,6 +4525,153 @@ mod overlay {
         assert_eq!(rows(scratch.worker()), 1, "the base's older copy");
         scratch.overlay_class3(&image).unwrap();
         assert_eq!(rows(scratch.worker()), 2);
+    }
+
+    /// The private-import record is only current in the live vault: a swap that kept the base's
+    /// copy would reopen a retired batch.
+    #[test]
+    fn the_private_import_record_the_live_vault_gained_since_the_base_survives_the_swap() {
+        let w = world_with(|live| {
+            exec(
+                live,
+                "INSERT INTO private_imports
+                     (vault_id, batch_id, local_origin, create_command_id, phase, revision)
+                 SELECT vault_id, zeroblob(16), zeroblob(16), zeroblob(16), 'open', 1
+                   FROM vault_metadata",
+                [],
+            );
+        });
+        drift(&w);
+        for sql in [
+            "UPDATE private_imports SET revision = 2, oversize_record = 1",
+            "INSERT INTO private_import_members
+                 (vault_id, batch_id, kind, member_id, ordinal, direct_writer, content_digest)
+             SELECT vault_id, zeroblob(16), 'record', zeroblob(16), 1, 'stage_parsed_batch',
+                    zeroblob(32)
+               FROM vault_metadata",
+            "INSERT INTO private_import_discards
+                 (vault_id, local_origin, batch_id, action_id, cause, captured_revision,
+                  member_digest, command_count, record_count, run_count, staged_count,
+                  removed_count, discarded_at)
+             SELECT vault_id, zeroblob(16), zeroblob(16), zeroblob(16), 'explicit', 2,
+                    zeroblob(32), 0, 1, 0, 0, 1, 't'
+               FROM vault_metadata",
+            "INSERT INTO sync_publication_units
+                 (vault_id, unit_id, kind, state, device_id, key_epoch, engine_version,
+                  schema_version, capture_digest, created_at, updated_at)
+             SELECT vault_id, zeroblob(16), 'log', 'Settled', zeroblob(16), 1, 'e', 82,
+                    zeroblob(32), 't', 't'
+               FROM vault_metadata",
+            "INSERT INTO sync_publication_members (vault_id, unit_id, ordinal, command_id)
+             SELECT vault_id, zeroblob(16), 1, zeroblob(16) FROM vault_metadata",
+            "UPDATE private_import_epoch SET recorded_at='live' WHERE singleton=1",
+        ] {
+            exec(&w.live, sql, []);
+        }
+        let (mut scratch, image, _executed, _local) =
+            rebase(&w, other_account(), &rename(w.account, "From device B"));
+        scratch.overlay_class3(&image).unwrap();
+        for table in [
+            "private_imports",
+            "private_import_members",
+            "private_import_discards",
+            "sync_publication_units",
+            "sync_publication_members",
+            "private_import_epoch",
+        ] {
+            assert_eq!(
+                count(scratch.worker(), &format!("SELECT COUNT(*) FROM {table}")),
+                1,
+                "{table}"
+            );
+        }
+        assert_eq!(
+            count(
+                scratch.worker(),
+                "SELECT COUNT(*) FROM private_import_epoch WHERE recorded_at='live'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                scratch.worker(),
+                "SELECT revision * 10 + oversize_record FROM private_imports"
+            ),
+            21,
+            "the live row, not the base's"
+        );
+    }
+
+    const PUBLICATION_UNIT: &str = "INSERT INTO sync_publication_units
+             (vault_id, unit_id, kind, state, device_id, key_epoch, engine_version,
+              schema_version, capture_digest, created_at, updated_at)
+         SELECT vault_id, zeroblob(16), 'log', 'Prepared', zeroblob(16), 1, 'e', 82,
+                zeroblob(32), 't', 't'
+           FROM vault_metadata";
+
+    const PUBLICATION_MEMBER: &str = "INSERT INTO sync_publication_members
+             (vault_id, unit_id, ordinal, command_id)
+         SELECT vault_id, zeroblob(16), 1, zeroblob(16) FROM vault_metadata";
+
+    /// A unit the base already held, with its member, is replaced by the live rows.
+    #[test]
+    fn a_publication_unit_the_base_held_is_replaced_with_its_members() {
+        let w = world_with(|live| {
+            exec(live, PUBLICATION_UNIT, []);
+            exec(live, PUBLICATION_MEMBER, []);
+        });
+        drift(&w);
+        exec(
+            &w.live,
+            "UPDATE sync_publication_units SET state = 'Settled'",
+            [],
+        );
+        let (mut scratch, image, _executed, _local) =
+            rebase(&w, other_account(), &rename(w.account, "From device B"));
+        scratch.overlay_class3(&image).unwrap();
+        assert_eq!(
+            count(
+                scratch.worker(),
+                "SELECT COUNT(*) FROM sync_publication_members m
+                   JOIN sync_publication_units u USING (vault_id, unit_id)
+                  WHERE u.state = 'Settled'"
+            ),
+            1
+        );
+    }
+
+    /// A member with no unit, or a row naming another vault, never crosses a swap.
+    #[test]
+    fn a_dangling_or_foreign_private_record_blocks_the_rebase() {
+        for (table, sql) in [
+            ("sync_publication_members", PUBLICATION_MEMBER),
+            (
+                "private_import_epoch",
+                "INSERT INTO private_import_epoch
+                     (singleton, vault_id, boundary_op_seq, recorded_at)
+                 VALUES (1, zeroblob(16), 0, 't')",
+            ),
+        ] {
+            // The base must start without an epoch so even a partial overlay is observable.
+            let w = world_in(historical_worker(), |_| {});
+            drift(&w);
+            exec(&w.live, "PRAGMA foreign_keys = OFF", []);
+            exec(&w.live, sql, []);
+            exec(&w.live, "PRAGMA foreign_keys = ON", []);
+            let (mut scratch, image, _executed, _local) =
+                rebase(&w, other_account(), &rename(w.account, "From device B"));
+            let blocked = blocked(scratch.overlay_class3(&image).unwrap_err());
+            assert_eq!(blocked.table, table);
+            assert!(
+                matches!(blocked.cause, BlockCause::UnownedPrivateRecord { rows } if rows.count == 1),
+                "{table}"
+            );
+            assert_eq!(
+                count(scratch.worker(), &format!("SELECT COUNT(*) FROM {table}")),
+                0,
+                "nothing was overlaid"
+            );
+        }
     }
 
     #[test]

@@ -364,6 +364,34 @@ primary_key = ["id"]
 columns = ["id:uuid", "source_batch_id:uuid", "parser_name:text", "parser_version:text", "bytes_in:int", "records_out:int", "status:text", "limit_hit:text", "started_at:text", "finished_at:text"]
 
 [[table]]
+name = "private_import_discards"
+class = "3"
+write_set = "none"
+primary_key = ["vault_id", "local_origin", "batch_id"]
+columns = ["vault_id:uuid", "local_origin:bytes", "batch_id:uuid", "action_id:uuid", "cause:text", "captured_revision:int", "member_digest:bytes", "command_count:int", "record_count:int", "run_count:int", "staged_count:int", "removed_count:int", "discarded_at:text"]
+
+[[table]]
+name = "private_import_epoch"
+class = "3"
+write_set = "none"
+primary_key = ["singleton"]
+columns = ["singleton:int", "vault_id:uuid", "boundary_op_seq:int", "recorded_at:text"]
+
+[[table]]
+name = "private_import_members"
+class = "3"
+write_set = "none"
+primary_key = ["vault_id", "batch_id", "kind", "member_id"]
+columns = ["vault_id:uuid", "batch_id:uuid", "kind:text", "member_id:uuid", "ordinal:int", "owner_id:uuid", "originating_command_id:uuid", "direct_writer:text", "requested_id:uuid", "content_digest:bytes", "result:text", "question_id:uuid", "question_generation:int", "correlation_id:uuid", "cause_id:uuid", "pre_effect_image:bytes"]
+
+[[table]]
+name = "private_imports"
+class = "3"
+write_set = "none"
+primary_key = ["vault_id", "batch_id"]
+columns = ["vault_id:uuid", "batch_id:uuid", "local_origin:bytes", "create_command_id:uuid", "phase:text", "revision:int", "input_digest:bytes", "record_count:int", "run_count:int", "qualifying_member_id:uuid", "qualifying_outcome:text", "qualifying_record_id:uuid", "qualifying_transaction_id:uuid", "qualifying_question_id:uuid", "qualifying_generation:int", "first_unit_id:uuid", "oversize_record:int", "oversize_header:int"]
+
+[[table]]
 name = "profiles"
 class = "1"
 write_set = "full"
@@ -579,6 +607,20 @@ class = "3"
 write_set = "none"
 primary_key = ["singleton"]
 columns = ["singleton:int", "snapshot_root:int", "next_to_apply:int"]
+
+[[table]]
+name = "sync_publication_members"
+class = "3"
+write_set = "none"
+primary_key = ["vault_id", "unit_id", "ordinal"]
+columns = ["vault_id:uuid", "unit_id:uuid", "ordinal:int", "command_id:uuid", "batch_id:uuid", "logical_id:uuid", "artifact_address:bytes", "tag:bytes", "container_sha256:bytes", "bound_seq:int", "part_index:int", "part_count:int", "evidence:bytes"]
+
+[[table]]
+name = "sync_publication_units"
+class = "3"
+write_set = "none"
+primary_key = ["vault_id", "unit_id"]
+columns = ["vault_id:uuid", "unit_id:uuid", "kind:text", "state:text", "device_id:uuid", "key_epoch:int", "base_seq:int", "base_digest:bytes", "head_seq:int", "engine_version:text", "schema_version:int", "capture_digest:bytes", "saved_snapshot_id:uuid", "created_at:text", "updated_at:text"]
 
 [[table]]
 name = "sync_saved_snapshot"

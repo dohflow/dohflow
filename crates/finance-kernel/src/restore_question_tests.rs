@@ -157,6 +157,231 @@ fn voided_and_uploaded_again(
     (dir, kernel, account, again, question)
 }
 
+// D.3: the log payload identifies the file, not the upload. Check every Raise in
+// issue order, including an applied no-op, against the actual batch returned by ingest.
+fn assert_raise_uploads(kernel: &Kernel, question: Uuid, expected: &[(Uuid, i64)]) {
+    let conn = kernel.worker.read_connection().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.batch_id, m.question_generation,
+                    m.question_id=?1 AND m.originating_command_id=l.command_id
+                    AND m.result='applied' AND m.correlation_id=l.correlation_id
+                    AND m.cause_id=l.causation_id AND p.qualifying_member_id IS NULL
+                    AND COUNT(*) OVER (PARTITION BY l.command_id)=1
+               FROM operation_log l
+               JOIN private_import_members m ON m.member_id=l.command_id AND m.kind='command'
+               JOIN private_imports p ON p.batch_id=m.batch_id AND p.vault_id=m.vault_id
+              WHERE l.operation_type='raise_restore_question' ORDER BY l.op_seq",
+        )
+        .unwrap();
+    let actual: Vec<(Uuid, i64, bool)> = stmt
+        .query_map([question], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        actual,
+        expected
+            .iter()
+            .map(|&(id, generation)| (id, generation, true))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn private_import_pending_raise_belongs_only_to_the_new_upload() {
+    let (_dir, kernel, account, first, question) = voided_and_uploaded_again(&TWO_ROWS);
+    let second = ingest(&kernel, &TWO_ROWS, "a", account).unwrap();
+    assert_eq!(second.status, "restore_question");
+    let a = first.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    let b = second.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    assert_ne!(a, b);
+    let pending = kernel.restore_questions().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].question_id, question.question_id);
+    assert_eq!(pending[0].generation, 1);
+    assert_eq!(pending[0].state, RestoreQuestionState::Pending);
+    assert_eq!(logged(&kernel, "raise_restore_question"), 2);
+    assert_raise_uploads(&kernel, question.question_id, &[(a, 1), (b, 1)]);
+}
+
+#[test]
+fn private_import_reopened_raise_preserves_the_previous_upload_generation() {
+    let (_dir, kernel, account, first, question) = voided_and_uploaded_again(&TWO_ROWS);
+    let dismissed = kernel
+        .answer_restore_question(meta(), question.question_id, 1, RestoreAnswer::Dismiss)
+        .unwrap();
+    assert!(dismissed.won);
+    let second = ingest(&kernel, &TWO_ROWS, "a", account).unwrap();
+    assert_eq!(second.status, "restore_question");
+    let reopened = kernel.restore_questions().unwrap().remove(0);
+    assert_eq!(reopened.question_id, question.question_id);
+    assert_eq!(reopened.generation, 2);
+    assert_eq!(logged(&kernel, "raise_restore_question"), 2);
+    let a = first.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    let b = second.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    assert_ne!(a, b);
+    assert_raise_uploads(&kernel, question.question_id, &[(a, 1), (b, 2)]);
+}
+
+#[test]
+fn auto_merchant_work_records_the_producer_and_preserves_the_first_qualification() {
+    static TRAIN: Rows = Rows(&[("training", -100)]);
+    static NEXT: Rows = Rows(&[("later", -200)]);
+    let (_dir, kernel, account) = kernel();
+    let first = ingest(&kernel, &TRAIN, "training", account).unwrap();
+    assert_eq!(first.committed, 1);
+    let category = kernel
+        .category_views()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.category_type == "expense" && !c.archived)
+        .unwrap();
+    let id = kernel.transactions(50).unwrap()[0].transaction_id;
+    kernel
+        .dispatch(CommandEnvelope::new(
+            meta(),
+            RecategorizeTransaction::new(id, Some(category.id)),
+        ))
+        .unwrap();
+    let next = ingest(&kernel, &NEXT, "later", account).unwrap();
+    assert_eq!(next.auto_categorized, 1);
+    let batch = next.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    let linked: i64 = kernel
+        .worker
+        .read_connection()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM private_import_members m
+         JOIN private_imports p USING(vault_id,batch_id)
+         JOIN private_import_members c USING(vault_id,batch_id)
+         JOIN operation_log l ON l.command_id=m.member_id
+         WHERE m.batch_id=?1 AND m.kind='command' AND l.operation_type='apply_merchant_memory'
+           AND c.member_id=p.create_command_id AND c.kind='command' AND c.cause_id=m.cause_id
+           AND c.correlation_id=m.correlation_id AND p.phase='finished'
+           AND p.qualifying_outcome='new_transaction' AND p.qualifying_member_id<>m.member_id",
+            [batch],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(linked, 1);
+}
+
+#[test]
+fn private_import_answers_depend_on_the_transition_not_a_second_pending_upload() {
+    for answer in [RestoreAnswer::Restore, RestoreAnswer::Dismiss] {
+        let (_dir, kernel, account, first, question) = voided_and_uploaded_again(&TWO_ROWS);
+        let second = ingest(&kernel, &TWO_ROWS, "a", account).unwrap();
+        let a = first.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+        let b = second.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+        let issued = meta();
+        assert!(
+            kernel
+                .answer_restore_question(issued.clone(), question.question_id, 1, answer)
+                .unwrap()
+                .won
+        );
+        let conn = kernel.worker.read_connection().unwrap();
+        let image = |batch| -> serde_json::Value {
+            let data: Vec<u8> = conn.query_row(
+                "SELECT m.pre_effect_image FROM private_import_members m
+                 JOIN operation_log l ON m.member_id=l.command_id
+                 JOIN private_imports p ON p.vault_id=m.vault_id AND p.batch_id=m.batch_id
+                 WHERE m.batch_id=?1 AND m.kind='command' AND l.operation_type='raise_restore_question'
+                   AND p.phase='finished' AND p.run_count=1 AND p.record_count=2 AND p.qualifying_member_id IS NULL",
+                [batch], |r| r.get(0),
+            ).unwrap();
+            serde_json::from_slice(&data).unwrap()
+        };
+        let opened = image(a);
+        let unchanged = image(b);
+        assert_eq!(opened["effect"], "raised");
+        assert!(opened["before"].is_null());
+        assert_eq!(opened["after"]["status"], "pending");
+        assert_eq!(unchanged["effect"], "pending");
+        assert_eq!(unchanged["before"], opened["after"]);
+        assert_eq!(unchanged["after"], opened["after"]);
+        let mut stmt=conn.prepare("SELECT batch_id FROM private_import_members WHERE originating_command_id=?1 AND question_generation=1 AND batch_id IN (?2,?3)").unwrap();
+        let owners: Vec<Uuid> = stmt
+            .query_map([issued.command_id, a, b], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(owners, vec![a]);
+    }
+}
+
+#[test]
+fn private_claim_and_authorized_rows_require_both_uploads_but_qualify_only_the_winner() {
+    let (_dir, kernel, account, first, question) = voided_and_uploaded_again(&TWO_ROWS);
+    let second = ingest(&kernel, &TWO_ROWS, "a", account).unwrap();
+    let parent = first.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    let winner = second.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    let issued = meta();
+    let result = kernel
+        .answer_restore_question(
+            issued.clone(),
+            question.question_id,
+            1,
+            RestoreAnswer::ImportAnyway {
+                batch: SourceBatchId::from_uuid(winner),
+            },
+        )
+        .unwrap();
+    assert!(result.won);
+    assert_eq!(result.committed, 2);
+    let conn = kernel.worker.read_connection().unwrap();
+    for batch in [parent, winner] {
+        let commands: i64 = conn
+            .query_row(
+                "SELECT count(DISTINCT member_id) FROM private_import_members
+             WHERE batch_id=?1 AND kind='command' AND question_generation=1
+               AND (member_id=?2 OR cause_id=?2) AND pre_effect_image IS NOT NULL",
+                [batch, issued.command_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(commands, 3);
+        let qualified: Option<Uuid> = conn
+            .query_row(
+                "SELECT qualifying_member_id FROM private_imports WHERE batch_id=?1",
+                [batch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(qualified, (batch == winner).then_some(issued.command_id));
+    }
+}
+
+#[test]
+fn private_import_suppressed_raise_does_not_acquire_the_claimed_generation() {
+    let (_dir, kernel, account, first, question) = voided_and_uploaded_again(&TWO_ROWS);
+    let batch = first.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    let candidate = kernel
+        .worker
+        .restore_claim_candidates(batch)
+        .unwrap()
+        .remove(0);
+    kernel
+        .worker
+        .dispatch(
+            meta(),
+            WriteCommand::ClaimImportAnyway {
+                question_id: question.question_id,
+                generation: 1,
+                source_record_id: candidate.source_record_id,
+            },
+        )
+        .unwrap();
+    let again = ingest(&kernel, &TWO_ROWS, "a", account).unwrap();
+    let new_batch = again.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    let data:Vec<u8>=kernel.worker.read_connection().unwrap().query_row("SELECT m.pre_effect_image FROM private_import_members m JOIN operation_log l ON m.member_id=l.command_id WHERE m.kind='command' AND m.batch_id=?1 AND l.operation_type='raise_restore_question' AND m.question_generation IS NULL",[new_batch],|r|r.get(0)).unwrap();
+    let image: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(image["effect"], "suppressed");
+    assert_eq!(image["before"]["outcome"], "import_anyway");
+    assert_eq!(image["before"], image["after"]);
+}
+
 #[test]
 fn a_voided_file_uploaded_again_is_held_and_a_restore_brings_the_rows_back() {
     let (_dir, kernel, account, again, question) = voided_and_uploaded_again(&THREE_ROWS);

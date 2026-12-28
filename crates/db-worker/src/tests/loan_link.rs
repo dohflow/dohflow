@@ -750,7 +750,7 @@ fn migration_59_adds_two_nullable_uuid_columns_to_recurring_events() {
 
 #[test]
 fn migration_59_leaves_existing_bills_unlinked_and_rolls_back_and_forward() {
-    let (_dir, worker) = worker();
+    let (_dir, worker) = historical_worker();
     let mut conn = worker.read_connection().unwrap();
     migrations::migrate_down(&mut conn, 58).unwrap();
     assert_eq!(user_version(&conn), 58);
@@ -795,7 +795,7 @@ fn migration_59_down_refuses_while_a_link_or_answer_exists_and_is_atomic() {
             "not_payment_of_loan_account_id = zeroblob(16), deleted_at = 't'",
         ),
     ] {
-        let (_dir, worker) = worker();
+        let (_dir, worker) = historical_worker();
         let mut conn = worker.read_connection().unwrap();
         raw_bill(&conn, 2);
         conn.execute(&format!("UPDATE recurring_events SET {set}"), [])

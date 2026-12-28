@@ -793,6 +793,10 @@ pub fn is_command_refusal(error: &DbError) -> bool {
         | E::UnsupportedSchema
         | E::MigrationRefusedSyncArmed { .. }
         | E::BatchHasCommittedRows
+        | E::PrivateImportHistory
+        | E::PrivateImportInvariant
+        | E::PrivateImportClosed
+        | E::PrivateImportRetired
         | E::WorkerUnavailable(_)
         | E::WriterPanicked
         | E::SelfTestFailed(_)

@@ -1125,6 +1125,303 @@ fn repoint(worker: &DbWorker) {
 }
 
 #[test]
+fn private_repoint_records_only_the_batch_that_supplied_the_copies() {
+    let (_dir, worker) = worker();
+    let account = account(&worker, "Checking");
+    let (_, silent) = silently_restored(&worker, account);
+    let _unrelated = upload(&worker, account, &[(1, -700)]);
+    repoint(&worker);
+    repoint(&worker);
+    let conn = worker.read_connection().unwrap();
+    let mut stmt=conn.prepare("SELECT m.batch_id FROM private_import_members m JOIN operation_log l ON l.command_id=m.member_id WHERE m.kind='command' AND m.result='applied' AND l.operation_type='repoint_import_identities'").unwrap();
+    let batches: Vec<Uuid> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(batches, vec![silent.batch.as_uuid()]);
+}
+
+#[test]
+fn private_raise_fault_rolls_back_the_transition_and_answer_fault_preserves_money() {
+    let (_dir, worker) = worker();
+    let target = account(&worker, "Checking");
+    let first = imported(&worker, target, &[(1, -700)]);
+    void(&worker, first.ledger_id(&worker, 1));
+    let held = upload(&worker, target, &[(1, -700)]);
+    let route = std::collections::BTreeMap::new();
+    let stage = || {
+        worker.stage_file_batch(
+            held.batch.as_uuid(),
+            &importer_core::ParsedBatch {
+                source_format: "csv".into(),
+                accounts: vec![],
+                records: vec![],
+                warnings: vec![],
+                skipped: vec![],
+            },
+            &crate::FileImportTarget::Routed(&route),
+            Some((meta(), FINGERPRINT.to_owned())),
+        )
+    };
+    worker.lock().conn.execute_batch("CREATE TEMP TRIGGER fail_evidence BEFORE INSERT ON private_import_members WHEN NEW.question_id IS NOT NULL BEGIN SELECT RAISE(ABORT,'question fault'); END;").unwrap();
+    let before = super::import_identity::import_image(&worker);
+    assert!(stage().unwrap_err().to_string().contains("question fault"));
+    assert_eq!(super::import_identity::import_image(&worker), before);
+    assert_eq!(question(&worker), None);
+    assert_eq!(
+        count(
+            &worker,
+            "SELECT COUNT(*) FROM audit_events WHERE event_type='import.restore_question_raised'"
+        ),
+        0
+    );
+    worker
+        .lock()
+        .conn
+        .execute_batch("DROP TRIGGER fail_evidence")
+        .unwrap();
+    stage().unwrap();
+    assert_eq!(question(&worker), pending(1));
+    let before = super::import_identity::import_image(&worker);
+    let money = imported_transactions(&worker);
+    worker.lock().conn.execute_batch("CREATE TEMP TRIGGER fail_answer BEFORE INSERT ON private_import_members WHEN NEW.question_id IS NOT NULL BEGIN SELECT RAISE(ABORT,'answer fault'); END;").unwrap();
+    assert!(confirm(&worker, 1)
+        .unwrap_err()
+        .to_string()
+        .contains("answer fault"));
+    assert_eq!(question(&worker), pending(1));
+    assert_eq!(imported_transactions(&worker), money);
+    assert_eq!(identity_target(&worker, 1), first.ledger_id(&worker, 1));
+    assert_eq!(super::import_identity::import_image(&worker), before);
+}
+
+#[test]
+fn replay_pending_to_reopened_binds_the_answer_to_the_upload() {
+    changed_raise_replay(true, false);
+}
+
+#[test]
+fn replay_reopened_to_pending_keeps_the_peer_answer_independent_despite_old_audit() {
+    changed_raise_replay(false, false);
+}
+
+#[test]
+fn replay_with_damaged_upload_ownership_holds_the_answer_atomically() {
+    changed_raise_replay(true, true);
+}
+
+fn stage_held_raise(w: &DbWorker, target: AccountId) -> (Uuid, Uuid) {
+    let held = upload(w, target, &[(1, -700)]);
+    let original = meta();
+    let command = original.command_id;
+    w.stage_file_batch(
+        held.batch.as_uuid(),
+        &importer_core::ParsedBatch {
+            source_format: "csv".into(),
+            accounts: vec![],
+            records: vec![],
+            warnings: vec![],
+            skipped: vec![],
+        },
+        &crate::FileImportTarget::Single(target.as_uuid()),
+        Some((original, FINGERPRINT.into())),
+    )
+    .unwrap();
+    (held.batch.as_uuid(), command)
+}
+
+fn assert_dismiss_held(w: &DbWorker, generation: u32) {
+    let before = super::import_identity::import_image(w);
+    let money = imported_transactions(w);
+    let audit = count(w, "SELECT count(*) FROM audit_events");
+    let result = w.dispatch(
+        meta(),
+        WriteCommand::DismissRestore {
+            question_id: question_id(w),
+            generation,
+        },
+    );
+    assert!(matches!(result, Err(crate::DbError::PrivateImportHistory)));
+    assert_eq!(question(w), pending(i64::from(generation)));
+    assert_eq!(super::import_identity::import_image(w), before);
+    assert_eq!(imported_transactions(w), money);
+    assert_eq!(count(w, "SELECT count(*) FROM audit_events"), audit);
+}
+
+#[test]
+fn missing_original_raise_member_does_not_prove_independence() {
+    let (_dir, w) = worker();
+    let target = account(&w, "Checking");
+    let first = imported(&w, target, &[(1, -700)]);
+    void(&w, first.ledger_id(&w, 1));
+    let (batch, command) = stage_held_raise(&w, target);
+    assert_eq!(question(&w), pending(1));
+    assert_eq!(w.lock().conn.execute(
+        "DELETE FROM private_import_members WHERE kind='command' AND batch_id=?1 AND member_id=?2",
+        [batch, command],
+    ).unwrap(), 1);
+    assert_dismiss_held(&w, 1);
+}
+
+#[test]
+fn swapped_pending_uploads_cannot_reparent_a_replayed_raise() {
+    changed_raise_replay_case(true, false, true);
+}
+
+fn changed_raise_replay(was_pending: bool, damage: bool) {
+    changed_raise_replay_case(was_pending, damage, false);
+}
+
+fn changed_raise_replay_case(was_pending: bool, damage: bool, swap: bool) {
+    let (dir, live) = worker();
+    let target = account(&live, "Checking");
+    let first = imported(&live, target, &[(1, -700)]);
+    void(&live, first.ledger_id(&live, 1));
+    let peer_raise = WriteCommand::RaiseRestoreQuestion {
+        file_fingerprint: FINGERPRINT.into(),
+    };
+    pulled(&live, 4, peer_raise.clone());
+    if !was_pending {
+        pulled_dismiss(&live, 5, 1);
+    }
+    live.initialize_base_image(5).unwrap();
+    let held = upload(&live, target, &[(1, -700)]);
+    let original = meta();
+    live.stage_file_batch(
+        held.batch.as_uuid(),
+        &importer_core::ParsedBatch {
+            source_format: "csv".into(),
+            accounts: vec![],
+            records: vec![],
+            warnings: vec![],
+            skipped: vec![],
+        },
+        &crate::FileImportTarget::Single(target.as_uuid()),
+        Some((original.clone(), FINGERPRINT.into())),
+    )
+    .unwrap();
+    let evidence = |w: &DbWorker| {
+        w.read_connection().unwrap().query_row(
+        "SELECT question_generation,pre_effect_image FROM private_import_members WHERE kind='command' AND member_id=?1 AND batch_id=?2",
+        [original.command_id,held.batch.as_uuid()],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?))).unwrap()
+    };
+    let saved = evidence(&live);
+    assert_eq!(saved.0, if was_pending { 1 } else { 2 });
+    let other = swap.then(|| stage_held_raise(&live, target));
+    let image = live.capture_preservation().unwrap();
+    let mut scratch = live
+        .rollback_to(5, &dir.path().join("trial-raise.db"))
+        .unwrap();
+    if was_pending {
+        pulled_dismiss(scratch.worker(), 6, 1);
+    } else {
+        pulled(scratch.worker(), 6, peer_raise);
+    }
+    let done = scratch.rebase_local(image.local()).unwrap();
+    assert_eq!(done.plan.queued().count(), 0);
+    scratch.overlay_class3(&image).unwrap();
+    let w = scratch.worker();
+    assert_eq!(question(w), pending(2));
+    assert_eq!(evidence(w), saved);
+    if let Some((second, other_command)) = other {
+        let first = held.batch.as_uuid();
+        for (command, from, to) in [
+            (original.command_id, first, second),
+            (other_command, second, first),
+        ] {
+            assert_eq!(
+                w.lock()
+                    .conn
+                    .execute(
+                        "UPDATE private_import_members SET batch_id=?3,owner_id=?3
+                 WHERE kind='command' AND member_id=?1 AND batch_id=?2 AND owner_id=?2",
+                        [command, from, to],
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+        assert_dismiss_held(w, 2);
+        return;
+    }
+    assert_eq!(w.read_connection().unwrap().query_row("SELECT count(*) FROM audit_events WHERE event_type='import.restore_question_raised' AND command_id=?1",[original.command_id],|r|r.get::<_,i64>(0)).unwrap(),1);
+    if damage {
+        w.lock().conn.execute("UPDATE private_import_members SET owner_id=NULL WHERE kind='command' AND member_id=?1",[original.command_id]).unwrap();
+    }
+    let before = super::import_identity::import_image(w);
+    let answer = meta();
+    let result = w.dispatch(
+        answer.clone(),
+        WriteCommand::DismissRestore {
+            question_id: question_id(w),
+            generation: 2,
+        },
+    );
+    if damage {
+        assert!(matches!(result, Err(crate::DbError::PrivateImportHistory)));
+        assert_eq!(before, super::import_identity::import_image(w));
+        assert_eq!(question(w), pending(2));
+        return;
+    }
+    result.unwrap();
+    assert_eq!(question(w).unwrap().2.as_deref(), Some("dismissed"));
+    assert_eq!(evidence(w), saved);
+    let conn = w.read_connection().unwrap();
+    let mut stmt = conn.prepare("SELECT batch_id,question_generation FROM private_import_members WHERE kind='command' AND member_id=?1").unwrap();
+    let parents = stmt
+        .query_map([answer.command_id], |r| {
+            Ok((r.get::<_, Uuid>(0)?, r.get::<_, i64>(1)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        parents,
+        if was_pending {
+            vec![(held.batch.as_uuid(), 2)]
+        } else {
+            vec![]
+        }
+    );
+}
+
+#[test]
+fn private_pending_upload_does_not_own_an_answer_to_a_pulled_question() {
+    let (_dir, worker) = worker();
+    let target = account(&worker, "Checking");
+    let first = imported(&worker, target, &[(1, -700)]);
+    void(&worker, first.ledger_id(&worker, 1));
+    worker.initialize_base_image(5).unwrap();
+    pulled(
+        &worker,
+        6,
+        WriteCommand::RaiseRestoreQuestion {
+            file_fingerprint: FINGERPRINT.into(),
+        },
+    );
+    let held = upload(&worker, target, &[(1, -700)]);
+    worker
+        .stage_file_batch(
+            held.batch.as_uuid(),
+            &importer_core::ParsedBatch {
+                source_format: "csv".into(),
+                accounts: vec![],
+                records: vec![],
+                warnings: vec![],
+                skipped: vec![],
+            },
+            &crate::FileImportTarget::Single(target.as_uuid()),
+            Some((meta(), FINGERPRINT.to_owned())),
+        )
+        .unwrap();
+    dismiss(&worker, 1);
+    assert_eq!(question(&worker).unwrap().2.as_deref(), Some("dismissed"));
+    assert_eq!(count(&worker,"SELECT count(*) FROM private_import_members m JOIN operation_log l ON m.member_id=l.command_id WHERE l.operation_type='raise_restore_question' AND m.question_generation=1"),1);
+    assert_eq!(count(&worker,"SELECT count(*) FROM private_import_members m JOIN operation_log l ON m.member_id=l.command_id WHERE l.operation_type='dismiss_restore'"),0);
+}
+
+#[test]
 fn the_interim_repoint_moves_each_identity_to_its_active_copy_once() {
     let (_dir, worker) = worker();
     let account = account(&worker, "Checking");
@@ -1481,6 +1778,143 @@ fn a_confirm_that_loses_to_a_dismiss_stays_in_the_log_and_restores_nothing() {
         Some("dismissed"),
         "the answer that won is on the question row"
     );
+}
+
+#[test]
+fn private_import_only_the_winning_claim_qualifies_before_any_row_commits() {
+    let (_dir, worker) = voided_and_raised();
+    let account = account(&worker, "Other");
+    let winner = upload(&worker, account, &[(1, -700), (2, -900)]);
+    let other = upload(&worker, account, &[(1, -700)]);
+    let q = question_id(&worker);
+    let transactions = count(&worker, "SELECT COUNT(*) FROM ledger_transactions");
+    let winning = meta();
+    let record = winner.rows[1].record;
+    let command = WriteCommand::ClaimImportAnyway {
+        question_id: q,
+        generation: 1,
+        source_record_id: record,
+    };
+    worker.dispatch(winning.clone(), command.clone()).unwrap();
+    assert_eq!(claimed_batch_by_audit_join(&worker), winner.batch.as_uuid());
+    let before = super::import_identity::import_image(&worker);
+    assert!(matches!(
+        worker.dispatch(winning.clone(), command.clone()).unwrap(),
+        crate::Outcome::Replayed { .. }
+    ));
+    assert_eq!(super::import_identity::import_image(&worker), before);
+
+    // A new command with the identical payload sees the winning batch in the
+    // disposition too, but did not make the transition. Neither did another upload.
+    let repeat = meta();
+    worker.dispatch(repeat.clone(), command).unwrap();
+    let losing = meta();
+    worker
+        .dispatch(
+            losing.clone(),
+            WriteCommand::ClaimImportAnyway {
+                question_id: q,
+                generation: 1,
+                source_record_id: other.rows[0].record,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        count(&worker, "SELECT COUNT(*) FROM ledger_transactions"),
+        transactions
+    );
+    let conn = worker.read_connection().unwrap();
+    for (issued, batch, owner, result, first) in [
+        (
+            &winning,
+            winner.batch,
+            record,
+            "claim",
+            Some(winning.command_id),
+        ),
+        (
+            &repeat,
+            winner.batch,
+            record,
+            "stale",
+            Some(winning.command_id),
+        ),
+        (&losing, other.batch, other.rows[0].record, "stale", None),
+    ] {
+        let matches: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM private_import_members m
+             JOIN private_imports p USING (vault_id,batch_id)
+             WHERE m.kind='command' AND m.member_id=?1 AND m.originating_command_id=?1
+               AND m.batch_id=?2 AND m.owner_id=?3 AND m.result=?4
+               AND m.question_id=?5 AND m.question_generation=1 AND m.correlation_id=?6
+               AND p.phase='open' AND p.qualifying_member_id IS ?7
+               AND p.qualifying_transaction_id IS NULL
+               AND (?7 IS NULL OR (p.qualifying_outcome='claim' AND p.qualifying_record_id=?3
+                    AND p.qualifying_question_id=?5 AND p.qualifying_generation=1))",
+                rusqlite::params![
+                    issued.command_id,
+                    batch.as_uuid(),
+                    owner.as_uuid(),
+                    result,
+                    q,
+                    issued.correlation_id,
+                    first
+                ],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(matches, 1, "expected {result} for {}", issued.command_id);
+    }
+}
+
+#[test]
+fn private_import_wrong_generation_claim_records_the_request_without_qualifying() {
+    let (_dir, worker) = voided_and_raised();
+    let up = upload(&worker, account(&worker, "Other"), &[(1, -700)]);
+    claim(&worker, 2, &up);
+    assert_eq!(question(&worker), pending(1));
+    let stale: i64 = worker.read_connection().unwrap().query_row(
+        "SELECT COUNT(*) FROM private_import_members m JOIN private_imports p USING (vault_id,batch_id)
+         WHERE m.batch_id=?1 AND m.kind='command' AND m.owner_id=?2 AND m.result='stale'
+           AND m.question_id=?3 AND m.question_generation=2 AND p.qualifying_member_id IS NULL",
+        [up.batch.as_uuid(), up.rows[0].record.as_uuid(), question_id(&worker)],
+        |r| r.get(0),
+    ).unwrap();
+    assert_eq!(stale, 1);
+}
+
+#[test]
+fn private_import_claim_member_fault_rolls_back_the_answer_and_audit() {
+    let (_dir, worker) = voided_and_raised();
+    let up = upload(&worker, account(&worker, "Other"), &[(1, -700)]);
+    let before = super::import_identity::import_image(&worker);
+    let audit = count(&worker, "SELECT COUNT(*) FROM audit_events");
+    worker
+        .lock()
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_claim BEFORE INSERT ON private_import_members
+         WHEN NEW.result='claim' BEGIN SELECT RAISE(ABORT,'claim member fault'); END;",
+        )
+        .unwrap();
+    let error = worker
+        .dispatch(
+            meta(),
+            WriteCommand::ClaimImportAnyway {
+                question_id: question_id(&worker),
+                generation: 1,
+                source_record_id: up.rows[0].record,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("claim member fault"),
+        "{error:?}"
+    );
+    assert_eq!(question(&worker), pending(1));
+    assert_eq!(count(&worker, "SELECT COUNT(*) FROM audit_events"), audit);
+    assert_eq!(super::import_identity::import_image(&worker), before);
 }
 
 /// The claim names a record, and any record of the batch gives the same stored claim.

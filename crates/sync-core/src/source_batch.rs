@@ -719,3 +719,21 @@ pub fn join(
         records,
     })
 }
+impl SourceBatch {
+    /// Feed the canonical header, runs and records to a local inventory binding,
+    /// without splitting parts or applying transfer limits. The caller frames
+    /// each row and binds the counts. As for `split`, supply rows in id order.
+    ///
+    /// # Errors
+    /// Returns `Malformed` for fields that cannot be encoded canonically.
+    pub fn visit_input(&self, mut visit: impl FnMut(&[u8])) -> Result<(), SourceBatchError> {
+        visit(&canonical(&batch_node(&self.batch))?);
+        for row in &self.runs {
+            visit(&canonical(&run_node(row))?);
+        }
+        for row in &self.records {
+            visit(&canonical(&record_node(row))?);
+        }
+        Ok(())
+    }
+}

@@ -146,7 +146,14 @@ pub fn prepare_rebase<L: LogService>(
     device: &PushDevice<'_>,
     scratch_path: &Path,
 ) -> Result<Option<PreparedRebase>, PrepareError> {
-    prepare_rebase_with(worker, log, None, device, scratch_path)
+    prepare_rebase_with(
+        worker,
+        log,
+        None,
+        device,
+        scratch_path,
+        crate::sync_push::Admission::CURRENT,
+    )
 }
 
 /// [`prepare_rebase`], with the artifact service when the cycle has one.
@@ -156,6 +163,7 @@ pub(crate) fn prepare_rebase_with<L: LogService>(
     artifacts: Option<&ArtifactAccess<'_>>,
     device: &PushDevice<'_>,
     scratch_path: &Path,
+    admission: crate::sync_push::Admission,
 ) -> Result<Option<PreparedRebase>, PrepareError> {
     let vault_id = worker.vault_id().map_err(PushError::from)?.into_bytes();
     if !device.matches_vault(vault_id) {
@@ -163,6 +171,7 @@ pub(crate) fn prepare_rebase_with<L: LogService>(
     }
     let before = worker.capture_preservation()?;
     let local = before.local();
+    admission.check(local)?;
     if local.is_empty() {
         return Ok(None);
     }

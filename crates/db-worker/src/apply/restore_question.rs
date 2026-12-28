@@ -268,25 +268,33 @@ fn resolve_question(
     Ok(())
 }
 
+/// A no-op can mean either a live question or no question at all.
+#[derive(Clone, Copy)]
+pub(crate) enum RaiseEffect {
+    Raised,
+    Pending,
+    Suppressed,
+}
+
 /// Applies `RaiseRestoreQuestion { file_fingerprint }`. Returns the file's question id.
 pub(crate) fn apply_raise(
     tx: &Connection,
     meta: &CommandMeta,
     ids: &DerivedIds,
     file_fingerprint: &str,
-) -> Result<Uuid, DbError> {
+) -> Result<(Uuid, RaiseEffect), DbError> {
     let fingerprint = fingerprint_of(file_fingerprint)?;
     let question = question_id(ids, &fingerprint)?;
     let identities = file_identities(tx, &fingerprint)?;
     // A question is only asked about a file that was imported and whose rows are all voided: a file
     // with an active row is "already imported" and asks nothing.
     if identities.is_empty() || identities.iter().any(|i| !i.voided) {
-        return Ok(question);
+        return Ok((question, RaiseEffect::Suppressed));
     }
     // Nor over rows the person already re-imported: while an interim active copy exists the
     // identities are to be repointed (`apply_repoint`), not asked about (C4(c)).
     if !interim_copies(tx, ids, &fingerprint, &identities)?.is_empty() {
-        return Ok(question);
+        return Ok((question, RaiseEffect::Suppressed));
     }
     let disposition = disposition_id(ids, question)?;
     let at = crate::apply::issued_at_text(meta);
@@ -301,14 +309,14 @@ pub(crate) fn apply_raise(
             )?;
         }
         // A re-upload while the question is pending does not raise the generation.
-        Some(q) if q.pending => return Ok(question),
+        Some(q) if q.pending => return Ok((question, RaiseEffect::Pending)),
         // A claim that won closes the question everywhere (ADR 0074 Addendum J item 9(d)): until a
         // transaction made from the claimed batch has landed, a re-upload's raise reopens nothing, or
         // it would undo the claim before its rows arrive.
         Some(Question {
             claimed_batch: Some(batch),
             ..
-        }) if !rows_landed_from(tx, batch)? => return Ok(question),
+        }) if !rows_landed_from(tx, batch)? => return Ok((question, RaiseEffect::Suppressed)),
         // A resolved question reopens at the next generation, clearing what the answer recorded.
         Some(_) => {
             tx.execute(
@@ -321,7 +329,7 @@ pub(crate) fn apply_raise(
         }
     }
     audit(tx, meta, EVENT_RAISED)?;
-    Ok(question)
+    Ok((question, RaiseEffect::Raised))
 }
 
 /// Applies `DismissRestore { question_id, generation }`: the voided rows stay voided.
@@ -342,6 +350,13 @@ pub(crate) fn apply_dismiss(
     Ok(question_id)
 }
 
+/// The validated upload and the transition made by this invocation, not the
+/// current disposition (which can name the same batch on a stale repeat).
+pub(crate) struct ClaimResult {
+    pub(crate) batch: Uuid,
+    pub(crate) won: bool,
+}
+
 /// Applies `ClaimImportAnyway { question_id, generation, source_record_id }`: the third answer. The
 /// claimant's batch is derived from the record (never carried), must carry the question's fingerprint,
 /// and is stored as `claimed_source_batch_id`, which the row gate compares with each row's own batch.
@@ -352,7 +367,7 @@ pub(crate) fn apply_claim(
     question_id: Uuid,
     generation: u32,
     source_record_id: &SourceRecordId,
-) -> Result<Uuid, DbError> {
+) -> Result<ClaimResult, DbError> {
     require_generation(generation)?;
     let batch: Option<(Uuid, Option<String>)> = tx
         .query_row(
@@ -376,7 +391,10 @@ pub(crate) fn apply_claim(
     }
     let disposition = disposition_id(ids, question_id)?;
     if !pending_at(tx, disposition, generation)? {
-        return Ok(question_id);
+        return Ok(ClaimResult {
+            batch: batch_id,
+            won: false,
+        });
     }
     resolve_question(
         tx,
@@ -387,7 +405,10 @@ pub(crate) fn apply_claim(
         Some(&format!("claimed by batch {batch_id}")),
     )?;
     audit(tx, meta, EVENT_CLAIMED)?;
-    Ok(question_id)
+    Ok(ClaimResult {
+        batch: batch_id,
+        won: true,
+    })
 }
 
 /// Applies `ConfirmRestore { question_id, file_fingerprint, generation }`: a fresh copy of every voided
@@ -401,7 +422,7 @@ pub(crate) fn apply_confirm(
     question_id: Uuid,
     file_fingerprint: &str,
     generation: u32,
-) -> Result<Uuid, DbError> {
+) -> Result<Vec<Uuid>, DbError> {
     require_generation(generation)?;
     let fingerprint = fingerprint_of(file_fingerprint)?;
     if self::question_id(ids, &fingerprint)? != question_id {
@@ -409,17 +430,19 @@ pub(crate) fn apply_confirm(
     }
     let disposition = disposition_id(ids, question_id)?;
     if !pending_at(tx, disposition, generation)? {
-        return Ok(question_id);
+        return Ok(Vec::new());
     }
+    let mut originals = Vec::new();
     for identity in file_identities(tx, &fingerprint)?
         .iter()
         .filter(|i| i.voided)
     {
         copy_voided(tx, meta, ids, &fingerprint, generation, identity)?;
+        originals.push(identity.transaction_id);
     }
     resolve_question(tx, meta, disposition, "restored", None, None)?;
     audit(tx, meta, EVENT_RESTORED)?;
-    Ok(question_id)
+    Ok(originals)
 }
 
 /// Commit a copy of `identity`'s voided transaction and point the identity at it.
@@ -633,11 +656,12 @@ pub(crate) fn apply_repoint(
     meta: &CommandMeta,
     ids: &DerivedIds,
     file_fingerprint: &str,
-) -> Result<Uuid, DbError> {
+) -> Result<(Uuid, Vec<Uuid>), DbError> {
     let fingerprint = fingerprint_of(file_fingerprint)?;
     let question = question_id(ids, &fingerprint)?;
     let identities = file_identities(tx, &fingerprint)?;
     let copies = interim_copies(tx, ids, &fingerprint, &identities)?;
+    let mut batches = Vec::new();
     let now = crate::apply::issued_at_text(meta);
     for (identity_id, _ordinal, copy) in &copies {
         let snapshot = Snapshot::of_transaction(tx, *copy)?
@@ -653,6 +677,7 @@ pub(crate) fn apply_repoint(
             [copy],
             |r| r.get(0),
         )?;
+        batches.push(batch);
         put_committed_decision(
             tx,
             ids,
@@ -666,7 +691,7 @@ pub(crate) fn apply_repoint(
     if !copies.is_empty() {
         audit(tx, meta, EVENT_REPOINTED)?;
     }
-    Ok(question)
+    Ok((question, batches))
 }
 
 /// What a file's identities say about uploading it again (read-only, class 1 and 1b only). The file

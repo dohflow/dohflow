@@ -104,7 +104,7 @@ pub(crate) fn apply_commit_imported_transaction(
     forced: &bool,
     identity: &Option<crate::ImportIdentityClaim>,
     authorization: &Option<crate::RestoreAuthorization>,
-) -> Result<Uuid, DbError> {
+) -> Result<(Uuid, import_identity::CommitResult), DbError> {
     if amount.is_zero() {
         return Err(DbError::reject(
             RejectCode::PayloadInvalid,
@@ -188,7 +188,9 @@ pub(crate) fn apply_commit_imported_transaction(
             amount,
             authorization,
         )? {
-            import_identity::Resolution::Settled(existing) => return Ok(existing),
+            import_identity::Resolution::Settled(existing, result) => {
+                return Ok((existing, result))
+            }
             import_identity::Resolution::Commit(new) => Some(new),
         },
         // An authorization names a restore question answered for a file identity: without one the
@@ -205,7 +207,10 @@ pub(crate) fn apply_commit_imported_transaction(
         |r| r.get(0),
     )?;
     if already {
-        return Ok(transaction_id.as_uuid());
+        return Ok((
+            transaction_id.as_uuid(),
+            import_identity::CommitResult::AlreadyPresent,
+        ));
     }
 
     // Balance the signed amount against the sign-routed system counter-account (mirrors
@@ -299,7 +304,10 @@ pub(crate) fn apply_commit_imported_transaction(
         },
         &now,
     )?;
-    Ok(transaction_id.as_uuid())
+    Ok((
+        transaction_id.as_uuid(),
+        import_identity::CommitResult::NewTransaction,
+    ))
 }
 
 /// The errors the staged-row operations raise, in one place: the retired commit and skip, and the
@@ -543,16 +551,68 @@ pub(crate) fn commit_target(
     }))
 }
 
+/// The branch taken by generic dispatch, before any subsequent workflow mark.
+pub(crate) enum StagedOutcome {
+    Committed { transaction_id: Uuid },
+    Flagged,
+    Skipped,
+}
+
+pub(crate) struct StagedResult {
+    pub(crate) staged_id: Uuid,
+    pub(crate) record: Uuid,
+    pub(crate) outcome: StagedOutcome,
+}
+
+/// What a member keeps of a [`StagedResult`]. Written out flat: the payload scan refuses
+/// serde's buffering representations anywhere in this crate.
+#[derive(serde::Serialize)]
+pub(crate) struct StagedImage {
+    staged_id: Uuid,
+    record: Uuid,
+    outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transaction_id: Option<Uuid>,
+}
+
+impl StagedResult {
+    pub(crate) fn image(&self) -> StagedImage {
+        let (outcome, transaction_id) = match self.outcome {
+            StagedOutcome::Committed { transaction_id } => ("committed", Some(transaction_id)),
+            StagedOutcome::Flagged => ("flagged", None),
+            StagedOutcome::Skipped => ("skipped", None),
+        };
+        StagedImage {
+            staged_id: self.staged_id,
+            record: self.record,
+            outcome,
+            transaction_id,
+        }
+    }
+
+    pub(crate) fn entity(&self) -> Uuid {
+        match self.outcome {
+            StagedOutcome::Committed { transaction_id } => transaction_id,
+            StagedOutcome::Flagged | StagedOutcome::Skipped => self.staged_id,
+        }
+    }
+}
+
 pub(crate) fn apply_commit_staged(
     tx: &Connection,
     meta: &CommandMeta,
     ids: &core_ids::DerivedIds,
     staged_transaction_id: &StagedTransactionId,
     force: &bool,
-) -> Result<Uuid, DbError> {
-    let entity_id = {
+) -> Result<StagedResult, DbError> {
+    let effect = {
         let staged = ingestion::read_staged_transaction(tx, staged_transaction_id.as_uuid())?
             .ok_or_else(staged_missing)?;
+        let result = |outcome| StagedResult {
+            staged_id: staged.id,
+            record: staged.source_record_id,
+            outcome,
+        };
         if staged.commit_status == "committed" {
             return Err(staged_already_committed());
         }
@@ -588,7 +648,7 @@ pub(crate) fn apply_commit_staged(
                 "duplicate of an already-committed transaction",
                 Some(matched_txn),
             )?;
-            staged.id
+            StagedOutcome::Flagged
         } else if let Some((reason, matched_txn)) = cross_source_reason(tx, &staged, force)? {
             // Cross-source heuristic (ADR 0014 §3 addendum, personal-cfo-tevp):
             // fingerprints are source-shaped and never match across sources, so
@@ -597,7 +657,7 @@ pub(crate) fn apply_commit_staged(
             // FLAGGED for review — same-source rows are exempt (the source
             // itself vouches distinct rows are distinct transactions).
             ingestion::flag_staged_duplicate(tx, staged.id, reason, Some(matched_txn))?;
-            staged.id
+            StagedOutcome::Flagged
         } else {
             let target = match commit_target(tx, &staged)? {
                 Ok(target) => target,
@@ -609,7 +669,7 @@ pub(crate) fn apply_commit_staged(
                 Err(problem) if !*force => {
                     ingestion::flag_staged_for_review(tx, staged.id, problem.reason(), None)?;
                     money_inbox::rebuild_in(tx, &crate::apply::issued_at_text(meta))?;
-                    return Ok(staged.id);
+                    return Ok(result(StagedOutcome::Flagged));
                 }
                 Err(problem) => return Err(problem.error()),
             };
@@ -712,15 +772,17 @@ pub(crate) fn apply_commit_staged(
                 },
                 &crate::apply::issued_at_text(meta),
             )?;
-            txn_id.as_uuid()
+            StagedOutcome::Committed {
+                transaction_id: txn_id.as_uuid(),
+            }
         };
 
         // Refresh the Money Inbox projection so a newly-flagged duplicate gains
         // an item and a committed row drops out (ADR 0014 §7, personal-cfo-dsq).
         money_inbox::rebuild_in(tx, &crate::apply::issued_at_text(meta))?;
-        committed_or_flagged
+        result(committed_or_flagged)
     };
-    Ok(entity_id)
+    Ok(effect)
 }
 
 /// Applies [`WriteCommand::SkipStaged`].
@@ -729,8 +791,8 @@ pub(crate) fn apply_skip_staged(
     meta: &CommandMeta,
     _ids: &core_ids::DerivedIds,
     staged_transaction_id: &StagedTransactionId,
-) -> Result<Uuid, DbError> {
-    let entity_id = {
+) -> Result<StagedResult, DbError> {
+    let effect = {
         let staged = ingestion::read_staged_transaction(tx, staged_transaction_id.as_uuid())?
             .ok_or_else(staged_missing)?;
         if staged.commit_status == "committed" {
@@ -742,9 +804,13 @@ pub(crate) fn apply_skip_staged(
         ingestion::mark_staged_skipped(tx, staged.id)?;
         // The skipped row is no longer flagged, so the next rebuild drops it.
         money_inbox::rebuild_in(tx, &crate::apply::issued_at_text(meta))?;
-        staged.id
+        StagedResult {
+            staged_id: staged.id,
+            record: staged.source_record_id,
+            outcome: StagedOutcome::Skipped,
+        }
     };
-    Ok(entity_id)
+    Ok(effect)
 }
 
 #[cfg(test)]

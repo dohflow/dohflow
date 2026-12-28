@@ -33,12 +33,22 @@ use crate::{
 /// The audit event recorded when two commits of one identity meet.
 pub(crate) const IMPORT_MERGED_EVENT: &str = "import.identity_merged";
 
+/// Original branch, independent of whether a content-keyed decision was already present.
+#[derive(Clone, Copy)]
+pub(crate) enum CommitResult {
+    NewTransaction,
+    AlreadyPresent,
+    Voided,
+    Merged,
+    Conflict,
+}
+
 /// What the commit does with a claimed identity.
 pub(crate) enum Resolution {
     /// No identity row: commit the transaction, then record this identity.
     Commit(Box<NewIdentity>),
     /// The identity decided the command: nothing more is written. The transaction to return.
-    Settled(Uuid),
+    Settled(Uuid, CommitResult),
 }
 
 /// The identity to record after a commit, with the snapshot a later commit is compared against.
@@ -336,7 +346,7 @@ pub(crate) fn resolve(
                 supersede: true,
             })));
         }
-        return Ok(Resolution::Settled(held_transaction));
+        return Ok(Resolution::Settled(held_transaction, CommitResult::Voided));
     }
     let changed = changed_fields(&claim.components, &held_snapshot, &snapshot);
     if changed.is_empty() {
@@ -348,14 +358,17 @@ pub(crate) fn resolve(
             held_transaction,
             source.batch_id,
         )?;
-        return Ok(Resolution::Settled(held_transaction));
+        return Ok(Resolution::Settled(held_transaction, CommitResult::Merged));
     }
     let kind = match claim.components {
         ImportIdentityComponents::Provider { .. } => "provider_revision",
         ImportIdentityComponents::File { .. } => "file_row_conflict",
     };
     record_disposition(tx, meta, ids, claim.identity_id, kind, &changed)?;
-    Ok(Resolution::Settled(held_transaction))
+    Ok(Resolution::Settled(
+        held_transaction,
+        CommitResult::Conflict,
+    ))
 }
 
 /// The row gate (ADR 0074 Addendum J item 9(b)): the row carries an authorization, and the one

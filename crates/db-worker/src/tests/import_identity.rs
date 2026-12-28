@@ -20,6 +20,8 @@ use crate::{
     WriteCommand,
 };
 
+mod direct;
+
 const CONNECTION: u128 = 0x0198_c2c1_5f0a_7c3d_8a4e_9b1d_0000_0c01;
 pub(super) const FINGERPRINT: &str =
     "sha256:2c30d6d4f9c6954bfc4f2e31460da5660e8d4aa9d893b6228eddc467516a6830";
@@ -222,6 +224,364 @@ pub(super) fn rejected(result: Result<crate::Outcome, DbError>) -> RejectCode {
         Err(DbError::Rejected { code, .. }) => code,
         other => panic!("expected a deterministic rejection, got {other:?}"),
     }
+}
+
+#[test]
+fn private_import_tracks_the_effective_record_and_direct_run_across_reopen() {
+    let (dir, worker) = worker();
+    let vault = worker.vault_id().unwrap();
+    let (batch, record, _) = stage(&worker, "csv", Some(FINGERPRINT), None, None, "{}");
+    let requested = SourceRecordId::new();
+    let alias = meta();
+    let attach = WriteCommand::AttachSourceRecord {
+        id: requested,
+        batch_id: batch,
+        external_id: None,
+        source_hash: format!("sha256:{}", record.as_uuid()),
+        normalized_json: "{}".to_owned(),
+        parse_confidence_bps: Some(10_000),
+    };
+    worker.dispatch(alias.clone(), attach.clone()).unwrap();
+    worker
+        .record_parser_run(
+            batch.as_uuid(),
+            &importer_core::ParserRunReport {
+                plugin_id: "generic-csv",
+                plugin_version: "1.0.0".into(),
+                status: importer_core::RunStatus::Ok,
+                bytes_in: 128,
+                records_out: 1,
+                limit_hit: None,
+                duration_ms: 1,
+            },
+        )
+        .unwrap();
+    drop(worker);
+    let worker = DbWorker::open(dir.path().join("test.vault"), super::KEY).unwrap();
+    let conn = worker.read_connection().unwrap();
+    let revision = || {
+        conn.query_row(
+            "SELECT p.revision FROM private_imports p
+         JOIN private_import_epoch e ON e.vault_id=p.vault_id
+         JOIN private_import_members c ON c.vault_id=p.vault_id AND c.batch_id=p.batch_id
+         WHERE p.vault_id=?1 AND p.batch_id=?2 AND e.boundary_op_seq=0
+           AND p.phase='open' AND p.qualifying_member_id IS NULL
+           AND c.kind='command' AND c.member_id=p.create_command_id AND c.result='applied'",
+            [vault, batch.as_uuid()],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    let before = revision();
+    assert!(matches!(
+        worker.dispatch(alias.clone(), attach).unwrap(),
+        crate::Outcome::Replayed { .. }
+    ));
+    assert_eq!(revision(), before, "memo retry must not advance history");
+    assert_eq!(count(&worker, "SELECT COUNT(*) FROM source_records"), 1);
+    assert_eq!(
+        count(
+            &worker,
+            "SELECT COUNT(*) FROM private_import_members WHERE kind='record'"
+        ),
+        1
+    );
+    let effective: Uuid = conn
+        .query_row(
+            "SELECT r.member_id FROM private_import_members c
+         JOIN private_import_members r USING (vault_id,batch_id)
+         WHERE c.kind='command' AND c.member_id=?1 AND c.requested_id=?2
+           AND c.result='applied' AND c.owner_id=r.member_id AND r.kind='record'",
+            [alias.command_id, requested.as_uuid()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(effective, record.as_uuid());
+    assert_eq!(
+        count(
+            &worker,
+            "SELECT COUNT(*) FROM private_import_members m
+        JOIN parser_runs r ON r.id=m.member_id AND r.source_batch_id=m.batch_id
+        WHERE m.kind='parser_run' AND m.direct_writer='record_parser_run'"
+        ),
+        1
+    );
+}
+
+#[test]
+fn private_import_keeps_each_original_match_even_when_the_merged_decision_already_exists() {
+    type Decision = (
+        String,
+        Option<Uuid>,
+        Option<String>,
+        Option<Uuid>,
+        Option<Uuid>,
+    );
+    let (_dir, worker) = worker();
+    let account = account(&worker, "Checking");
+    for (minor, result, qualifies) in [
+        (-1234, "new_transaction", true),
+        (-1234, "merged", true),
+        (-1234, "merged", true),
+        (-1300, "conflict", false),
+        (-1234, "voided", false),
+    ] {
+        let (_, commit) = provider_row(&worker, account, "TXN-1", minor, "COFFEE");
+        let WriteCommand::CommitImportedTransaction {
+            transaction_id,
+            source_record_id,
+            ..
+        } = &commit
+        else {
+            unreachable!()
+        };
+        if result == "voided" {
+            worker
+                .dispatch(
+                    meta(),
+                    WriteCommand::VoidTransaction {
+                        transaction_id: *transaction_id,
+                    },
+                )
+                .unwrap();
+        }
+        let issued = meta();
+        worker.dispatch(issued.clone(), commit.clone()).unwrap();
+        let conn = worker.read_connection().unwrap();
+        let decision = || -> Decision {
+            conn.query_row(
+                "SELECT m.result,p.qualifying_member_id,p.qualifying_outcome,
+                    p.qualifying_record_id,p.qualifying_transaction_id
+               FROM private_imports p JOIN private_import_members m USING (vault_id,batch_id)
+               JOIN source_records r ON r.source_batch_id=p.batch_id
+              WHERE m.kind='command' AND m.member_id=?1 AND m.correlation_id=?2
+                AND r.id=?3 AND p.phase='open'",
+                [
+                    issued.command_id,
+                    issued.correlation_id,
+                    source_record_id.as_uuid(),
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap()
+        };
+        let actual = decision();
+        assert!(matches!(
+            worker.dispatch(issued.clone(), commit.clone()).unwrap(),
+            crate::Outcome::Replayed { .. }
+        ));
+        assert_eq!(decision(), actual);
+        assert_eq!(
+            actual,
+            (
+                result.to_owned(),
+                qualifies.then_some(issued.command_id),
+                qualifies.then(|| result.to_owned()),
+                qualifies.then_some(source_record_id.as_uuid()),
+                qualifies.then_some(transaction_id.as_uuid())
+            )
+        );
+    }
+    assert_eq!(imported_transactions(&worker), 1);
+    assert_eq!(
+        count(
+            &worker,
+            "SELECT COUNT(*) FROM dedupe_decisions WHERE decision='merged'"
+        ),
+        1
+    );
+}
+
+// Compare whole rows, including revision, qualification and the original evidence.
+type ImportRow = Vec<rusqlite::types::Value>;
+
+pub(super) fn import_image(worker: &DbWorker) -> [Vec<ImportRow>; 9] {
+    let guard = worker.lock();
+    [
+        "SELECT * FROM source_batches ORDER BY id",
+        "SELECT * FROM source_records ORDER BY id",
+        "SELECT * FROM parser_runs ORDER BY id",
+        "SELECT * FROM private_imports ORDER BY batch_id",
+        "SELECT * FROM private_import_members ORDER BY batch_id,ordinal",
+        "SELECT * FROM private_import_discards ORDER BY action_id",
+        "SELECT * FROM operation_log ORDER BY op_seq",
+        "SELECT * FROM command_idempotency_keys ORDER BY 1,2",
+        "SELECT * FROM sync_outbox ORDER BY op_seq",
+    ]
+    .map(|sql| {
+        let mut stmt = guard.conn.prepare(sql).unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                (0..row.as_ref().column_count())
+                    .map(|i| row.get(i))
+                    .collect::<rusqlite::Result<ImportRow>>()
+            })
+            .unwrap();
+        rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    })
+}
+
+#[test]
+fn private_import_errors_are_not_command_refusals_during_rebase() {
+    for error in [
+        DbError::PrivateImportHistory,
+        DbError::PrivateImportInvariant,
+        DbError::PrivateImportClosed,
+        DbError::PrivateImportRetired,
+    ] {
+        assert!(!crate::rebase::is_command_refusal(&error), "{error:?}");
+    }
+    assert!(crate::rebase::is_command_refusal(
+        &DbError::InvalidIdempotencyKey
+    ));
+}
+
+#[test]
+fn private_import_alias_digest_mismatch_rolls_back_the_command_member() {
+    let (_dir, worker) = worker();
+    // Exercise the existing outbox writer too, not only an always-empty table.
+    worker
+        .lock()
+        .conn
+        .execute_batch(
+            "INSERT INTO sync_base (singleton,base_seq,base_digest,state,updated_at)
+         VALUES (1,7,zeroblob(32),'Ready','2026-11-04T00:00:00Z')",
+        )
+        .unwrap();
+    let (_, _, mut commands) = stage(&worker, "csv", Some(FINGERPRINT), None, None, "{}");
+    let mut alias = commands.pop().unwrap();
+    let WriteCommand::AttachSourceRecord { id, .. } = &mut alias else {
+        unreachable!()
+    };
+    *id = SourceRecordId::new();
+    worker.dispatch(meta(), alias.clone()).unwrap();
+    assert!(count(&worker, "SELECT COUNT(*) FROM sync_outbox") > 0);
+    assert_eq!(
+        worker
+            .lock()
+            .conn
+            .execute(
+                "UPDATE private_import_members SET content_digest=zeroblob(32) WHERE kind='record'",
+                [],
+            )
+            .unwrap(),
+        1
+    );
+    let before = import_image(&worker);
+    let error = worker.dispatch(meta(), alias).unwrap_err();
+    assert_eq!(import_image(&worker), before);
+    assert_eq!(error.apply_failure_code(), None);
+    assert!(matches!(error, DbError::PrivateImportHistory), "{error:?}");
+}
+
+fn workflow_update(batch_id: SourceBatchId) -> WriteCommand {
+    WriteCommand::UpdateBatchState {
+        batch_id,
+        status: "staged".to_owned(),
+        staged_count: 1,
+        committed_count: 0,
+        skipped_count: 0,
+    }
+}
+
+#[test]
+fn private_import_closed_input_rolls_back_parser_run_but_allows_workflow() {
+    for close in [
+        "UPDATE private_imports SET phase='finished',input_digest=zeroblob(32),
+         record_count=1,run_count=1",
+        "UPDATE private_imports SET phase='failed'",
+    ] {
+        let (_dir, worker) = worker();
+        let (batch, _, _) = stage(&worker, "csv", Some(FINGERPRINT), None, None, "{}");
+        let report = importer_core::ParserRunReport {
+            plugin_id: "generic-csv",
+            plugin_version: "1.0.0".into(),
+            status: importer_core::RunStatus::Ok,
+            bytes_in: 128,
+            records_out: 1,
+            limit_hit: None,
+            duration_ms: 1,
+        };
+        worker.record_parser_run(batch.as_uuid(), &report).unwrap();
+        assert_eq!(worker.lock().conn.execute(close, []).unwrap(), 1);
+        let before = import_image(&worker);
+        let error = worker
+            .record_parser_run(batch.as_uuid(), &report)
+            .unwrap_err();
+        assert_eq!(import_image(&worker), before);
+        assert_eq!(error.apply_failure_code(), None);
+        assert!(matches!(error, DbError::PrivateImportClosed), "{error:?}");
+        let update = meta();
+        worker
+            .dispatch(update.clone(), workflow_update(batch))
+            .unwrap();
+        let result: String = worker
+            .lock()
+            .conn
+            .query_row(
+                "SELECT result FROM private_import_members WHERE member_id=?1 AND kind='command'",
+                [update.command_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(result, "applied");
+    }
+}
+
+#[test]
+fn private_import_retirement_rolls_back_even_a_workflow_update() {
+    let (_dir, worker) = worker();
+    let (batch, _, _) = stage(&worker, "csv", Some(FINGERPRINT), None, None, "{}");
+    // Keep the domain batch present so the update reaches the local retirement check.
+    assert_eq!(
+        worker
+            .lock()
+            .conn
+            .execute(
+                "INSERT INTO private_import_discards
+         (vault_id,local_origin,batch_id,action_id,cause,captured_revision,member_digest,
+          command_count,record_count,run_count,staged_count,removed_count,discarded_at)
+         SELECT vault_id,local_origin,batch_id,?1,'explicit',revision,zeroblob(32),
+                2,1,0,0,0,'2026-11-04T00:00:00Z' FROM private_imports",
+                [meta().command_id],
+            )
+            .unwrap(),
+        1
+    );
+    let before = import_image(&worker);
+    let error = worker.dispatch(meta(), workflow_update(batch)).unwrap_err();
+    assert_eq!(import_image(&worker), before);
+    assert_eq!(error.apply_failure_code(), None);
+    assert!(matches!(error, DbError::PrivateImportRetired), "{error:?}");
+}
+
+#[test]
+fn private_import_member_failure_rolls_back_the_qualifying_effect_and_memo() {
+    let (_dir, worker) = worker();
+    let account = account(&worker, "Checking");
+    let (_, commit) = provider_row(&worker, account, "TXN-1", -1234, "COFFEE");
+    let keys = worker.idempotency_key_count().unwrap();
+    let log = count(&worker, "SELECT COUNT(*) FROM operation_log");
+    worker
+        .lock()
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_member BEFORE INSERT ON private_import_members
+         WHEN NEW.result='new_transaction' BEGIN SELECT RAISE(ABORT,'member fault'); END;",
+        )
+        .unwrap();
+    let error = worker.dispatch(meta(), commit).unwrap_err();
+    assert!(error.to_string().contains("member fault"), "{error:?}");
+    assert_eq!(imported_transactions(&worker), 0);
+    assert_eq!(worker.idempotency_key_count().unwrap(), keys);
+    assert_eq!(count(&worker, "SELECT COUNT(*) FROM operation_log"), log);
+    assert_eq!(
+        count(
+            &worker,
+            "SELECT COUNT(*) FROM private_imports WHERE qualifying_member_id IS NOT NULL"
+        ),
+        0
+    );
 }
 
 #[test]
