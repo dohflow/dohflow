@@ -1197,6 +1197,112 @@ fn private_raise_fault_rolls_back_the_transition_and_answer_fault_preserves_mone
 }
 
 #[test]
+fn replay_pending_to_reopened_binds_the_answer_to_the_upload() {
+    changed_raise_replay(true, false);
+}
+
+#[test]
+fn replay_reopened_to_pending_keeps_the_peer_answer_independent_despite_old_audit() {
+    changed_raise_replay(false, false);
+}
+
+#[test]
+fn replay_with_damaged_upload_ownership_holds_the_answer_atomically() {
+    changed_raise_replay(true, true);
+}
+
+fn changed_raise_replay(was_pending: bool, damage: bool) {
+    let (dir, live) = worker();
+    let target = account(&live, "Checking");
+    let first = imported(&live, target, &[(1, -700)]);
+    void(&live, first.ledger_id(&live, 1));
+    let peer_raise = WriteCommand::RaiseRestoreQuestion {
+        file_fingerprint: FINGERPRINT.into(),
+    };
+    pulled(&live, 4, peer_raise.clone());
+    if !was_pending {
+        pulled_dismiss(&live, 5, 1);
+    }
+    live.initialize_base_image(5).unwrap();
+    let held = upload(&live, target, &[(1, -700)]);
+    let original = meta();
+    live.stage_file_batch(
+        held.batch.as_uuid(),
+        &importer_core::ParsedBatch {
+            source_format: "csv".into(),
+            accounts: vec![],
+            records: vec![],
+            warnings: vec![],
+            skipped: vec![],
+        },
+        &crate::FileImportTarget::Single(target.as_uuid()),
+        Some((original.clone(), FINGERPRINT.into())),
+    )
+    .unwrap();
+    let evidence = |w: &DbWorker| {
+        w.read_connection().unwrap().query_row(
+        "SELECT question_generation,pre_effect_image FROM private_import_members WHERE kind='command' AND member_id=?1 AND batch_id=?2",
+        [original.command_id,held.batch.as_uuid()],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?))).unwrap()
+    };
+    let saved = evidence(&live);
+    assert_eq!(saved.0, if was_pending { 1 } else { 2 });
+    let image = live.capture_preservation().unwrap();
+    let mut scratch = live
+        .rollback_to(5, &dir.path().join("trial-raise.db"))
+        .unwrap();
+    if was_pending {
+        pulled_dismiss(scratch.worker(), 6, 1);
+    } else {
+        pulled(scratch.worker(), 6, peer_raise);
+    }
+    let done = scratch.rebase_local(image.local()).unwrap();
+    assert_eq!(done.plan.queued().count(), 0);
+    scratch.overlay_class3(&image).unwrap();
+    let w = scratch.worker();
+    assert_eq!(question(w), pending(2));
+    assert_eq!(evidence(w), saved);
+    assert_eq!(w.read_connection().unwrap().query_row("SELECT count(*) FROM audit_events WHERE event_type='import.restore_question_raised' AND command_id=?1",[original.command_id],|r|r.get::<_,i64>(0)).unwrap(),1);
+    if damage {
+        w.lock().conn.execute("UPDATE private_import_members SET owner_id=NULL WHERE kind='command' AND member_id=?1",[original.command_id]).unwrap();
+    }
+    let before = super::import_identity::import_image(w);
+    let answer = meta();
+    let result = w.dispatch(
+        answer.clone(),
+        WriteCommand::DismissRestore {
+            question_id: question_id(w),
+            generation: 2,
+        },
+    );
+    if damage {
+        assert!(matches!(result, Err(crate::DbError::PrivateImportHistory)));
+        assert_eq!(before, super::import_identity::import_image(w));
+        assert_eq!(question(w), pending(2));
+        return;
+    }
+    result.unwrap();
+    assert_eq!(question(w).unwrap().2.as_deref(), Some("dismissed"));
+    assert_eq!(evidence(w), saved);
+    let conn = w.read_connection().unwrap();
+    let mut stmt = conn.prepare("SELECT batch_id,question_generation FROM private_import_members WHERE kind='command' AND member_id=?1").unwrap();
+    let parents = stmt
+        .query_map([answer.command_id], |r| {
+            Ok((r.get::<_, Uuid>(0)?, r.get::<_, i64>(1)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        parents,
+        if was_pending {
+            vec![(held.batch.as_uuid(), 2)]
+        } else {
+            vec![]
+        }
+    );
+}
+
+#[test]
 fn private_pending_upload_does_not_own_an_answer_to_a_pulled_question() {
     let (_dir, worker) = worker();
     let target = account(&worker, "Checking");

@@ -170,6 +170,115 @@ fn staged_commit_refuses_a_changed_plan_input_before_qualification() {
     assert_eq!(before, import_image(&worker));
 }
 
+#[test]
+fn generic_staged_dispatch_records_flags_skips_and_only_qualifies_the_insert() {
+    use crate::WriteCommand::{CommitStaged, SkipStaged};
+    let (_dir, worker) = worker();
+    let target = account(&worker, "Checking").as_uuid();
+    for (force, skip, status, result) in [
+        (true, false, "committed", "new_transaction"),
+        (false, false, "flagged", "applied"),
+        (false, true, "skipped", "applied"),
+    ] {
+        let (batch, prior, _) = stage(&worker, "csv", Some(FINGERPRINT), None, Some("prior"), "{}");
+        let batch = batch.as_uuid();
+        let staged = worker
+            .stage_parsed_batch(batch, &parsed("csv", prior.as_uuid()), target)
+            .unwrap()[0];
+        let staged_transaction_id = core_ledger::StagedTransactionId::from_uuid(staged);
+        let command = if skip {
+            SkipStaged {
+                staged_transaction_id,
+            }
+        } else {
+            CommitStaged {
+                staged_transaction_id,
+                force,
+            }
+        };
+        let meta = super::meta();
+        let revision = worker.import_revision(batch).unwrap();
+        worker.dispatch(meta.clone(), command.clone()).unwrap();
+        let recorded: bool = worker.read_connection().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM private_imports p JOIN private_import_members m USING(vault_id,batch_id)
+             JOIN staged_transactions s ON s.source_record_id=m.owner_id
+             WHERE p.batch_id=?1 AND m.kind='command' AND m.member_id=?2 AND s.id=?3 AND m.owner_id=?4
+               AND s.commit_status=?5 AND m.result=?6 AND m.ordinal=p.revision AND p.revision=?7
+               AND json_extract(CAST(m.pre_effect_image AS TEXT),'$.staged_id')=?8
+               AND json_extract(CAST(m.pre_effect_image AS TEXT),'$.outcome')=?5
+               AND CASE WHEN ?5='committed' THEN p.qualifying_member_id=m.member_id
+                 AND p.qualifying_record_id=m.owner_id AND p.qualifying_transaction_id=s.committed_transaction_id
+                 AND p.qualifying_outcome=m.result ELSE p.qualifying_member_id IS NULL END)",
+            rusqlite::params![batch,meta.command_id,staged,prior.as_uuid(),status,result,revision+1,staged.to_string()], |r|r.get(0)).unwrap();
+        assert!(recorded, "{status}");
+        let before = import_image(&worker);
+        assert!(matches!(
+            worker.dispatch(meta, command),
+            Ok(crate::Outcome::Replayed { .. })
+        ));
+        assert_eq!(before, import_image(&worker));
+    }
+    assert_eq!(
+        count(
+            &worker,
+            "SELECT count(*) FROM source_provenance_links WHERE relationship='created_from'"
+        ),
+        1
+    );
+}
+
+#[test]
+fn generic_staged_member_fault_rolls_back_the_row_money_and_memo() {
+    let (_dir, worker) = worker();
+    let target = account(&worker, "Checking").as_uuid();
+    let (batch, prior, _) = stage(&worker, "csv", Some(FINGERPRINT), None, Some("prior"), "{}");
+    let id = worker
+        .stage_parsed_batch(batch.as_uuid(), &parsed("csv", prior.as_uuid()), target)
+        .unwrap()[0];
+    let staged_transaction_id = core_ledger::StagedTransactionId::from_uuid(id);
+    let status = || {
+        worker
+            .read_connection()
+            .unwrap()
+            .query_row(
+                "SELECT commit_status FROM staged_transactions WHERE id=?1",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    let old = status();
+    let before = import_image(&worker);
+    let money = count(&worker, "SELECT count(*) FROM ledger_transactions");
+    worker.lock().conn.execute_batch("CREATE TEMP TRIGGER staged_fault BEFORE INSERT ON private_import_members BEGIN SELECT RAISE(ABORT,'staged fault'); END;").unwrap();
+    for cmd in [
+        crate::WriteCommand::CommitStaged {
+            staged_transaction_id,
+            force: true,
+        },
+        crate::WriteCommand::SkipStaged {
+            staged_transaction_id,
+        },
+    ] {
+        assert!(worker
+            .dispatch(super::meta(), cmd)
+            .unwrap_err()
+            .to_string()
+            .contains("staged fault"));
+        assert_eq!(old, status());
+        assert_eq!(before, import_image(&worker));
+        assert_eq!(
+            money,
+            count(&worker, "SELECT count(*) FROM ledger_transactions")
+        );
+        assert_eq!(
+            count(&worker, "SELECT count(*) FROM source_provenance_links"),
+            0
+        );
+        assert_eq!(count(&worker, "SELECT count(*) FROM dedupe_decisions"), 0);
+    }
+}
+
 fn connector(worker: &DbWorker) -> (core_ledger::SourceBatchId, core_ledger::SourceRecordId) {
     let (batch, prior, _) = stage(
         worker,
