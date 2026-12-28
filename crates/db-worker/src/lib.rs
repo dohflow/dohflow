@@ -2857,6 +2857,38 @@ impl DbWorker {
         &self,
         cause: Option<&CommandMeta>,
     ) -> Result<u32, DbError> {
+        self.run_merchant_memory(cause, None)
+    }
+
+    /// Apply the merchant work of this exact producer, not every operation
+    /// sharing a correlation or reusing its seed.
+    ///
+    /// # Errors
+    /// Refuses changed ownership or a dispatch failure.
+    pub fn apply_import_merchant_memory(
+        &self,
+        cause: &CommandMeta,
+        batch: Uuid,
+    ) -> Result<u32, DbError> {
+        self.run_merchant_memory(Some(cause), Some(batch))
+    }
+
+    fn run_merchant_memory(
+        &self,
+        cause: Option<&CommandMeta>,
+        batch: Option<Uuid>,
+    ) -> Result<u32, DbError> {
+        let dispatch = |meta, cmd, revision| {
+            self.dispatch_with_effect(
+                meta,
+                cmd,
+                Fault::None,
+                batch
+                    .zip(revision)
+                    .map(|(id, rev)| LocalEffect::Merchant(id, rev)),
+            )
+        };
+        let mut revision = batch.map(|id| self.import_revision(id)).transpose()?;
         let meta = || {
             let mut meta = connectors::local_meta(ActorType::User, "user");
             if let Some(cause) = cause {
@@ -2871,12 +2903,16 @@ impl DbWorker {
             .plan_merchant_anchors()?
             .chunks(apply::merchant_cmds::MAX_MERCHANT_COMMAND_ENTRIES)
         {
-            self.dispatch(
+            dispatch(
                 meta(),
                 WriteCommand::MintMerchantAnchors {
                     anchors: chunk.to_vec(),
                 },
+                revision,
             )?;
+            if let Some(r) = &mut revision {
+                *r += 1;
+            }
         }
         let mut applied = 0u32;
         for chunk in self
@@ -2885,12 +2921,16 @@ impl DbWorker {
         {
             let meta = meta();
             let assigned_at = apply::issued_at_text(&meta);
-            self.dispatch(
+            dispatch(
                 meta,
                 WriteCommand::ApplyMerchantMemory {
                     assignments: chunk.to_vec(),
                 },
+                revision,
             )?;
+            if let Some(r) = &mut revision {
+                *r += 1;
+            }
             // What the command wrote, not what it was asked to: it skips a transaction that was
             // voided or categorized between the plan and the apply.
             let written: i64 = self.read_connection()?.query_row(
@@ -4543,8 +4583,14 @@ impl DbWorker {
             None
         };
         tx.commit()?;
+        #[cfg(test)]
+        let interleave = guard.after_sync_staging.take();
         drop(guard);
         if let Some((meta, file_fingerprint, cursor)) = held {
+            #[cfg(test)]
+            if let Some(append) = interleave {
+                append(self, batch_id);
+            }
             self.dispatch_with_effect(
                 meta,
                 WriteCommand::RaiseRestoreQuestion { file_fingerprint },
@@ -5607,10 +5653,21 @@ impl DbWorker {
         fault: Fault,
         effect: Option<LocalEffect>,
     ) -> Result<Outcome, DbError> {
+        self.dispatch_locked(&mut self.lock(), meta, cmd, fault, effect)
+    }
+
+    // Let a staged planner keep writer exclusion through dispatch and marking.
+    fn dispatch_locked(
+        &self,
+        guard: &mut Inner,
+        meta: CommandMeta,
+        cmd: WriteCommand,
+        fault: Fault,
+        effect: Option<LocalEffect>,
+    ) -> Result<Outcome, DbError> {
         meta.validate()?;
         let node_id = self.node_id;
         let schema_version = self.schema_version;
-        let mut guard = self.lock();
         if guard.state != WorkerState::Healthy {
             return Err(DbError::WorkerUnavailable(guard.state));
         }
@@ -5635,15 +5692,7 @@ impl DbWorker {
         }
 
         let result = catch_unwind(AssertUnwindSafe(|| {
-            apply_command(
-                &mut guard,
-                &meta,
-                &cmd,
-                node_id,
-                schema_version,
-                fault,
-                effect,
-            )
+            apply_command(guard, &meta, &cmd, node_id, schema_version, fault, effect)
         }));
 
         match result {
@@ -8478,6 +8527,9 @@ fn read_vault_metadata(conn: &Connection) -> Result<VaultMetadata, DbError> {
 }
 
 enum LocalEffect {
+    Merchant(Uuid, i64),
+    Finish(i64),
+    Staged(Uuid),
     MarkJob(Uuid),
     Raise(Uuid, private_import::InputCursor),
     Promote(private_import::Promotion),
@@ -8537,7 +8589,38 @@ fn apply_command(
     let cmd = &prepared.command;
 
     let mut import_result = None;
+    let mut upload = None;
+    let dependencies = if step.is_none() {
+        Some(private_import::Dependencies::capture(&tx, &ids, cmd)?)
+    } else {
+        None
+    };
     let mark_job = match effect {
+        Some(LocalEffect::Merchant(batch, revision)) => {
+            private_import::validate_merchant(&tx, vault_id, batch, revision, meta)?;
+            import_result = Some(private_import::OriginalResult::Merchant(batch));
+            None
+        }
+        Some(LocalEffect::Finish(expected)) => {
+            if step.is_some() || !matches!(cmd, WriteCommand::UpdateBatchState { .. }) {
+                return Err(DbError::PrivateImportInvariant);
+            }
+            import_result = Some(private_import::OriginalResult::Finish(expected));
+            None
+        }
+        Some(LocalEffect::Staged(staged)) => {
+            let (WriteCommand::CommitImportedTransaction {
+                source_record_id, ..
+            }
+            | WriteCommand::ClaimImportAnyway {
+                source_record_id, ..
+            }) = cmd
+            else {
+                return Err(DbError::PrivateImportInvariant);
+            };
+            private_import::check_staged(&tx, vault_id, staged, source_record_id.as_uuid())?;
+            None
+        }
         Some(LocalEffect::MarkJob(id)) => Some(id),
         Some(LocalEffect::Raise(batch, cursor)) => {
             let WriteCommand::RaiseRestoreQuestion { file_fingerprint } = cmd else {
@@ -8547,7 +8630,7 @@ fn apply_command(
                 return Err(DbError::PrivateImportInvariant);
             }
             cursor.validate_upload(&tx, vault_id, batch, file_fingerprint)?;
-            import_result = Some(private_import::OriginalResult::Raise(batch));
+            upload = Some(batch);
             None
         }
         Some(LocalEffect::Promote(promotion)) => {
@@ -9172,20 +9255,28 @@ fn apply_command(
             entity_id,
         } => apply::attachment_cmds::apply_unlink(&tx, *attachment_id, entity_kind, *entity_id)?,
         WriteCommand::RaiseRestoreQuestion { file_fingerprint } => {
-            apply::restore_question::apply_raise(&tx, meta, &ids, file_fingerprint)?
+            let (question, effect) =
+                apply::restore_question::apply_raise(&tx, meta, &ids, file_fingerprint)?;
+            import_result =
+                upload.map(|batch| private_import::OriginalResult::Raise(batch, effect));
+            question
         }
         WriteCommand::ConfirmRestore {
             question_id,
             file_fingerprint,
             generation,
-        } => apply::restore_question::apply_confirm(
-            &tx,
-            meta,
-            &ids,
-            *question_id,
-            file_fingerprint,
-            *generation,
-        )?,
+        } => {
+            let originals = apply::restore_question::apply_confirm(
+                &tx,
+                meta,
+                &ids,
+                *question_id,
+                file_fingerprint,
+                *generation,
+            )?;
+            import_result = Some(private_import::OriginalResult::Confirm(originals));
+            *question_id
+        }
         WriteCommand::DismissRestore {
             question_id,
             generation,
@@ -9207,7 +9298,10 @@ fn apply_command(
             *question_id
         }
         WriteCommand::RepointImportIdentities { file_fingerprint } => {
-            apply::restore_question::apply_repoint(&tx, meta, &ids, file_fingerprint)?
+            let (question, batches) =
+                apply::restore_question::apply_repoint(&tx, meta, &ids, file_fingerprint)?;
+            import_result = Some(private_import::OriginalResult::Repoint(batches));
+            question
         }
     };
 
@@ -9215,7 +9309,7 @@ fn apply_command(
 
     // The rows this command changed, as a state difference (vault-format.md C.1.5 and C.4).
     let write_set = write_set::finish(&tx)?;
-    if step.is_none() {
+    if let Some(dependencies) = dependencies {
         private_import::record_command(
             &tx,
             vault_id,
@@ -9223,7 +9317,7 @@ fn apply_command(
             &prepared,
             entity_id,
             import_result,
-            &ids,
+            dependencies,
         )?;
     }
 

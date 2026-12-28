@@ -500,8 +500,11 @@ impl DbWorker {
         staged: StagedTransactionId,
         force: bool,
     ) -> Result<StagedDecision, DbError> {
+        let mut guard = self.lock();
+        if guard.state != crate::WorkerState::Healthy {
+            return Err(DbError::WorkerUnavailable(guard.state));
+        }
         let plan = {
-            let guard = self.lock();
             let vault_id: Uuid = guard.conn.query_row(
                 "SELECT vault_id FROM vault_metadata WHERE singleton = 1",
                 [],
@@ -540,7 +543,6 @@ impl DbWorker {
                 staged_id,
                 transaction_id,
             } => {
-                let guard = self.lock();
                 ingestion::mark_staged_committed(&guard.conn, staged_id, transaction_id)?;
                 Ok(StagedDecision::AlreadyCommitted)
             }
@@ -556,8 +558,13 @@ impl DbWorker {
                     }
                     _ => None,
                 };
-                let outcome = self.dispatch(meta.clone(), command)?;
-                let guard = self.lock();
+                let outcome = self.dispatch_locked(
+                    &mut guard,
+                    meta,
+                    command,
+                    crate::Fault::None,
+                    Some(crate::LocalEffect::Staged(staged_id)),
+                )?;
                 // A row that claimed an identity is bookkept against the transaction the identity
                 // holds: the one it just committed, or, when another device's commit (or an
                 // earlier one) held the identity with different fields, that one.
@@ -591,12 +598,18 @@ impl DbWorker {
             }
             StagedPlan::Flag(mut flag) => {
                 if !flag.already_flagged {
-                    self.record_flag(&flag)?;
+                    Self::record_flag(&guard.conn, &flag)?;
                 }
                 // The row differs from what its identity holds: the revision is recorded (apply
                 // commits nothing), though this device also flags the row, as it always did.
                 if let Some(revision) = flag.revision.take() {
-                    self.dispatch(meta.clone(), *revision)?;
+                    self.dispatch_locked(
+                        &mut guard,
+                        meta,
+                        *revision,
+                        crate::Fault::None,
+                        Some(crate::LocalEffect::Staged(flag.staged_id)),
+                    )?;
                 }
                 Ok(StagedDecision::Flagged)
             }
@@ -607,22 +620,11 @@ impl DbWorker {
     /// counterpart when there is one, both recorded on the staged row (class 3). Device-local: a flag
     /// is advisory state about a staging row, which only this device has, never a replicated decision.
     /// One statement, so a flagged row always has its reason.
-    fn record_flag(&self, flag: &PlannedFlag) -> Result<(), DbError> {
-        let guard = self.lock();
+    fn record_flag(conn: &Connection, flag: &PlannedFlag) -> Result<(), DbError> {
         if flag.suspected_duplicate {
-            ingestion::flag_staged_duplicate(
-                &guard.conn,
-                flag.staged_id,
-                flag.reason,
-                flag.matched,
-            )?;
+            ingestion::flag_staged_duplicate(conn, flag.staged_id, flag.reason, flag.matched)?;
         } else {
-            ingestion::flag_staged_for_review(
-                &guard.conn,
-                flag.staged_id,
-                flag.reason,
-                flag.matched,
-            )?;
+            ingestion::flag_staged_for_review(conn, flag.staged_id, flag.reason, flag.matched)?;
         }
         Ok(())
     }
@@ -673,7 +675,40 @@ impl DbWorker {
     /// # Errors
     /// [`DbError`] on a storage failure.
     pub fn restore_claim_candidates(&self, batch: Uuid) -> Result<Vec<ClaimCandidate>, DbError> {
-        let guard = self.lock();
+        Self::claim_candidates(&self.lock(), batch)
+    }
+
+    /// Plan and issue the first committable record without releasing the writer.
+    /// None means the selected upload has no such record.
+    ///
+    /// # Errors
+    /// As for dispatch; a changed staging binding cannot win a claim.
+    pub fn claim_held_import(
+        &self,
+        meta: CommandMeta,
+        batch: Uuid,
+        question_id: Uuid,
+        generation: u32,
+    ) -> Result<Option<Outcome>, DbError> {
+        let mut guard = self.lock();
+        let Some(first) = Self::claim_candidates(&guard, batch)?.into_iter().next() else {
+            return Ok(None);
+        };
+        self.dispatch_locked(
+            &mut guard,
+            meta,
+            WriteCommand::ClaimImportAnyway {
+                question_id,
+                generation,
+                source_record_id: first.source_record_id,
+            },
+            crate::Fault::None,
+            Some(crate::LocalEffect::Staged(first.staged.as_uuid())),
+        )
+        .map(Some)
+    }
+
+    fn claim_candidates(guard: &crate::Inner, batch: Uuid) -> Result<Vec<ClaimCandidate>, DbError> {
         let vault_id: Uuid = guard.conn.query_row(
             "SELECT vault_id FROM vault_metadata WHERE singleton = 1",
             [],

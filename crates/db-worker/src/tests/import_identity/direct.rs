@@ -41,18 +41,108 @@ fn producer_finish_requires_the_exact_revision_and_binds_the_complete_input() {
 }
 
 #[test]
+fn a_failed_producer_is_terminal_without_a_finished_inventory() {
+    let (_dir, worker) = worker();
+    let batch = connector(&worker).0;
+    let mut update = super::workflow_update(batch);
+    let crate::WriteCommand::UpdateBatchState { status, .. } = &mut update else {
+        unreachable!()
+    };
+    *status = "failed".into();
+    let revision = worker.import_revision(batch.as_uuid()).unwrap();
+    worker
+        .finish_import(super::meta(), update, revision)
+        .unwrap();
+    assert_eq!(
+        count(
+            &worker,
+            "SELECT count(*) FROM private_imports WHERE phase='failed'
+        AND input_digest IS NULL AND qualifying_member_id IS NULL"
+        ),
+        1
+    );
+    assert!(matches!(
+        worker.record_connector_run(batch.as_uuid(), "simplefin", "1", 1),
+        Err(DbError::PrivateImportClosed)
+    ));
+}
+
+#[test]
 fn finish_refuses_changed_input_and_rolls_back_the_status_and_memo() {
-    for sql in ["UPDATE source_records SET normalized_json='changed'", "UPDATE source_batches SET source_name='changed'", "CREATE TEMP TRIGGER stop_finish BEFORE UPDATE OF phase ON private_imports BEGIN SELECT RAISE(ABORT,'finish fault'); END;"] {
+    for sql in [
+        "UPDATE source_records SET normalized_json='changed'",
+        "UPDATE source_batches SET source_name='changed'",
+        "CREATE TEMP TRIGGER stop_finish BEFORE UPDATE OF phase ON private_imports
+         BEGIN SELECT RAISE(ABORT,'finish fault'); END;",
+    ] {
         let (_dir, worker) = worker();
         let batch = connector(&worker).0;
         let revision = worker.import_revision(batch.as_uuid()).unwrap();
         worker.lock().conn.execute_batch(sql).unwrap();
-        let before=import_image(&worker);
-        let err=worker.finish_import(super::meta(),super::workflow_update(batch),revision).unwrap_err();
-        if sql.starts_with("CREATE") {assert!(err.to_string().contains("finish fault"));} else {assert!(matches!(err,DbError::PrivateImportHistory));}
-        assert_eq!(before,import_image(&worker));
-        assert_eq!(count(&worker,"SELECT count(*) FROM source_batches WHERE status='parsing'"),1);
+        let before = import_image(&worker);
+        let err = worker
+            .finish_import(super::meta(), super::workflow_update(batch), revision)
+            .unwrap_err();
+        if sql.starts_with("CREATE") {
+            assert!(err.to_string().contains("finish fault"));
+        } else {
+            assert!(matches!(err, DbError::PrivateImportHistory));
+        }
+        assert_eq!(before, import_image(&worker));
+        assert_eq!(
+            count(
+                &worker,
+                "SELECT count(*) FROM source_batches WHERE status='parsing'"
+            ),
+            1
+        );
     }
+}
+
+#[test]
+fn direct_dedupe_preserves_the_requested_to_effective_record_edge() {
+    let (_dir, worker) = worker();
+    let target = account(&worker, "Checking").as_uuid();
+    let (batch, prior, _) = stage(&worker, "csv", Some(FINGERPRINT), None, Some("prior"), "{}");
+    worker
+        .stage_parsed_batch(batch.as_uuid(), &parsed("csv", prior.as_uuid()), target)
+        .unwrap();
+    let effective: Uuid = worker.read_connection().unwrap().query_row(
+        "SELECT owner_id FROM private_import_members WHERE kind='operation' AND batch_id=?1
+           AND requested_id=member_id AND member_id<>owner_id AND direct_writer='stage_parsed_batch'",
+        [batch.as_uuid()], |r|r.get(0)).unwrap();
+    assert_eq!(effective, prior.as_uuid());
+}
+
+#[test]
+fn raise_refuses_a_valid_append_between_the_upload_and_dispatch() {
+    let (_dir, worker) = worker();
+    let target = account(&worker, "Checking").as_uuid();
+    let (batch, prior, _) = stage(&worker, "csv", Some(FINGERPRINT), None, Some("prior"), "{}");
+    worker.lock().after_sync_staging = Some(|worker, batch| {
+        worker
+            .record_connector_run(batch, "simplefin", "1", 1)
+            .unwrap();
+    });
+    let result = worker.stage_file_batch(
+        batch.as_uuid(),
+        &parsed("csv", prior.as_uuid()),
+        &crate::FileImportTarget::Single(target),
+        Some((super::meta(), FINGERPRINT.to_owned())),
+    );
+    assert!(matches!(result, Err(DbError::PrivateImportHistory)));
+    assert_eq!(count(&worker, "SELECT count(*) FROM parser_runs"), 1);
+    assert_eq!(
+        count(&worker, "SELECT count(*) FROM staged_transactions"),
+        1
+    );
+    assert_eq!(
+        count(
+            &worker,
+            "SELECT count(*) FROM operation_log WHERE operation_type='raise_restore_question'"
+        ),
+        0
+    );
 }
 
 #[test]

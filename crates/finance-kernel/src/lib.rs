@@ -3172,7 +3172,7 @@ impl Kernel {
         &self,
         envelope: CommandEnvelope<C>,
     ) -> Result<Outcome, KernelError> {
-        self.dispatch_for_job(envelope, None)
+        self.dispatch_for_job(envelope, None, None)
     }
 
     /// [`Kernel::dispatch`] for a command that is the first durable effect of a running job: the job's
@@ -3186,13 +3186,22 @@ impl Kernel {
         envelope: CommandEnvelope<C>,
         job_id: uuid::Uuid,
     ) -> Result<Outcome, KernelError> {
-        self.dispatch_for_job(envelope, Some(job_id))
+        self.dispatch_for_job(envelope, Some(job_id), None)
+    }
+
+    fn finish_import(
+        &self,
+        envelope: CommandEnvelope<UpdateBatchState>,
+        revision: i64,
+    ) -> Result<Outcome, KernelError> {
+        self.dispatch_for_job(envelope, None, Some(revision))
     }
 
     fn dispatch_for_job<C: KernelCommand>(
         &self,
         envelope: CommandEnvelope<C>,
         job_id: Option<uuid::Uuid>,
+        finish: Option<i64>,
     ) -> Result<Outcome, KernelError> {
         let CommandEnvelope { meta, command } = envelope;
         let kind = command.kind();
@@ -3211,9 +3220,10 @@ impl Kernel {
         tracing::info!(command.kind = kind, "dispatching kernel command");
 
         let write = command.lower();
-        let outcome = match job_id {
-            Some(job_id) => self.worker.dispatch_marking_job(meta, write, job_id)?,
-            None => self.worker.dispatch(meta, write)?,
+        let outcome = match (job_id, finish) {
+            (Some(job_id), _) => self.worker.dispatch_marking_job(meta, write, job_id)?,
+            (None, Some(revision)) => self.worker.finish_import(meta, write, revision)?,
+            (None, None) => self.worker.dispatch(meta, write)?,
         };
 
         tracing::info!(?outcome, "kernel command applied");
@@ -3475,10 +3485,13 @@ impl Kernel {
         let parsed = match parsed {
             Ok(batch) => batch,
             Err(_err) => {
-                self.dispatch(CommandEnvelope::new(
-                    next_meta(meta),
-                    UpdateBatchState::new(batch_id, "failed", 0, 0, 0),
-                ))?;
+                self.finish_import(
+                    CommandEnvelope::new(
+                        next_meta(meta),
+                        UpdateBatchState::new(batch_id, "failed", 0, 0, 0),
+                    ),
+                    self.worker.import_revision(batch_id.as_uuid())?,
+                )?;
                 return Ok(BatchResult {
                     source_batch_id: Some(batch_id.to_string()),
                     status: "failed".to_owned(),
@@ -3502,11 +3515,15 @@ impl Kernel {
         )?;
         if held {
             // Raise has been applied. Leave the rows staged until the answer (C3).
+            let revision = self.worker.import_revision(batch_id.as_uuid())?;
             let (total, _, _) = self.worker.staged_commit_tally(batch_id.as_uuid())?;
-            self.dispatch(CommandEnvelope::new(
-                next_meta(meta),
-                UpdateBatchState::new(batch_id, "staged", i64::from(total), 0, 0),
-            ))?;
+            self.finish_import(
+                CommandEnvelope::new(
+                    next_meta(meta),
+                    UpdateBatchState::new(batch_id, "staged", i64::from(total), 0, 0),
+                ),
+                revision,
+            )?;
             self.worker.rebuild_money_inbox()?;
             let (skipped_rows, warnings) = import_warnings(&parsed);
             return Ok(BatchResult {
@@ -3532,28 +3549,33 @@ impl Kernel {
         // Money Inbox (a replica has no staging rows to rebuild it from).
         self.worker.rebuild_money_inbox()?;
 
+        let revision = self.worker.import_revision(batch_id.as_uuid())?;
         let (total, committed, flagged) = self.worker.staged_commit_tally(batch_id.as_uuid())?;
         let status = if flagged == 0 {
             "committed"
         } else {
             "partially_committed"
         };
-        self.dispatch(CommandEnvelope::new(
-            next_meta(meta),
-            UpdateBatchState::new(
-                batch_id,
-                status,
-                i64::from(total),
-                i64::from(committed),
-                i64::from(flagged),
+        self.finish_import(
+            CommandEnvelope::new(
+                next_meta(meta),
+                UpdateBatchState::new(
+                    batch_id,
+                    status,
+                    i64::from(total),
+                    i64::from(committed),
+                    i64::from(flagged),
+                ),
             ),
-        ))?;
+            revision,
+        )?;
 
         // Auto-apply merchant memory to the freshly imported rows (ADR 0030 addendum,
         // personal-cfo-5n4.2) when the setting is on and something committed. Reuses the
         // idempotent, uncategorized-only apply, so it never overwrites a user assignment.
         let auto_categorized = if committed > 0 && self.auto_categorize_on_import()? {
-            self.worker.apply_merchant_memory_caused_by(Some(meta))?
+            self.worker
+                .apply_import_merchant_memory(meta, batch_id.as_uuid())?
         } else {
             0
         };
@@ -3693,25 +3715,30 @@ impl Kernel {
         }
         self.worker.rebuild_money_inbox()?;
 
+        let revision = self.worker.import_revision(batch_id.as_uuid())?;
         let (total, committed, flagged) = self.worker.staged_commit_tally(batch_id.as_uuid())?;
         let status = if flagged == 0 {
             "committed"
         } else {
             "partially_committed"
         };
-        self.dispatch(CommandEnvelope::new(
-            next_meta(meta),
-            UpdateBatchState::new(
-                batch_id,
-                status,
-                i64::from(total),
-                i64::from(committed),
-                i64::from(flagged),
+        self.finish_import(
+            CommandEnvelope::new(
+                next_meta(meta),
+                UpdateBatchState::new(
+                    batch_id,
+                    status,
+                    i64::from(total),
+                    i64::from(committed),
+                    i64::from(flagged),
+                ),
             ),
-        ))?;
+            revision,
+        )?;
 
         let auto_categorized = if committed > 0 && self.auto_categorize_on_import()? {
-            self.worker.apply_merchant_memory_caused_by(Some(meta))?
+            self.worker
+                .apply_import_merchant_memory(meta, batch_id.as_uuid())?
         } else {
             0
         };
@@ -4578,20 +4605,15 @@ impl Kernel {
                         "that upload is not one this question is holding".to_owned(),
                     ));
                 }
-                let candidates = self.worker.restore_claim_candidates(batch)?;
-                let Some(first) = candidates.first() else {
+                if self
+                    .worker
+                    .claim_held_import(meta.clone(), batch, question_id, generation)?
+                    .is_none()
+                {
                     return Err(KernelError::Validation(
                         "no row of that upload would be imported".to_owned(),
                     ));
-                };
-                self.worker.dispatch(
-                    meta.clone(),
-                    WriteCommand::ClaimImportAnyway {
-                        question_id,
-                        generation,
-                        source_record_id: first.source_record_id,
-                    },
-                )?;
+                }
                 Some((batch, meta))
             }
         };

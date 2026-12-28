@@ -225,6 +225,49 @@ fn private_import_reopened_raise_preserves_the_previous_upload_generation() {
 }
 
 #[test]
+fn auto_merchant_work_records_the_producer_and_preserves_the_first_qualification() {
+    static TRAIN: Rows = Rows(&[("training", -100)]);
+    static NEXT: Rows = Rows(&[("later", -200)]);
+    let (_dir, kernel, account) = kernel();
+    let first = ingest(&kernel, &TRAIN, "training", account).unwrap();
+    assert_eq!(first.committed, 1);
+    let category = kernel
+        .category_views()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.category_type == "expense" && !c.archived)
+        .unwrap();
+    let id = kernel.transactions(50).unwrap()[0].transaction_id;
+    kernel
+        .dispatch(CommandEnvelope::new(
+            meta(),
+            RecategorizeTransaction::new(id, Some(category.id)),
+        ))
+        .unwrap();
+    let next = ingest(&kernel, &NEXT, "later", account).unwrap();
+    assert_eq!(next.auto_categorized, 1);
+    let batch = next.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    let linked: i64 = kernel
+        .worker
+        .read_connection()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM private_import_members m
+         JOIN private_imports p USING(vault_id,batch_id)
+         JOIN private_import_members c USING(vault_id,batch_id)
+         JOIN operation_log l ON l.command_id=m.member_id
+         WHERE m.batch_id=?1 AND m.kind='command' AND l.operation_type='apply_merchant_memory'
+           AND c.member_id=p.create_command_id AND c.kind='command' AND c.cause_id=m.cause_id
+           AND c.correlation_id=m.correlation_id AND p.phase='finished'
+           AND p.qualifying_outcome='new_transaction' AND p.qualifying_member_id<>m.member_id",
+            [batch],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(linked, 1);
+}
+
+#[test]
 fn private_import_answers_depend_on_the_transition_not_a_second_pending_upload() {
     for answer in [RestoreAnswer::Restore, RestoreAnswer::Dismiss] {
         let (_dir, kernel, account, first, question) = voided_and_uploaded_again(&TWO_ROWS);
@@ -240,7 +283,14 @@ fn private_import_answers_depend_on_the_transition_not_a_second_pending_upload()
         );
         let conn = kernel.worker.read_connection().unwrap();
         let image = |batch| -> serde_json::Value {
-            let data:Vec<u8>=conn.query_row("SELECT m.pre_effect_image FROM private_import_members m JOIN operation_log l ON m.member_id=l.command_id JOIN private_imports p USING(batch_id) WHERE m.batch_id=?1 AND m.kind='command' AND l.operation_type='raise_restore_question' AND p.phase='finished' AND p.run_count=1 AND p.record_count=2 AND p.qualifying_member_id IS NULL",[batch],|r|r.get(0)).unwrap();
+            let data: Vec<u8> = conn.query_row(
+                "SELECT m.pre_effect_image FROM private_import_members m
+                 JOIN operation_log l ON m.member_id=l.command_id
+                 JOIN private_imports p ON p.vault_id=m.vault_id AND p.batch_id=m.batch_id
+                 WHERE m.batch_id=?1 AND m.kind='command' AND l.operation_type='raise_restore_question'
+                   AND p.phase='finished' AND p.run_count=1 AND p.record_count=2 AND p.qualifying_member_id IS NULL",
+                [batch], |r| r.get(0),
+            ).unwrap();
             serde_json::from_slice(&data).unwrap()
         };
         let opened = image(a);
@@ -258,6 +308,48 @@ fn private_import_answers_depend_on_the_transition_not_a_second_pending_upload()
             .map(Result::unwrap)
             .collect();
         assert_eq!(owners, vec![a]);
+    }
+}
+
+#[test]
+fn private_claim_and_authorized_rows_require_both_uploads_but_qualify_only_the_winner() {
+    let (_dir, kernel, account, first, question) = voided_and_uploaded_again(&TWO_ROWS);
+    let second = ingest(&kernel, &TWO_ROWS, "a", account).unwrap();
+    let parent = first.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    let winner = second.source_batch_id.unwrap().parse::<Uuid>().unwrap();
+    let issued = meta();
+    let result = kernel
+        .answer_restore_question(
+            issued.clone(),
+            question.question_id,
+            1,
+            RestoreAnswer::ImportAnyway {
+                batch: SourceBatchId::from_uuid(winner),
+            },
+        )
+        .unwrap();
+    assert!(result.won);
+    assert_eq!(result.committed, 2);
+    let conn = kernel.worker.read_connection().unwrap();
+    for batch in [parent, winner] {
+        let commands: i64 = conn
+            .query_row(
+                "SELECT count(DISTINCT member_id) FROM private_import_members
+             WHERE batch_id=?1 AND kind='command' AND question_generation=1
+               AND (member_id=?2 OR cause_id=?2) AND pre_effect_image IS NOT NULL",
+                [batch, issued.command_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(commands, 3);
+        let qualified: Option<Uuid> = conn
+            .query_row(
+                "SELECT qualifying_member_id FROM private_imports WHERE batch_id=?1",
+                [batch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(qualified, (batch == winner).then_some(issued.command_id));
     }
 }
 

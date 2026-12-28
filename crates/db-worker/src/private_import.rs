@@ -8,6 +8,25 @@ use rusqlite::{params, types::ValueRef, Connection, OptionalExtension, Transacti
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+mod dependencies;
+mod finish;
+pub(super) use dependencies::{check_staged, Dependencies};
+
+pub(super) fn validate_merchant(
+    tx: &Transaction<'_>,
+    vault: Uuid,
+    batch: Uuid,
+    revision: i64,
+    meta: &CommandMeta,
+) -> Result<(), DbError> {
+    let matches:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM private_imports p JOIN private_import_members m USING(vault_id,batch_id)
+        WHERE p.vault_id=?1 AND p.batch_id=?2 AND p.phase='finished' AND m.kind='command' AND m.member_id=p.create_command_id AND m.cause_id=?3 AND m.correlation_id=?4)",params![vault,batch,meta.causation_id,meta.correlation_id],|r|r.get(0))?;
+    if !matches || finish::revision(tx, vault, batch)? != revision {
+        return Err(DbError::PrivateImportHistory);
+    }
+    Ok(())
+}
+
 /// Bind after migration and identity installation. Neither reopen nor a scratch replay
 /// may move the boundary. Do not manufacture a replacement for a damaged history.
 pub(super) fn bind_epoch(conn: &Connection) -> Result<(), DbError> {
@@ -44,6 +63,9 @@ fn input_binding(
     id: Uuid,
 ) -> Result<[u8; 32], DbError> {
     let sql = match kind {
+        "batch" => "SELECT id, source_type, source_name, file_fingerprint, parser_version,
+                 summary_json, imported_at, created_at, connector_connection_id
+                 FROM source_batches WHERE id=?1 AND id=?2",
         "record" => {
             "SELECT id, source_batch_id, external_id, source_hash, normalized_json,
                          parse_confidence_bps, created_at FROM source_records
@@ -61,6 +83,11 @@ fn input_binding(
                  amount_minor, currency, normalized_merchant, description, txn_fingerprint,
                  dedupe_status, commit_status, committed_transaction_id, created_at, transaction_date,
                  imported_category, row_ordinal, flag_reason, flag_matched_transaction_id
+                 FROM staged_transactions WHERE source_record_id=?1 AND id=?2",
+        // Review may legitimately change the workflow columns before a forced commit.
+        "staged_input" => "SELECT id, source_record_id, proposed_account_id, posted_at,
+                 amount_minor, currency, normalized_merchant, description, txn_fingerprint,
+                 created_at, transaction_date, imported_category, row_ordinal
                  FROM staged_transactions WHERE source_record_id=?1 AND id=?2",
         "staged_balance" => "SELECT id, source_record_id, account_ref, observed_at,
                  balance_minor, currency, created_at FROM staged_balances
@@ -215,6 +242,13 @@ impl<'a, 'conn> DirectInput<'a, 'conn> {
         if !history.owns_record(self.tx, effective, &digest)? {
             return Err(DbError::PrivateImportHistory);
         }
+        let ordinal = history.advance_revision(self.tx)?;
+        self.tx.execute(
+            "INSERT INTO private_import_members
+             (vault_id,batch_id,kind,member_id,ordinal,owner_id,requested_id,direct_writer,content_digest)
+             VALUES (?1,?2,'operation',?3,?4,?5,?3,?6,?7)",
+            params![history.vault,history.batch,requested,ordinal,effective,self.writer,digest.as_slice()],
+        )?;
         Ok(())
     }
 
@@ -249,11 +283,14 @@ impl<'a, 'conn> DirectInput<'a, 'conn> {
             return Ok(());
         };
         let digest = input_binding(self.tx, kind, owner, id)?;
+        let immutable = (kind == "staged_transaction")
+            .then(|| input_binding(self.tx, "staged_input", owner, id))
+            .transpose()?;
         let ordinal = history.advance_revision(self.tx)?;
         self.tx.execute(
             "INSERT INTO private_import_members
-              (vault_id,batch_id,kind,member_id,ordinal,owner_id,direct_writer,content_digest)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+              (vault_id,batch_id,kind,member_id,ordinal,owner_id,direct_writer,content_digest,pre_effect_image)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
                 history.vault,
                 history.batch,
@@ -262,7 +299,8 @@ impl<'a, 'conn> DirectInput<'a, 'conn> {
                 ordinal,
                 owner,
                 self.writer,
-                digest.as_slice()
+                digest.as_slice(),
+                immutable.as_ref().map(|bytes| bytes.as_slice())
             ],
         )?;
         Ok(())
@@ -361,7 +399,11 @@ impl Promotion {
 }
 
 pub(super) enum OriginalResult {
-    Raise(Uuid),
+    Finish(i64),
+    Merchant(Uuid),
+    Confirm(Vec<Uuid>),
+    Repoint(Vec<Uuid>),
+    Raise(Uuid, crate::apply::restore_question::RaiseEffect),
     Promotion(Promotion),
     Commit(CommitResult),
     Claim(ClaimResult),
@@ -374,28 +416,22 @@ pub(super) fn record_command(
     prepared: &PreparedPayload,
     entity: Uuid,
     original: Option<OriginalResult>,
-    ids: &core_ids::DerivedIds,
+    mut dependencies: Dependencies,
 ) -> Result<(), DbError> {
+    if matches!(prepared.command, WriteCommand::RaiseRestoreQuestion { .. }) && original.is_none() {
+        return Ok(());
+    }
+    dependencies.resolve(tx, vault, &prepared.command, original.as_ref())?;
+    let mut finish = None;
     let mut result = "applied";
-    let mut question = None;
+    let question = dependencies.question;
     let mut qualifying_transaction = None;
     let mut qualifying_question = None;
     let (batch, owner, requested) = match &prepared.command {
         WriteCommand::RaiseRestoreQuestion { .. } => {
-            let Some(OriginalResult::Raise(batch)) = original else {
+            let Some(OriginalResult::Raise(batch, _)) = original else {
                 return Ok(()); // No upload context: never guess from a fingerprint.
             };
-            // Read under the original apply lock, even when a pending Raise had
-            // no write set. A suppressed Raise may have no disposition at all.
-            let disposition = crate::apply::restore_question::disposition_id(ids, entity)?;
-            question = tx
-                .query_row(
-                    "SELECT subject_id, generation FROM import_dispositions
-                 WHERE disposition_id=?1 AND subject_id=?2 AND kind='restore_question'",
-                    [disposition, entity],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
             (batch, batch, None)
         }
         WriteCommand::RecordConnectorBalance { .. } => {
@@ -405,15 +441,26 @@ pub(super) fn record_command(
             promotion.consume(tx)?;
             (promotion.batch, promotion.staged, None)
         }
-        WriteCommand::CreateSourceBatch { .. } => (entity, entity, None),
-        WriteCommand::UpdateBatchState { batch_id, .. } => (batch_id.as_uuid(), entity, None),
+        WriteCommand::CreateSourceBatch { .. } => {
+            dependencies.image = Some(input_binding(tx, "batch", entity, entity)?.to_vec());
+            (entity, entity, None)
+        }
+        WriteCommand::UpdateBatchState {
+            batch_id, status, ..
+        } => {
+            if let Some(OriginalResult::Finish(expected)) = original {
+                if finish::revision(tx, vault, batch_id.as_uuid())? != expected {
+                    return Err(DbError::PrivateImportHistory);
+                }
+                finish = Some((expected, status));
+            }
+            (batch_id.as_uuid(), entity, None)
+        }
         WriteCommand::AttachSourceRecord { batch_id, id, .. } => {
             (batch_id.as_uuid(), entity, Some(id.as_uuid()))
         }
         WriteCommand::CommitImportedTransaction {
-            source_record_id,
-            authorization,
-            ..
+            source_record_id, ..
         } => {
             let record = source_record_id.as_uuid();
             let batch = tx.query_row(
@@ -421,9 +468,6 @@ pub(super) fn record_command(
                 [record],
                 |r| r.get(0),
             )?;
-            question = authorization
-                .as_ref()
-                .map(|a| (a.question_id, i64::from(a.generation)));
             let Some(OriginalResult::Commit(commit)) = original else {
                 return Err(DbError::PrivateImportInvariant);
             };
@@ -437,14 +481,11 @@ pub(super) fn record_command(
             (batch, record, None)
         }
         WriteCommand::ClaimImportAnyway {
-            question_id,
-            generation,
-            source_record_id,
+            source_record_id, ..
         } => {
             let Some(OriginalResult::Claim(claim)) = original else {
                 return Err(DbError::PrivateImportInvariant);
             };
-            question = Some((*question_id, i64::from(*generation)));
             if claim.won {
                 result = "claim";
                 qualifying_question = question;
@@ -453,24 +494,16 @@ pub(super) fn record_command(
             }
             (claim.batch, source_record_id.as_uuid(), None)
         }
-        _ => return Ok(()),
+        _ => {
+            let Some(batch) = dependencies.batches.pop_first() else {
+                return Ok(());
+            };
+            (batch, entity, None)
+        }
     };
     if lineage(tx)? != vault {
         return Err(DbError::PrivateImportHistory);
     }
-    let history = History { vault, batch };
-    let ordinal = if matches!(&prepared.command, WriteCommand::CreateSourceBatch { .. }) {
-        tx.execute(
-            "INSERT INTO private_imports (vault_id,batch_id,local_origin,create_command_id,phase,revision)
-             VALUES (?1,?2,?3,?3,'open',1)",params![vault,batch,meta.command_id],
-        )?;
-        1
-    } else {
-        if !history.tracked(tx, requested.is_some())? {
-            return Ok(());
-        }
-        history.advance_revision(tx)?
-    };
     let mut hash = Sha256::new();
     hash.update(b"command");
     hash.update(meta.command_id.as_bytes());
@@ -478,14 +511,50 @@ pub(super) fn record_command(
     field(&mut hash, &prepared.bytes);
     hash.update(entity.as_bytes());
     let digest: [u8; 32] = hash.finalize().into();
-    tx.execute(
+    dependencies.batches.remove(&batch);
+    for target in std::iter::once(batch).chain(dependencies.batches) {
+        let primary = target == batch;
+        let history = History {
+            vault,
+            batch: target,
+        };
+        let ordinal = if matches!(&prepared.command, WriteCommand::CreateSourceBatch { .. }) {
+            tx.execute(
+            "INSERT INTO private_imports (vault_id,batch_id,local_origin,create_command_id,phase,revision)
+             VALUES (?1,?2,?3,?3,'open',1)",params![vault,batch,meta.command_id],
+        )?;
+            1
+        } else {
+            if !history.tracked(tx, requested.is_some())? {
+                if finish.is_some() {
+                    return Err(DbError::PrivateImportHistory);
+                }
+                continue;
+            }
+            if primary
+                && matches!(
+                    prepared.command,
+                    WriteCommand::CommitImportedTransaction { .. }
+                        | WriteCommand::ClaimImportAnyway { .. }
+                )
+            {
+                if !history.owns_record(tx, owner, &input_binding(tx, "record", batch, owner)?)? {
+                    return Err(DbError::PrivateImportHistory);
+                }
+                if question.is_some() {
+                    history.check_closed(tx)?;
+                }
+            }
+            history.advance_revision(tx)?
+        };
+        tx.execute(
         "INSERT INTO private_import_members
           (vault_id,batch_id,kind,member_id,ordinal,owner_id,originating_command_id,requested_id,
-           content_digest,result,correlation_id,cause_id,question_id,question_generation)
-         VALUES (?1,?2,'command',?3,?4,?5,?3,?6,?7,?8,?9,?10,?11,?12)",
+           content_digest,result,correlation_id,cause_id,question_id,question_generation,pre_effect_image)
+         VALUES (?1,?2,'command',?3,?4,?5,?3,?6,?7,?8,?9,?10,?11,?12,?13)",
         params![
             vault,
-            batch,
+            target,
             meta.command_id,
             ordinal,
             owner,
@@ -495,29 +564,37 @@ pub(super) fn record_command(
             meta.correlation_id,
             meta.causation_id,
             question.map(|q| q.0),
-            question.map(|q| q.1)
+            question.map(|q| q.1),
+            dependencies.image
         ],
     )?;
-    if requested.is_some() {
-        history.attach(tx, entity, meta)?;
-    }
-    if qualifying_transaction.is_some() || qualifying_question.is_some() {
-        tx.execute(
-            "UPDATE private_imports SET qualifying_member_id=?3,qualifying_outcome=?4,
+        if !primary {
+            continue;
+        }
+        if let Some((expected, status)) = finish {
+            history.finish(tx, expected, status)?;
+        }
+        if requested.is_some() {
+            history.attach(tx, entity, meta)?;
+        }
+        if qualifying_transaction.is_some() || qualifying_question.is_some() {
+            tx.execute(
+                "UPDATE private_imports SET qualifying_member_id=?3,qualifying_outcome=?4,
                     qualifying_record_id=?5,qualifying_transaction_id=?6,
                     qualifying_question_id=?7,qualifying_generation=?8
               WHERE vault_id=?1 AND batch_id=?2 AND qualifying_member_id IS NULL",
-            params![
-                vault,
-                batch,
-                meta.command_id,
-                result,
-                owner,
-                qualifying_transaction,
-                qualifying_question.map(|q| q.0),
-                qualifying_question.map(|q| q.1)
-            ],
-        )?;
+                params![
+                    vault,
+                    batch,
+                    meta.command_id,
+                    result,
+                    owner,
+                    qualifying_transaction,
+                    qualifying_question.map(|q| q.0),
+                    qualifying_question.map(|q| q.1)
+                ],
+            )?;
+        }
     }
     Ok(())
 }

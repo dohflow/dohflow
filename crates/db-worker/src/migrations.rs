@@ -3272,6 +3272,8 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                  CHECK ((kind = 'command') = (result IS NOT NULL)),
                  CHECK ((question_id IS NULL) = (question_generation IS NULL))
              ) WITHOUT ROWID;
+             CREATE INDEX private_import_members_by_ordinal
+                 ON private_import_members (vault_id, batch_id, ordinal);
              CREATE INDEX private_import_members_by_member
                  ON private_import_members (vault_id, kind, member_id);
              CREATE UNIQUE INDEX private_import_members_one_owner
