@@ -787,9 +787,15 @@ impl DbWorker {
         records_out: usize,
     ) -> Result<(), DbError> {
         let now = Utc::now().to_rfc3339();
-        let guard = self.lock();
-        crate::ingestion::record_parser_run(
-            &guard.conn,
+        let mut guard = self.lock();
+        if guard.state != crate::WorkerState::Healthy {
+            return Err(DbError::WorkerUnavailable(guard.state));
+        }
+        let tx = guard.conn.transaction()?;
+        let input =
+            crate::private_import::DirectInput::begin(&tx, batch_id, "record_connector_run")?;
+        let run_id = crate::ingestion::record_parser_run(
+            &tx,
             &crate::ingestion::NewParserRun {
                 source_batch_id: batch_id,
                 parser_name: adapter_id,
@@ -801,6 +807,8 @@ impl DbWorker {
                 finished_at: Some(&now),
             },
         )?;
+        input.child("parser_run", batch_id, run_id)?;
+        tx.commit()?;
         Ok(())
     }
 }

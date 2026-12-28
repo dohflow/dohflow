@@ -40,7 +40,7 @@ fn lineage(conn: &Connection) -> Result<Uuid, DbError> {
 fn input_binding(
     conn: &Connection,
     kind: &str,
-    batch: Uuid,
+    owner: Uuid,
     id: Uuid,
 ) -> Result<[u8; 32], DbError> {
     let sql = match kind {
@@ -54,10 +54,21 @@ fn input_binding(
                              records_out, status, limit_hit, started_at, finished_at
                            FROM parser_runs WHERE source_batch_id=?1 AND id=?2"
         }
+        "staged_account" => "SELECT id, source_batch_id, external_name, external_number_hash,
+                 proposed_subtype, matched_account_id, created_at FROM staged_accounts
+                 WHERE source_batch_id=?1 AND id=?2",
+        "staged_transaction" => "SELECT id, source_record_id, proposed_account_id, posted_at,
+                 amount_minor, currency, normalized_merchant, description, txn_fingerprint,
+                 dedupe_status, commit_status, committed_transaction_id, created_at, transaction_date,
+                 imported_category, row_ordinal, flag_reason, flag_matched_transaction_id
+                 FROM staged_transactions WHERE source_record_id=?1 AND id=?2",
+        "staged_balance" => "SELECT id, source_record_id, account_ref, observed_at,
+                 balance_minor, currency, created_at FROM staged_balances
+                 WHERE source_record_id=?1 AND id=?2",
         _ => return Err(DbError::PrivateImportInvariant),
     };
     let mut stmt = conn.prepare(sql)?;
-    let mut rows = stmt.query([batch, id])?;
+    let mut rows = stmt.query([owner, id])?;
     let row = rows.next()?.ok_or(DbError::PrivateImportHistory)?;
     let mut hash = Sha256::new();
     hash.update(kind.as_bytes());
@@ -122,22 +133,28 @@ impl History {
         )?)
     }
 
-    fn attach(&self, tx: &Transaction<'_>, id: Uuid, meta: &CommandMeta) -> Result<(), DbError> {
-        let digest = input_binding(tx, "record", self.batch, id)?;
-        let prior: Option<Vec<u8>> = tx
+    fn owns_record(&self, tx: &Transaction<'_>, id: Uuid, digest: &[u8]) -> Result<bool, DbError> {
+        let prior: Option<(Option<Uuid>, Vec<u8>)> = tx
             .query_row(
-                "SELECT content_digest FROM private_import_members
+                "SELECT owner_id, content_digest FROM private_import_members
               WHERE vault_id=?1 AND batch_id=?2 AND kind='record' AND member_id=?3",
                 [self.vault, self.batch, id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(prior) = prior {
-            return if prior.as_slice() == digest {
-                Ok(())
-            } else {
-                Err(DbError::PrivateImportHistory)
-            };
+        match prior {
+            None => Ok(false),
+            Some((Some(owner), prior)) if owner == self.batch && prior.as_slice() == digest => {
+                Ok(true)
+            }
+            Some(_) => Err(DbError::PrivateImportHistory),
+        }
+    }
+
+    fn attach(&self, tx: &Transaction<'_>, id: Uuid, meta: &CommandMeta) -> Result<(), DbError> {
+        let digest = input_binding(tx, "record", self.batch, id)?;
+        if self.owns_record(tx, id, &digest)? {
+            return Ok(());
         }
         let ordinal = self.advance_revision(tx)?;
         tx.execute(
@@ -160,21 +177,70 @@ impl History {
     }
 }
 
-pub(super) fn record_run(tx: &Transaction<'_>, batch: Uuid, id: Uuid) -> Result<(), DbError> {
-    let vault = lineage(tx)?;
-    let history = History { vault, batch };
-    if !history.tracked(tx, true)? {
-        return Ok(());
+/// One direct pass, under the same writer transaction as its input rows.
+pub(super) struct DirectInput<'a, 'conn> {
+    tx: &'a Transaction<'conn>,
+    history: Option<History>,
+    writer: &'static str,
+}
+
+impl<'a, 'conn> DirectInput<'a, 'conn> {
+    pub(super) fn begin(
+        tx: &'a Transaction<'conn>,
+        batch: Uuid,
+        writer: &'static str,
+    ) -> Result<Self, DbError> {
+        let history = History {
+            vault: lineage(tx)?,
+            batch,
+        };
+        let tracked = history.tracked(tx, true)?;
+        Ok(Self {
+            tx,
+            history: tracked.then_some(history),
+            writer,
+        })
     }
-    let digest = input_binding(tx, "parser_run", batch, id)?;
-    let ordinal = history.advance_revision(tx)?;
-    tx.execute(
-        "INSERT INTO private_import_members
-          (vault_id,batch_id,kind,member_id,ordinal,owner_id,direct_writer,content_digest)
-         VALUES (?1,?2,'parser_run',?3,?4,?2,'record_parser_run',?5)",
-        params![vault, batch, id, ordinal, digest.as_slice()],
-    )?;
-    Ok(())
+
+    pub(super) fn record(&self, requested: Uuid, effective: Uuid) -> Result<(), DbError> {
+        let Some(history) = &self.history else {
+            return Ok(());
+        };
+        if requested == effective {
+            return self.child("record", history.batch, effective);
+        }
+        // A deduped row is not ours to re-parent or backfill. Validate the
+        // original binding before adding children under its effective id.
+        let digest = input_binding(self.tx, "record", history.batch, effective)?;
+        if !history.owns_record(self.tx, effective, &digest)? {
+            return Err(DbError::PrivateImportHistory);
+        }
+        Ok(())
+    }
+
+    pub(super) fn child(&self, kind: &str, owner: Uuid, id: Uuid) -> Result<(), DbError> {
+        let Some(history) = &self.history else {
+            return Ok(());
+        };
+        let digest = input_binding(self.tx, kind, owner, id)?;
+        let ordinal = history.advance_revision(self.tx)?;
+        self.tx.execute(
+            "INSERT INTO private_import_members
+              (vault_id,batch_id,kind,member_id,ordinal,owner_id,direct_writer,content_digest)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                history.vault,
+                history.batch,
+                kind,
+                id,
+                ordinal,
+                owner,
+                self.writer,
+                digest.as_slice()
+            ],
+        )?;
+        Ok(())
+    }
 }
 
 pub(super) enum OriginalResult {

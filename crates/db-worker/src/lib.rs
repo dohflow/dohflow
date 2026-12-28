@@ -4363,7 +4363,8 @@ impl DbWorker {
                 finished_at: Some(&now),
             },
         )?;
-        private_import::record_run(&tx, batch_id, run_id)?;
+        let input = private_import::DirectInput::begin(&tx, batch_id, "record_parser_run")?;
+        input.child("parser_run", batch_id, run_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -4416,10 +4417,14 @@ impl DbWorker {
         batch: &ParsedBatch,
         route: impl Fn(Option<&str>) -> Option<Uuid>,
     ) -> Result<(Vec<Uuid>, usize), DbError> {
-        let guard = self.lock();
-        let tx = guard.conn.unchecked_transaction()?;
+        let mut guard = self.lock();
+        if guard.state != WorkerState::Healthy {
+            return Err(DbError::WorkerUnavailable(guard.state));
+        }
+        let tx = guard.conn.transaction()?;
+        let input = private_import::DirectInput::begin(&tx, batch_id, "stage_parsed_batch")?;
         for acct in &batch.accounts {
-            ingestion::stage_account(
+            let id = ingestion::stage_account(
                 &tx,
                 &ingestion::NewStagedAccount {
                     source_batch_id: batch_id,
@@ -4429,6 +4434,7 @@ impl DbWorker {
                     matched_account_id: route(acct.external_id.as_deref()),
                 },
             )?;
+            input.child("staged_account", batch_id, id)?;
         }
         let mut staged = Vec::new();
         let mut not_routed = 0_usize;
@@ -4449,9 +4455,10 @@ impl DbWorker {
             // insert_source_record dedupes on (batch, source_hash) and returns
             // the EFFECTIVE id — staged rows must reference that, never a
             // freshly-minted id that was not inserted.
+            let requested = Uuid::now_v7();
             let record_id = ingestion::insert_source_record(
                 &tx,
-                Uuid::now_v7(),
+                requested,
                 &ingestion::NewSourceRecord {
                     source_batch_id: batch_id,
                     external_id: rec.external_id.as_deref(),
@@ -4461,6 +4468,7 @@ impl DbWorker {
                 },
                 &Utc::now().to_rfc3339(),
             )?;
+            input.record(requested, record_id)?;
             if let (Some(txn), Some(Some(account))) = (&rec.transaction, txn_account) {
                 let posted = txn.posted_date.to_string();
                 let transaction_date = txn.transaction_date.map(|d| d.to_string());
@@ -4481,11 +4489,12 @@ impl DbWorker {
                         row_ordinal: ordinal,
                     },
                 )?;
+                input.child("staged_transaction", record_id, id)?;
                 staged.push(id);
             }
             if let (Some(bal), Some(Some(account))) = (&rec.balance, bal_account) {
                 let observed = bal.observed_at.to_string();
-                ingestion::stage_balance(
+                let id = ingestion::stage_balance(
                     &tx,
                     &ingestion::NewStagedBalance {
                         source_record_id: record_id,
@@ -4495,6 +4504,7 @@ impl DbWorker {
                         currency: bal.amount.currency().code(),
                     },
                 )?;
+                input.child("staged_balance", record_id, id)?;
             }
         }
         tx.commit()?;
@@ -4518,15 +4528,19 @@ impl DbWorker {
         batch: &ParsedBatch,
         account_map: &std::collections::BTreeMap<String, Uuid>,
     ) -> Result<(Vec<connectors::StagedSyncTxn>, usize), DbError> {
-        let guard = self.lock();
-        let tx = guard.conn.unchecked_transaction()?;
+        let mut guard = self.lock();
+        if guard.state != WorkerState::Healthy {
+            return Err(DbError::WorkerUnavailable(guard.state));
+        }
+        let tx = guard.conn.transaction()?;
+        let input = private_import::DirectInput::begin(&tx, batch_id, "stage_sync_batch")?;
         for acct in &batch.accounts {
             let mapped = acct
                 .external_id
                 .as_deref()
                 .and_then(|key| account_map.get(key))
                 .copied();
-            ingestion::stage_account(
+            let id = ingestion::stage_account(
                 &tx,
                 &ingestion::NewStagedAccount {
                     source_batch_id: batch_id,
@@ -4536,6 +4550,7 @@ impl DbWorker {
                     matched_account_id: mapped,
                 },
             )?;
+            input.child("staged_account", batch_id, id)?;
         }
         let mut staged = Vec::new();
         let mut skipped_unmapped = 0_usize;
@@ -4561,9 +4576,10 @@ impl DbWorker {
                 continue;
             }
 
+            let requested = Uuid::now_v7();
             let record_id = ingestion::insert_source_record(
                 &tx,
-                Uuid::now_v7(),
+                requested,
                 &ingestion::NewSourceRecord {
                     source_batch_id: batch_id,
                     external_id: rec.external_id.as_deref(),
@@ -4573,6 +4589,7 @@ impl DbWorker {
                 },
                 &Utc::now().to_rfc3339(),
             )?;
+            input.record(requested, record_id)?;
             if let (Some(txn), Some(account)) = (&rec.transaction, txn_account) {
                 let posted = txn.posted_date.to_string();
                 let transaction_date = txn.transaction_date.map(|d| d.to_string());
@@ -4593,6 +4610,7 @@ impl DbWorker {
                         row_ordinal: ordinal,
                     },
                 )?;
+                input.child("staged_transaction", record_id, id)?;
                 staged.push(connectors::StagedSyncTxn {
                     staged_id: id,
                     txn_fingerprint: txn.txn_fingerprint.clone(),
@@ -4627,6 +4645,7 @@ impl DbWorker {
                         currency: bal.amount.currency().code(),
                     },
                 )?;
+                input.child("staged_balance", record_id, staged_bal_id)?;
                 // Currency guard (parity with record_balance_assertion and the
                 // txn commit path): a cross-currency provider balance must not
                 // silently anchor the account. It stays staged, un-promoted.
