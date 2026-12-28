@@ -9,14 +9,34 @@
 //!
 //! It names no host and stores nothing: the caller supplies the transport and the credential, and
 //! builds one [`RemoteLog`] per cycle.
+//!
+//! [`enter`] builds one in the order a restart needs: the vault's own map, saved evidence,
+//! settlement, then a fetched chain that is saved before it is judged. It has no caller either,
+//! and nothing implements its [`EvidenceAdmission`].
 
+use std::cell::Cell;
+
+use db_worker::base_image::BaseImageStatus;
+use db_worker::sync_chain_refresh::{ChainRefreshError, FetchedChain};
+use db_worker::sync_cutover::{resume_cutover, Settled};
+use db_worker::sync_epoch_map::{EpochMapError, VerifiedEpochMap};
+use db_worker::sync_genesis::GenesisState;
 use db_worker::sync_loop::{CycleService, ServiceStop};
 use db_worker::sync_push::{Accepted, LogError, LogService, PulledEntry};
+use db_worker::DbWorker;
+use platform_traits::RollbackWitness;
 use sync_client::{
-    ClientError, Credential, ErrorCode, LogEntry, OutboundEnvelope, SyncClient, Transport,
+    Chain, ClientError, Credential, ErrorCode, LogEntry, OutboundEnvelope, Request, Response,
+    SyncClient, Transport, TransportError,
 };
-use sync_core::membership::{EpochAtPosition, VerifiedState};
+use sync_core::membership::{
+    fork_evidence, EpochAtPosition, EpochBody, SignedRecord, VerifiedState, MAX_EPOCH_BODY,
+};
 use sync_core::producer::UploadApproved;
+use thiserror::Error;
+use vault_crypto::sync::TagSecret;
+use vault_crypto::sync_envelope::EpochKey;
+use vault_crypto::sync_keys::DeviceKeys;
 
 /// The most envelopes one catch-up holds. More is [`ServiceStop::TooFarBehind`]: a stall, with
 /// nothing lost.
@@ -203,4 +223,268 @@ fn stop_of(error: &ClientError) -> ServiceStop {
         },
         _ => ServiceStop::BadAnswer,
     }
+}
+
+/// The local admission of received evidence (`vault-format.md` Part E), as [`enter`] needs it.
+///
+/// A seam for tests. Nothing in the app implements it, and a test implementation's `Ok` says
+/// nothing about what is on disk. An implementation must save privately, encrypted and durably.
+pub trait EvidenceAdmission {
+    /// Whether something was saved and has no durable outcome.
+    ///
+    /// # Errors
+    /// [`AdmissionFailed`] if that cannot be told.
+    fn unresolved(&self) -> Result<bool, AdmissionFailed>;
+
+    /// Save `answer`, with the map it will be compared with, before anything judges it.
+    ///
+    /// # Errors
+    /// [`AdmissionFailed`] unless the save is confirmed.
+    fn stage(&self, held: &VerifiedEpochMap, answer: &Chain) -> Result<(), AdmissionFailed>;
+
+    /// Drop what [`Self::stage`] saved, once its outcome needs it no longer.
+    ///
+    /// # Errors
+    /// [`AdmissionFailed`] if it may still be there.
+    fn release(&self) -> Result<(), AdmissionFailed>;
+}
+
+/// The evidence store did not confirm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("the sync evidence store did not confirm")]
+pub struct AdmissionFailed;
+
+/// What this device holds for the vault, checked against the verified chain before a request.
+pub struct LocalDevice<'a> {
+    /// This device's id.
+    pub device_id: [u8; 16],
+    /// Its own keys.
+    pub keys: &'a DeviceKeys,
+    /// The key of the epoch in force.
+    pub epoch_key: &'a EpochKey,
+    /// The vault's tag secret.
+    pub tag_secret: &'a TagSecret,
+}
+
+/// Why [`enter`] handed out no log.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum EntryStop {
+    /// No base, no published genesis or no map: nothing was requested.
+    #[error("sync is not set up on this vault")]
+    NotSetUp,
+    /// The permit refused.
+    #[error("sync is off")]
+    Off,
+    /// Saved evidence has no outcome yet. Nothing was settled or requested.
+    #[error("saved sync evidence is unresolved")]
+    Unresolved,
+    /// The evidence store did not confirm.
+    #[error("the sync evidence was not saved or released")]
+    NotSaved,
+    /// The vault's own map or witness refused. Nothing was requested.
+    #[error("{0}")]
+    Map(EpochMapError),
+    /// An earlier key change could not be settled against the verified chain.
+    #[error("an earlier sync key change could not be settled")]
+    Settlement,
+    /// The verified chain does not authorize this device. Nothing was requested.
+    #[error("this device is not authorized for this vault")]
+    NotAuthorized,
+    /// The key or tag secret held is not the verified chain's. Nothing was requested.
+    #[error("this device's sync keys are not the current ones")]
+    KeyMismatch,
+    /// The fetched chain changes the key. It is not installed, and stays saved.
+    #[error("the fetched chain changes the sync key, which is not supported yet")]
+    KeyChange,
+    /// The fetched chain was not used.
+    #[error("{0}")]
+    Refresh(ChainRefreshError),
+    /// The service did not give a usable answer.
+    #[error("the sync service stopped the cycle")]
+    Service(ServiceStop),
+    /// The vault could not be read.
+    #[error("the vault could not be read")]
+    LocalFault,
+}
+
+/// The transport of an entered log: the permit is asked before every request, and one refusal
+/// holds.
+pub struct Gated<'p, T> {
+    transport: T,
+    permit: &'p dyn Fn() -> bool,
+    refused: Cell<bool>,
+}
+
+impl<T: Transport> Transport for Gated<'_, T> {
+    fn send(&self, request: &Request<'_>) -> Result<Response<'_>, TransportError> {
+        if self.refused.get() || !(self.permit)() {
+            self.refused.set(true);
+            return Err(TransportError::NoAnswer);
+        }
+        self.transport.send(request)
+    }
+}
+
+/// What [`enter`] hands out.
+pub struct Entered<'p, T: Transport> {
+    /// A log over the refreshed chain.
+    pub log: RemoteLog<Gated<'p, T>>,
+    /// The committed map that chain is.
+    pub map: VerifiedEpochMap,
+    /// What became of earlier key changes.
+    pub settled: Settled,
+}
+
+/// Admit this vault's Sync state, then fetch and refresh its chain, and only then hand out a log.
+///
+/// The order: the vault is armed and its map admitted against `witness`; saved evidence comes
+/// first; earlier key changes are settled from the map; the device and its keys are checked; then
+/// `getInfo` and the whole chain, which is saved before it is judged; the map is committed before
+/// the witness moves; and settlement runs again. A suffix that changes the key is refused.
+///
+/// # Errors
+/// An [`EntryStop`]. Settlement done before it stays done.
+pub fn enter<'p, T: Transport, W: RollbackWitness, A: EvidenceAdmission>(
+    worker: &DbWorker,
+    witness: &W,
+    admission: &A,
+    device: &LocalDevice<'_>,
+    transport: T,
+    credential: Credential,
+    permit: &'p dyn Fn() -> bool,
+) -> Result<Entered<'p, T>, EntryStop> {
+    match worker.base_image_status() {
+        Ok(BaseImageStatus::SyncOff) => return Err(EntryStop::NotSetUp),
+        Ok(_) => {}
+        Err(_) => return Err(EntryStop::LocalFault),
+    }
+    let held = worker.admit_sync(witness).map_err(EntryStop::Map)?;
+    let unpublished = held
+        .genesis()
+        .is_some_and(|genesis| genesis.state != GenesisState::Published);
+    if held.entries().is_empty() || unpublished {
+        return Err(EntryStop::NotSetUp);
+    }
+    if admission.unresolved().map_err(|_| EntryStop::NotSaved)? {
+        return Err(EntryStop::Unresolved);
+    }
+    let mut settled = resume_cutover(worker, held.state()).map_err(|_| EntryStop::Settlement)?;
+    // A suffix that is accepted below changes neither a key nor who was removed.
+    check_device(held.state(), device)?;
+
+    let client = SyncClient::new(&transport);
+    let asked = |error: ClientError| EntryStop::Service(stop_of(&error));
+    if !permit() {
+        return Err(EntryStop::Off);
+    }
+    let info = client.get_info().map_err(asked)?;
+    if !permit() {
+        return Err(EntryStop::Off);
+    }
+    let chain = client
+        .get_chain(&credential, held.state().vault_id(), 0, 0)
+        .map_err(asked)?;
+    let map = judge(worker, witness, admission, &held, &chain)?;
+
+    let after = resume_cutover(worker, map.state()).map_err(|_| EntryStop::Settlement)?;
+    settled.promoted.extend(after.promoted);
+    settled.discarded.extend(after.discarded);
+    settled.pending = after.pending;
+    Ok(Entered {
+        log: RemoteLog {
+            client: SyncClient::new(Gated {
+                transport,
+                permit,
+                refused: Cell::new(false),
+            }),
+            credential,
+            chain: map.state().clone(),
+            push_batch_max: usize::try_from(info.limits.push_batch_max_envelopes)
+                .unwrap_or(usize::MAX),
+            stop: None,
+        },
+        map,
+        settled,
+    })
+}
+
+fn check_device(chain: &VerifiedState, device: &LocalDevice<'_>) -> Result<(), EntryStop> {
+    let fingerprint = device.keys.public().fingerprint;
+    if !chain
+        .authorized()
+        .any(|member| member.device_id == device.device_id && member.fingerprint == fingerprint)
+    {
+        return Err(EntryStop::NotAuthorized);
+    }
+    let epoch = chain.key_epoch();
+    if device.epoch_key.key_epoch() != epoch
+        || chain.epoch_key_commitment(epoch) != Some(device.epoch_key.commitment())
+        || chain.tag_key_commitment() != Some(device.tag_secret.commitment())
+    {
+        return Err(EntryStop::KeyMismatch);
+    }
+    Ok(())
+}
+
+/// The key epoch an epoch record's body names. Not authenticated.
+fn named_key_epoch(record: &[u8]) -> Option<u64> {
+    let signed = SignedRecord::parse(record, MAX_EPOCH_BODY).ok()?;
+    Some(EpochBody::decode(&signed.body).ok()?.key_epoch)
+}
+
+/// Save the fetched chain, then judge it. The evidence is released only for a chain that was
+/// accepted and committed, or that merely ends early; every other outcome keeps it.
+fn judge<W: RollbackWitness, A: EvidenceAdmission>(
+    worker: &DbWorker,
+    witness: &W,
+    admission: &A,
+    held: &VerifiedEpochMap,
+    chain: &Chain,
+) -> Result<VerifiedEpochMap, EntryStop> {
+    admission
+        .stage(held, chain)
+        .map_err(|_| EntryStop::NotSaved)?;
+    let memberships: Vec<&[u8]> = chain
+        .membership
+        .iter()
+        .map(|entry| entry.record.as_slice())
+        .collect();
+    let records: Vec<&[u8]> = chain
+        .epochs
+        .iter()
+        .map(|entry| entry.record.as_slice())
+        .collect();
+    let changes_key = chain.epochs.iter().skip(held.entries().len()).any(|entry| {
+        named_key_epoch(&entry.record).is_some_and(|named| named > held.state().key_epoch())
+    });
+    // A fork is named by the refresh below, whatever else the answer holds.
+    if changes_key && fork_evidence(held.state(), &memberships, &records).is_none() {
+        return Err(EntryStop::KeyChange);
+    }
+    let epochs: Vec<(u64, &[u8])> = chain
+        .epochs
+        .iter()
+        .map(|entry| (entry.position, entry.record.as_slice()))
+        .collect();
+    let refreshed = worker.refresh_chain(
+        witness,
+        FetchedChain {
+            memberships: &memberships,
+            epochs: &epochs,
+        },
+    );
+    if matches!(refreshed, Ok(_) | Err(ChainRefreshError::Older)) {
+        admission.release().map_err(|_| EntryStop::NotSaved)?;
+    }
+    let map = refreshed.map_err(EntryStop::Refresh)?;
+    // The records verified; a label that disagrees with its record is the service's fault.
+    if chain
+        .epochs
+        .iter()
+        .any(|entry| named_key_epoch(&entry.record) != Some(entry.key_epoch))
+    {
+        return Err(EntryStop::Service(ServiceStop::BadAnswer));
+    }
+    Ok(map)
 }
