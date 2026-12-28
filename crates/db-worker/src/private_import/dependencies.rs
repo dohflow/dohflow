@@ -152,7 +152,7 @@ impl Image {
         if independent
             || owner != Some(batch)
             || linked != Some(true)
-            || stored.as_deref() != Some(binding.as_slice())
+            || stored.as_deref() != Some(super::member_binding(batch, &binding).as_slice())
             || !matches!(saved.effect.as_str(), "raised" | "pending" | "suppressed")
             || (!replayed
                 && (saved.effect != "raised"

@@ -420,6 +420,16 @@ fn command_binding(command: Uuid, key: &str, payload: &[u8], entity: Uuid) -> [u
     hash.finalize().into()
 }
 
+// Also bind the batch a member was issued under, so swapped or re-parented rows
+// no longer verify. This detects damage, not rewriting by a vault-key holder.
+fn member_binding(batch: Uuid, command: &[u8; 32]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"member");
+    hash.update(batch.as_bytes());
+    hash.update(command);
+    hash.finalize().into()
+}
+
 pub(super) fn record_command(
     tx: &Transaction<'_>,
     vault: Uuid,
@@ -600,7 +610,7 @@ pub(super) fn record_command(
             ordinal,
             owner,
             requested,
-            digest.as_slice(),
+            member_binding(target, &digest).as_slice(),
             result,
             meta.correlation_id,
             meta.causation_id,
