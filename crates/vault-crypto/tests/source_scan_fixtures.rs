@@ -14,7 +14,7 @@ use source_scan::{
     block, constructs_snapshot_opener, envelope_opener_impls,
     gap_file_forwards_to_the_verified_open, hand_rolls_snapshot_opener, is_exempt,
     is_receiver_file, misuses_producer_window, normal_form, relative_components,
-    vault_crypto_opener_lines, verified_open_has_one_pinned_caller,
+    vault_crypto_opener_lines, verified_open_has_two_pinned_callers,
     verified_open_is_named_once_in_vault_crypto, verified_open_is_pinned, SourceFile,
 };
 
@@ -338,6 +338,74 @@ const FORWARD: &str = r"pub fn fetch_genesis<S: SnapshotService>(
         .map_err(GapError::from)
 }";
 
+const JOIN_PATH: [&str; 4] = ["crates", "db-worker", "src", "sync_join.rs"];
+const LOOKALIKE_JOIN: [&str; 7] = [
+    "crates",
+    "db-worker",
+    "src",
+    "crates",
+    "db-worker",
+    "src",
+    "sync_join.rs",
+];
+
+/// The other caller, as it is laid out in the join file.
+const JOIN_FN: &str = r"pub fn fetch_root<S: SnapshotService + ?Sized>(
+    service: &S,
+    vault_id: &[u8; 16],
+    key: &EpochKey,
+    chain: &VerifiedState,
+    own_engine_version: &EngineVersion,
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<FetchedRoot, RootError> {
+    let latest = service
+        .latest_snapshot(vault_id)?
+        .ok_or(RootError::NoSnapshot)?;
+    if latest.key_epoch != key.key_epoch() {
+        return Err(RootError::WrongEpoch);
+    }
+    if key.vault_id() != vault_id
+        || chain.vault_id() != vault_id
+        || chain.epoch_key_commitment(key.key_epoch()) != Some(key.commitment())
+    {
+        return Err(RootError::KeyChainMismatch);
+    }
+
+    let mut reader = service.get_snapshot(vault_id, &latest.snapshot_id)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(|_| RootError::ScratchIo)?;
+    let mut scratch = Scratch(Some(dest));
+    let bytes = read_bounded(file, &mut reader, max_bytes);
+    scratch.remove()?;
+    let bytes = bytes?;
+    let parsed =
+        parse_container(&bytes).map_err(|_| RootError::Open(SnapshotOpenFailure::NotASnapshot))?;
+    let (snapshot, engine_version) =
+        vault_crypto::sync_snapshot::open_verified_snapshot(key, chain, &parsed)?;
+    let header = &parsed.header;
+    if header.object_id != latest.snapshot_id {
+        return Err(RootError::SnapshotIdMismatch);
+    }
+    if header.base_seq != latest.base_seq {
+        return Err(RootError::PositionMismatch);
+    }
+    if &engine_version != own_engine_version {
+        return Err(RootError::UpdateRequired);
+    }
+    Ok(FetchedRoot {
+        vault_id: header.vault_id,
+        snapshot_id: header.object_id,
+        root: header.base_seq,
+        snapshot,
+        engine_version,
+    })
+}";
+
 /// A `fetch_genesis` that constructs the opener itself.
 const OPENS_BY_ITSELF: &str = r"pub fn fetch_genesis<S: SnapshotService>() {
     let plaintext = SnapshotOpener::new(proof.epoch_key, proof.chain).open(&parsed);
@@ -355,7 +423,7 @@ fn source(parts: &[&str], text: &str) -> SourceFile {
     }
 }
 
-/// A small tree with the guarded shape: the function, its one caller and nothing else.
+/// A small tree with the guarded shape: the function, its two callers and nothing else.
 fn pinned_tree() -> Vec<SourceFile> {
     let construct = "fn a() { SnapshotOpener::new(k, c); }\n";
     let twice = [construct, construct].concat();
@@ -366,6 +434,7 @@ fn pinned_tree() -> Vec<SourceFile> {
         source(&FLOW, &twice),
         source(&LIB, "pub mod sync_snapshot;\n"),
         source(&GAP, &gap),
+        source(&JOIN_PATH, &[JOIN_FN, "\n"].concat()),
         source(&DESKTOP, "pub fn run() {}\n"),
         source(&KERNEL, "\n"),
     ]
@@ -411,7 +480,7 @@ fn failing(files: &[SourceFile]) -> Vec<&'static str> {
         ),
         (
             "RU7",
-            verified_open_has_one_pinned_caller(files, &roots).is_ok(),
+            verified_open_has_two_pinned_callers(files, &roots).is_ok(),
         ),
         (
             "WC10",
@@ -535,6 +604,64 @@ fn a_second_mention_or_a_moved_forward_fails_the_caller_controls() {
         ("GF94", restored(), all),
         ("GF95", appended(restored(), &DESKTOP, &moved), all),
         ("GF96", appended(restored(), &LOOKALIKE_GAP, &moved), all),
+    ];
+    for (id, files, expected) in rows {
+        assert_eq!(failing(&files), expected, "{id}");
+    }
+}
+
+#[test]
+fn a_changed_missing_moved_or_repeated_join_fails_the_caller_control() {
+    let call = "vault_crypto::sync_snapshot::open_verified_snapshot(key, chain, &parsed)?";
+    let changes = [
+        ("GF105", ".create_new(true)", ".create(true)"),
+        ("GF106", "&mut reader, max_bytes)", "&mut reader, u64::MAX)"),
+        ("GF107", "    scratch.remove()?;\n", ""),
+        ("GF108", "chain, &parsed)?;", "chain, &other)?;"),
+        ("GF109", "header.base_seq != latest.base_seq", "false"),
+        ("GF110", "&engine_version != own_engine_version", "false"),
+    ];
+    for (id, from, to) in changes {
+        let files = replaced(pinned_tree(), &JOIN_PATH, from, to);
+        assert_eq!(failing(&files), ["RU7"], "{id}");
+    }
+
+    let removed = || replaced(pinned_tree(), &JOIN_PATH, JOIN_FN, "");
+    let moved = ["\n", JOIN_FN, "\n"].concat();
+    let elsewhere: &[&str] = &["RU7"];
+    let rows = [
+        ("GF111", removed(), elsewhere),
+        ("GF112", appended(removed(), &ENABLE, &moved), elsewhere),
+        (
+            "GF113",
+            appended(removed(), &LOOKALIKE_JOIN, &moved),
+            elsewhere,
+        ),
+        (
+            "GF114",
+            appended(removed(), &GAP, &moved),
+            &["RU7", "WC13"][..],
+        ),
+        (
+            "GF115",
+            appended(pinned_tree(), &JOIN_PATH, MENTION),
+            elsewhere,
+        ),
+        (
+            "GF116",
+            appended(pinned_tree(), &JOIN_PATH, "\npub fn fetch_root<S>() {\n}\n"),
+            elsewhere,
+        ),
+        (
+            "GF117",
+            replaced(
+                pinned_tree(),
+                &JOIN_PATH,
+                call,
+                "SnapshotOpener::new(key, chain).open(&parsed)?",
+            ),
+            &["RU3", "RU7"][..],
+        ),
     ];
     for (id, files, expected) in rows {
         assert_eq!(failing(&files), expected, "{id}");

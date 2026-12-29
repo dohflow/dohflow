@@ -1114,7 +1114,7 @@ fn the_snapshot_opener_is_constructed_only_in_vault_crypto_and_tests() {
 }
 
 #[test]
-fn guarded_code_names_the_verified_open_once_in_the_pinned_genesis_fetch() {
+fn guarded_code_names_the_verified_open_only_in_the_two_pinned_fetches() {
     let tree = source_scan::walk(&source_scan::workspace_root());
     let guarded = tree.guarded_files();
     assert!(
@@ -1122,7 +1122,7 @@ fn guarded_code_names_the_verified_open_once_in_the_pinned_genesis_fetch() {
         "only {guarded} guarded files"
     );
     assert_eq!(
-        source_scan::verified_open_has_one_pinned_caller(&tree.files, &tree.test_roots),
+        source_scan::verified_open_has_two_pinned_callers(&tree.files, &tree.test_roots),
         Ok(())
     );
 }
