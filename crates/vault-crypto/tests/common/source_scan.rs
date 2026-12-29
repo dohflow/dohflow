@@ -27,16 +27,22 @@ pub const VERIFIED_OPEN: &str = "open_verified_snapshot";
 
 const VERIFIED_OPEN_HEADER: &str = "pub fn open_verified_snapshot(";
 const FORWARD_HEADER: &str = "pub fn fetch_genesis<";
+const JOIN_HEADER: &str = "pub fn fetch_root<";
 
 const GAP_FILE: [&str; 4] = ["crates", "db-worker", "src", "sync_genesis_gap.rs"];
+const JOIN_FILE: [&str; 4] = ["crates", "db-worker", "src", "sync_join.rs"];
 const SNAPSHOT_FILE: [&str; 4] = ["crates", "vault-crypto", "src", "sync_snapshot.rs"];
 
 /// The whole of the function, in [`normal_form`].
 pub const PINNED_VERIFIED_OPEN: &str = "pub fn open_verified_snapshot(key:&EpochKey,chain:&VerifiedState,container:&ParsedContainer<'_>)->Result<(Verified,EngineVersion),VerifiedOpenError>{let plaintext=SnapshotOpener::new(key,chain).open(container).map_err(VerifiedOpenError::Open)?;let engine=EngineVersion::new(&container.header.engine_version).map_err(|_|VerifiedOpenError::Open(SnapshotOpenFailure::NotASnapshot))?;Ok((verify_plaintext(&plaintext)?,engine))}";
 
-/// The whole of its one caller, in [`normal_form`]: the call sits behind the bounded,
+/// The whole of its gap-repair caller, in [`normal_form`]: the call sits behind the bounded,
 /// digest-checked copy and nothing follows it.
 pub const PINNED_FORWARD: &str = "pub fn fetch_genesis<S:SnapshotService>(service:&S,vault_id:&[u8;16],snapshot_id:&[u8;16],container_sha256:&[u8;32],proof:&GenesisProof<'_>,dest:&Path)->Result<(Verified,EngineVersion),GapError>{{let mut reader=service.get_snapshot(vault_id,snapshot_id)?;let mut file=File::create(dest)?;copy_snapshot_container(&mut reader,&mut file,MAX_GENESIS_CONTAINER_BYTES,Some(container_sha256))?;file.sync_all()?;}let mut bytes=Vec::new();File::open(dest)?.read_to_end(&mut bytes)?;let parsed=parse_container(&bytes).map_err(|_|GapError::Open(SnapshotOpenFailure::NotASnapshot))?;vault_crypto::sync_snapshot::open_verified_snapshot(proof.epoch_key,proof.chain,&parsed).map_err(GapError::from)}";
+
+/// The whole of its join caller, in [`normal_form`]: the call sits behind the bounded copy into
+/// a fresh scratch file, and the header is checked against the service's claim after it.
+pub const PINNED_JOIN: &str = "pub fn fetch_root<S:SnapshotService+?Sized>(service:&S,vault_id:&[u8;16],key:&EpochKey,chain:&VerifiedState,own_engine_version:&EngineVersion,dest:&Path,max_bytes:u64)->Result<FetchedRoot,RootError>{let latest=service.latest_snapshot(vault_id)?.ok_or(RootError::NoSnapshot)?;if latest.key_epoch!=key.key_epoch(){return Err(RootError::WrongEpoch);}if key.vault_id()!=vault_id||chain.vault_id()!=vault_id||chain.epoch_key_commitment(key.key_epoch())!=Some(key.commitment()){return Err(RootError::KeyChainMismatch);}let mut reader=service.get_snapshot(vault_id,&latest.snapshot_id)?;let file=OpenOptions::new().read(true).write(true).create_new(true).open(dest).map_err(|_|RootError::ScratchIo)?;let mut scratch=Scratch(Some(dest));let bytes=read_bounded(file,&mut reader,max_bytes);scratch.remove()?;let bytes=bytes?;let parsed=parse_container(&bytes).map_err(|_|RootError::Open(SnapshotOpenFailure::NotASnapshot))?;let(snapshot,engine_version)=vault_crypto::sync_snapshot::open_verified_snapshot(key,chain,&parsed)?;let header=&parsed.header;if header.object_id!=latest.snapshot_id{return Err(RootError::SnapshotIdMismatch);}if header.base_seq!=latest.base_seq{return Err(RootError::PositionMismatch);}if&engine_version!=own_engine_version{return Err(RootError::UpdateRequired);}Ok(FetchedRoot{vault_id:header.vault_id,snapshot_id:header.object_id,root:header.base_seq,snapshot,engine_version,})}";
 
 pub struct SourceFile {
     pub rel: Vec<String>,
@@ -228,9 +234,10 @@ fn holds_block(text: &str, header: &str, pinned: &str) -> bool {
     block(text, header).is_some_and(|found| normal_form(&found) == pinned)
 }
 
-/// Guarded code names the verified open exactly once, inside the pinned `fetch_genesis` of the
-/// gap file. On failure: every guarded file that names it, with its count.
-pub fn verified_open_has_one_pinned_caller(
+/// Guarded code names the verified open exactly twice: once inside the pinned `fetch_genesis` of
+/// the gap file and once inside the pinned `fetch_root` of the join file. On failure: every
+/// guarded file that names it, with its count.
+pub fn verified_open_has_two_pinned_callers(
     files: &[SourceFile],
     test_roots: &BTreeSet<Vec<String>>,
 ) -> Result<(), Vec<(String, usize)>> {
@@ -240,10 +247,13 @@ pub fn verified_open_has_one_pinned_caller(
         .map(|file| (file, file.text.matches(VERIFIED_OPEN).count()))
         .filter(|&(_, count)| count > 0)
         .collect();
+    let pinned = |file: &SourceFile| {
+        (file.rel == GAP_FILE && holds_block(&file.text, FORWARD_HEADER, PINNED_FORWARD))
+            || (file.rel == JOIN_FILE && holds_block(&file.text, JOIN_HEADER, PINNED_JOIN))
+    };
     match hits[..] {
-        [(file, 1)]
-            if holds_block(&file.text, FORWARD_HEADER, PINNED_FORWARD) && file.rel == GAP_FILE =>
-        {
+        // Two different files, each a pinned one: the gap file and the join file.
+        [(first, 1), (second, 1)] if first.rel != second.rel && pinned(first) && pinned(second) => {
             Ok(())
         }
         _ => Err(hits
