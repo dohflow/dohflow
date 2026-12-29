@@ -77,13 +77,24 @@ permissions:
   pull-requests: read
 
 jobs:
-  rust:
-    name: Rust (workspace)
+  # The root workspace's tests run in two parallel jobs (personal-cfo-wtylc): in one job they
+  # outran both this file's timeout and the merge queue's. `rust-rest` holds every gate and the
+  # tests of every crate but db-worker and csv-importer; `rust-db` tests those two; `rust`
+  # (further down) owns the required name `Rust (workspace)` and is green only when both
+  # succeeded (scripts/ci-rust-verdict.sh). Each worker's RUST_TEST_SELECTION is checked against
+  # the workspace's resolved features before it is tested
+  # (scripts/ci-rust-feature-parity.sh). scripts/tests/ci-rust-split.test.sh pins all of this.
+  rust-rest:
+    name: Rust gates and tests (all but db-worker and csv-importer)
     runs-on: ubuntu-24.04
     # personal-cfo-56w.6: job timeout. Measured over 40 successful CI runs: Rust (workspace): p95 31.6 min, max 32.6 over 40 successful runs
     # (one run since took 32m14s). 65 is about 2x p95: a false red on a required check stalls the merge queue like a hang does.
     timeout-minutes: 65
     if: github.event_name == 'workflow_dispatch' || (github.event.repository.private == false && github.event_name != 'schedule')
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+    env:
+      RUST_TEST_SELECTION: --workspace --exclude db-worker --exclude csv-importer
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -133,6 +144,7 @@ jobs:
       # first crate lands (core-money, personal-cfo-klr.1), at which point the
       # full gates activate automatically — no workflow edit required.
       - name: Rust gates (auto-activate with first crate)
+        id: tests
         if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
         run: |
           set -euo pipefail
@@ -144,7 +156,9 @@ jobs:
           else
             cargo fmt --all -- --check
             cargo clippy --workspace --all-targets -- -D warnings
-            cargo test --workspace
+            read -r -a selection <<<"$RUST_TEST_SELECTION"
+            bash scripts/ci-rust-feature-parity.sh "${selection[@]}"
+            cargo test "${selection[@]}"
           fi
 
       - name: Disk after the Rust gates
@@ -415,6 +429,108 @@ jobs:
       - name: Disk at the end of the job
         if: always() && (steps.filter.outputs.code == 'true' || github.event_name != 'pull_request')
         run: bash scripts/ci-disk.sh report "rust - end of job"
+
+      # Last, and only after every step above succeeded: what this job did, for the verdict.
+      - name: Report the run mode
+        id: mode
+        env:
+          EVENT: ${{ github.event_name }}
+          CODE_CHANGED: ${{ steps.filter.outputs.code }}
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+        run: bash scripts/ci-rust-verdict.sh mode
+
+  # The second half of the root workspace's tests (see the comment on `rust-rest`). Its checkout,
+  # path filter, toolchain, disk safeguards and cache are that job's; keep them in step.
+  rust-db:
+    name: Rust tests (db-worker and csv-importer)
+    runs-on: ubuntu-24.04
+    # The same limit as `rust-rest`.
+    timeout-minutes: 65
+    if: github.event_name == 'workflow_dispatch' || (github.event.repository.private == false && github.event_name != 'schedule')
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+    env:
+      # serde_json/raw_value is enabled in the workspace by a crate this selection does not build.
+      RUST_TEST_SELECTION: -p db-worker -p csv-importer --features serde_json/raw_value
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2
+
+      - name: Detect changed files
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          base: main
+          filters: |
+            code:
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'deny.toml'
+              - '.github/workflows/ci.yml'
+
+      - name: Show toolchain
+        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        run: rustup show
+
+      - name: Free runner disk and report it
+        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        run: bash scripts/ci-disk.sh free
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+
+      - name: Rust tests (db-worker and csv-importer)
+        id: tests
+        if: steps.filter.outputs.code == 'true' || github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          members=$(cargo metadata --format-version 1 --no-deps | jq '.packages | length')
+          echo "Workspace member crates: $members"
+          if [ "$members" -eq 0 ]; then
+            echo "Bootstrap phase: no member crates yet — validating manifest only."
+            cargo metadata --format-version 1 --no-deps > /dev/null
+          else
+            read -r -a selection <<<"$RUST_TEST_SELECTION"
+            bash scripts/ci-rust-feature-parity.sh "${selection[@]}"
+            cargo test "${selection[@]}"
+          fi
+
+      - name: Disk at the end of the job
+        if: always() && (steps.filter.outputs.code == 'true' || github.event_name != 'pull_request')
+        run: bash scripts/ci-disk.sh report "rust-db - end of job"
+
+      - name: Report the run mode
+        id: mode
+        env:
+          EVENT: ${{ github.event_name }}
+          CODE_CHANGED: ${{ steps.filter.outputs.code }}
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+        run: bash scripts/ci-rust-verdict.sh mode
+
+  # The required check: the branch ruleset lists this job's name. The job id stays `rust`, so
+  # the two main-red alert jobs keep waiting for it. `always()` so a failed, cancelled or
+  # skipped worker is reported as a failure here, never as a skipped (green) required check.
+  rust:
+    name: Rust (workspace)
+    needs: [rust-rest, rust-db]
+    if: ${{ always() && (github.event_name == 'workflow_dispatch' || (github.event.repository.private == false && github.event_name != 'schedule')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Verdict
+        env:
+          EVENT: ${{ github.event_name }}
+          REST_RESULT: ${{ needs.rust-rest.result }}
+          DB_RESULT: ${{ needs.rust-db.result }}
+          REST_MODE: ${{ needs.rust-rest.outputs.mode }}
+          DB_MODE: ${{ needs.rust-db.outputs.mode }}
+        run: bash scripts/ci-rust-verdict.sh verdict
 
   # The ABSOLUTE write-set capture budget (under 3 ms added per command), as a job that is NOT a
   # required check (personal-cfo-g3m.16, owner decision personal-cfo-915.15 option C). The
