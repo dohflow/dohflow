@@ -24,7 +24,7 @@ import { Button } from "@/components/ui/button";
 import { describeIpcError } from "@/vault/useVault";
 import { ipcQuery, queryKeys } from "@/lib/query";
 import {
-  formatDate,
+  formatTransactionDate,
   formatIsoDate,
   formatMoney,
   signedAmountClass,
@@ -263,10 +263,10 @@ export function DuplicateReviewPanel({
                   {
                     label: "Date",
                     a: formatIsoDate(incoming.date),
-                    b: formatDate(single.occurred_at),
+                    b: formatTransactionDate(single.occurred_at),
                     differs:
                       formatIsoDate(incoming.date) !==
-                      formatDate(single.occurred_at),
+                      formatTransactionDate(single.occurred_at),
                   },
                   {
                     label: "Account",
@@ -385,7 +385,7 @@ export function DuplicateReviewPanel({
                         {formatMoney(candidate.amount)}
                       </div>
                       <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                        <span>{formatDate(candidate.occurred_at)}</span>
+                        <span>{formatTransactionDate(candidate.occurred_at)}</span>
                         <span>{candidate.account_name}</span>
                       </div>
                       <div className="mt-2">

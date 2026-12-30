@@ -29,6 +29,18 @@ export function dollarsToMinorUnits(input: string): number | null {
   return Math.round(amount * 100);
 }
 
+/// A day entered without a time is stored as exactly midnight UTC (the manual entry and
+/// transfer forms) or noon UTC (imports, reconcile, mark paid).
+const DATE_ONLY_STAMP = /^\d{4}-\d{2}-\d{2}T(?:00|12):00:00(?:\.0+)?(?:Z|\+00:00)$/;
+
+/// Format a transaction's `occurred_at`. A date-only stamp is a calendar date and shows
+/// its stored day in every zone; any other instant shows the viewer's local day. Not for
+/// audit instants (created, archived): those use `formatDate`.
+export function formatTransactionDate(occurredAt: string): string {
+  if (DATE_ONLY_STAMP.test(occurredAt)) return formatIsoDate(occurredAt);
+  return formatDate(occurredAt);
+}
+
 /// Format an RFC 3339 timestamp as a short localized date, e.g. "Jun 5, 2026".
 export function formatDate(rfc3339: string): string {
   const date = new Date(rfc3339);

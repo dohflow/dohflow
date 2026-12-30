@@ -20,12 +20,13 @@ import { Button } from "@/components/ui/button";
 import { describeIpcError } from "@/vault/useVault";
 import {
   formatBytes,
-  formatDate,
+  formatTransactionDate,
   formatIsoDate,
   formatSignedMoney,
   signedAmountClass,
 } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { useAttachmentAccept, useFileCancelFocus } from "./attachmentAccept";
 import { categoryLabels } from "@/categories/labels";
 import { CategoryCombobox } from "@/categories/CategoryCombobox";
 import { CreateCategoryDialog } from "@/categories/CreateCategoryDialog";
@@ -35,6 +36,7 @@ import { SplitEditor } from "./SplitEditor";
 import { useSetSplits, useTransactionSplits } from "./useSplits";
 import { useTransactionAttachments } from "./useTransactionAttachments";
 import { useImportedTransactionFields } from "./useImportedTransactionFields";
+import { COMPACT_DRAWER_PADDED_6, COMPACT_WRAP_BUTTONS } from "@/lib/sheet";
 
 const SELECT_CLASS =
   "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background";
@@ -109,6 +111,9 @@ export function TransactionDetailDrawer({
   const setSplits = useSetSplits();
   const [splitting, setSplitting] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const attachmentAccept = useAttachmentAccept();
+  const attachTrigger = useRef<HTMLButtonElement>(null);
+  useFileCancelFocus(fileInput, attachTrigger);
   const [actionError, setActionError] = useState<string | null>(null);
   // Optimistic category so the picker reflects the choice immediately while the
   // list refetches in the background (the `transaction` prop is a snapshot).
@@ -296,7 +301,7 @@ export function TransactionDetailDrawer({
       <div
         role="dialog"
         aria-label="Transaction detail"
-        className="relative flex h-full w-full max-w-md flex-col gap-4 overflow-y-auto border-l bg-background p-6 shadow-xl"
+        className={`relative flex h-full w-full max-w-md flex-col gap-4 overflow-y-auto border-l bg-background p-6 shadow-xl ${COMPACT_DRAWER_PADDED_6} ${COMPACT_WRAP_BUTTONS}`}
       >
         <div className="flex items-start justify-between">
           <div className="min-w-0">
@@ -305,8 +310,8 @@ export function TransactionDetailDrawer({
             </div>
             <div className="text-xs text-muted-foreground">
               {transaction.memo || transaction.counterparty
-                ? `${transaction.account_name} · ${formatDate(transaction.occurred_at)}`
-                : formatDate(transaction.occurred_at)}
+                ? `${transaction.account_name} · ${formatTransactionDate(transaction.occurred_at)}`
+                : formatTransactionDate(transaction.occurred_at)}
             </div>
           </div>
           <div className="flex items-center gap-3">
@@ -355,7 +360,7 @@ export function TransactionDetailDrawer({
                 primary) and the transaction/authorization date (ADR 0045). */}
             <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
               <dt className="text-muted-foreground">Posted</dt>
-              <dd className="tabular-nums">{formatDate(transaction.occurred_at)}</dd>
+              <dd className="tabular-nums">{formatTransactionDate(transaction.occurred_at)}</dd>
               <dt className="text-muted-foreground">Transaction</dt>
               <dd className="tabular-nums">
                 {formatIsoDate(transaction.transaction_date)}
@@ -617,12 +622,14 @@ export function TransactionDetailDrawer({
           <input
             ref={fileInput}
             type="file"
+            accept={attachmentAccept}
             className="sr-only"
             aria-label="Choose a document to attach"
             onChange={onPickFile}
             disabled={isAttaching || settling}
           />
           <Button
+            ref={attachTrigger}
             variant="outline"
             size="sm"
             className="self-start"

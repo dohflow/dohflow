@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { DataTable, type DataTableColumn } from "@/components/ui/data-table";
 import { EmptyState } from "@/components/ui/empty-state";
-import { NativeSelect } from "@/components/ui/native-select";
+import { NativeSelect, NativeSelectValue } from "@/components/ui/native-select";
 import { PaginationControls } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
 import { TableCell, TableRow } from "@/components/ui/table";
@@ -220,7 +220,7 @@ export function AccountDetailView({
         <div className="min-w-0">
           <BackLink onBack={onBack} />
           <div className="mt-2 flex flex-wrap items-center gap-2.5">
-            <h2 className="text-2xl font-semibold tracking-tight">
+            <h2 className="text-2xl font-semibold tracking-tight compact:[overflow-wrap:anywhere]">
               {account?.name ?? "Account"}
             </h2>
             {account && (
@@ -233,20 +233,25 @@ export function AccountDetailView({
           </div>
         </div>
         {spendingAccounts.length > 1 && (
-          <label className="flex items-center gap-2 text-xs text-muted-foreground">
-            Account
-            <NativeSelect
-              aria-label="Switch account"
-              value={selectedId}
-              onChange={(e) => setSelectedId(e.target.value)}
-            >
-              {spendingAccounts.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.name}
-                </option>
-              ))}
-            </NativeSelect>
-          </label>
+          <div className="@container compact:w-full">
+            <label className="flex items-center gap-2 text-xs text-muted-foreground compact:@max-[15rem]:flex-col compact:@max-[15rem]:items-stretch compact:@max-[15rem]:gap-1">
+              Account
+              <NativeSelect
+                aria-label="Switch account"
+                value={selectedId}
+                onChange={(e) => setSelectedId(e.target.value)}
+              >
+                {spendingAccounts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                  </option>
+                ))}
+              </NativeSelect>
+            </label>
+            <NativeSelectValue data-testid="switch-account-value" className="mt-1">
+              {spendingAccounts.find((a) => a.id === selectedId)?.name}
+            </NativeSelectValue>
+          </div>
         )}
       </div>
 
@@ -280,12 +285,13 @@ export function AccountDetailView({
       {!loading && account && (
         <>
           <div className="flex flex-wrap items-end justify-between gap-4">
-            <div>
+            <div className="compact:min-w-0 compact:max-w-full">
               <p className="text-xs font-medium text-muted-foreground">
                 {figureLabelForRole(account.cashflow_role)}
               </p>
-              <div className="mt-1 flex items-center gap-3">
-                <span className="text-4xl font-semibold tracking-tight tabular-nums">
+              <div className="mt-1 flex items-center gap-3 compact:flex-wrap">
+                {/* On a phone the figure never outgrows the window: the smaller of its size and a share of the window width. */}
+                <span className="text-4xl font-semibold tracking-tight tabular-nums compact:text-[min(2.25rem,9vw)] compact:[overflow-wrap:anywhere]">
                   {formatMoney({
                     minor_units: storedToShownMinor(
                       account.cashflow_role,
@@ -299,12 +305,12 @@ export function AccountDetailView({
                 </Button>
               </div>
               {todayIso && (
-                <p className="mt-1.5 text-xs text-muted-foreground">
+                <p className="mt-1.5 text-xs text-muted-foreground compact:[overflow-wrap:anywhere]">
                   as of {formatIsoDate(todayIso)} · manual account, you keep it current
                 </p>
               )}
             </div>
-            <div className="flex flex-col items-end gap-1.5">
+            <div className="flex flex-col items-end gap-1.5 compact:items-start compact:max-w-full">
               <span className="text-[0.6875rem] text-muted-foreground">History & horizon</span>
               <div
                 role="group"
@@ -442,6 +448,8 @@ function ActivityTable({
       key: "description",
       header: "Description",
       className: "font-medium",
+      // On a phone the description is the card's heading and the date a labeled value.
+      phoneTitle: true,
       cell: (t) => t.memo ?? t.counterparty ?? "Transaction",
     },
     {
@@ -478,6 +486,7 @@ function ActivityTable({
       rows={postedRows}
       rowKey={(t) => t.transaction_id}
       label={`Activity on ${account.name}`}
+      phoneLayout="stacked"
       minWidth="min-w-[560px]"
       status={postedError ? "error" : postedTotal === undefined ? "loading" : "ready"}
       error={postedError}
@@ -517,8 +526,51 @@ function ActivityTable({
           <SectionRow label="Posted" note={null} span={columns.length} />
         </>
       }
+      // The phone's equivalent of the pinned rows above: section labels and the projected upcoming activity as cards,
+      // before the posted rows (so no phone table stays horizontal because of a pinned block).
+      leadingCards={
+        <>
+          {upcoming.length > 0 && <StackedSectionLabel label="Upcoming" note="projected" />}
+          {upcoming.map((u) => (
+            <li key={u.key} className="flex flex-col gap-1.5 border-b bg-muted/40 px-4 py-3">
+              <div className="flex flex-wrap items-center gap-2 font-medium text-muted-foreground [overflow-wrap:anywhere]">
+                <span>{u.label}</span>
+                <Badge variant="outline" className="text-[0.625rem]">
+                  Projected
+                </Badge>
+              </div>
+              {u.detail && <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{u.detail}</p>}
+              <dl className="flex flex-col gap-1 text-sm text-muted-foreground">
+                <div className="flex items-baseline justify-between gap-4">
+                  <dt>Date</dt>
+                  <dd className="tabular-nums">{formatIsoDate(u.date)}</dd>
+                </div>
+                <div className="flex items-baseline justify-between gap-4">
+                  <dt>Amount</dt>
+                  <dd className="tabular-nums [overflow-wrap:anywhere]">
+                    {u.amountMinor !== null
+                      ? formatSignedMoney({ minor_units: u.amountMinor, currency })
+                      : "—"}
+                  </dd>
+                </div>
+              </dl>
+            </li>
+          ))}
+          <StackedSectionLabel label="Posted" note={null} />
+        </>
+      }
       footer={<PaginationControls pagination={pagination} noun="transactions" />}
     />
+  );
+}
+
+/// A section label in the phone list (the stacked counterpart of `SectionRow`).
+function StackedSectionLabel({ label, note }: { label: string; note: string | null }) {
+  return (
+    <li className="px-4 pb-1 pt-4">
+      <span className="text-[0.6875rem] font-semibold uppercase tracking-wider text-muted-foreground">{label}</span>
+      {note && <span className="ml-2 text-[0.6875rem] text-muted-foreground">· {note}</span>}
+    </li>
   );
 }
 

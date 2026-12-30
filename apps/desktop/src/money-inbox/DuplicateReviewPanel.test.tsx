@@ -1,6 +1,7 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 
 import type { CategoryDto, TransactionRowDto } from "@/bindings";
+import { formatIsoDate } from "@/lib/format";
 import { renderWithClient } from "@/test/renderWithClient";
 import { DuplicateReviewPanel, type IncomingDuplicate } from "./DuplicateReviewPanel";
 
@@ -171,6 +172,31 @@ it("with one exact counterpart, compares side by side and leans Skip", async () 
   expect(screen.getAllByText("Whole Foods Market")).toHaveLength(2);
   expect(isPrimary(skipButton())).toBe(true);
   expect(isPrimary(importButton())).toBe(false);
+});
+
+it("west of UTC, a same-day counterpart still matches on date (personal-cfo-7uy88)", async () => {
+  vi.stubEnv("TZ", "America/Los_Angeles");
+  mocks.duplicateCandidates.mockResolvedValue(ok([counterpart()]));
+  renderPanel();
+  expect(
+    await screen.findByText("Suggested: Skip — every field matches."),
+  ).toBeInTheDocument();
+  expect(screen.getAllByText(formatIsoDate("2026-06-24"))).toHaveLength(2);
+  vi.unstubAllEnvs();
+});
+
+it("west of UTC, lists several counterparts on their stored day (personal-cfo-7uy88)", async () => {
+  vi.stubEnv("TZ", "America/Los_Angeles");
+  mocks.duplicateCandidates.mockResolvedValue(
+    ok([
+      counterpart(),
+      counterpart({ transaction_id: "0190e000-0000-7000-8000-0000000000f2" }),
+    ]),
+  );
+  renderPanel();
+  await screen.findByText("2 close matches — confirm before skipping.");
+  expect(screen.queryByText(formatIsoDate("2026-06-23"))).toBeNull();
+  vi.unstubAllEnvs();
 });
 
 it("with several counterparts, asks to confirm and leans Import anyway", async () => {

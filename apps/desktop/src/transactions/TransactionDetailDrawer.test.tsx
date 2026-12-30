@@ -10,6 +10,7 @@ import type {
   TransactionRowDto,
 } from "@/bindings";
 import { TransactionDetailDrawer } from "./TransactionDetailDrawer";
+import { formatIsoDate } from "@/lib/format";
 
 const mocks = vi.hoisted(() => ({
   transactionAttachments: vi.fn(),
@@ -148,11 +149,89 @@ beforeEach(() => {
 });
 
 describe("TransactionDetailDrawer", () => {
+  it("dates the header and details on the stored day (personal-cfo-7uy88)", async () => {
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    // A transaction date makes the drawer list the posted date as its own row.
+    renderDrawer(txn({ memo: "Lunch", transaction_date: "2026-06-03" }));
+    await screen.findByText(/no documents attached/i);
+    expect(
+      screen.getByText(`Checking · ${formatIsoDate("2026-06-05")}`),
+    ).toBeInTheDocument();
+    expect(screen.getByText(formatIsoDate("2026-06-05"))).toBeInTheDocument();
+    expect(screen.queryByText(new RegExp(formatIsoDate("2026-06-04")))).toBeNull();
+    vi.unstubAllEnvs();
+  });
+
   it("shows the empty state when nothing is attached", async () => {
     renderDrawer();
     expect(
       await screen.findByText(/no documents attached/i),
     ).toBeInTheDocument();
+  });
+
+  it("the attachment picker accepts the touch set on a touch device and nothing on a desktop pointer (personal-cfo-i93n3.28)", async () => {
+    renderDrawer();
+    expect(await screen.findByLabelText("Choose a document to attach")).not.toHaveAttribute("accept");
+  });
+
+  it("on a touch device the attachment picker accepts images, documents and text only", async () => {
+    vi.stubGlobal("matchMedia", ((query: string) => ({
+      matches: query === "(pointer: coarse)",
+      media: query,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    })) as unknown as typeof window.matchMedia);
+    try {
+      renderDrawer();
+      expect(await screen.findByLabelText("Choose a document to attach")).toHaveAttribute("accept", "image/*,application/*,text/*");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("cancelling the system file sheet returns focus to the Attach document button (AC5)", async () => {
+    renderDrawer();
+    const input = await screen.findByLabelText("Choose a document to attach");
+    const trigger = screen.getByRole("button", { name: /attach document/i });
+    expect(trigger).not.toHaveFocus();
+    // WebKit fires `cancel` on the file input when the sheet is dismissed without a file.
+    act(() => {
+      input.dispatchEvent(new Event("cancel"));
+    });
+    expect(trigger).toHaveFocus();
+  });
+
+  it("a large file does not block the UI: the button reports Attaching... at once while the bytes are read, and the drawer stays usable (AC5)", async () => {
+    mocks.transactionAttachments.mockResolvedValue(ok([]));
+    let finishRead!: (buffer: ArrayBuffer) => void;
+    const read = new Promise<ArrayBuffer>((resolve) => (finishRead = resolve));
+    mocks.attachDocument.mockResolvedValue(ok(doc({ original_filename: "scan.pdf" })));
+    const { container } = renderDrawer();
+    await screen.findByText(/no documents attached/i);
+    // 32 MB, never actually allocated for the read: the read is a promise the test controls.
+    const file = new File([new Uint8Array(8)], "scan.pdf", { type: "application/pdf" });
+    Object.defineProperty(file, "size", { value: 32 * 1024 * 1024 });
+    file.arrayBuffer = () => read;
+    fireEvent.change(screen.getByLabelText(/choose a document/i), { target: { files: [file] } });
+    // Busy straight away, before the read has finished: the interface is not waiting on the file.
+    const busy = await screen.findByRole("button", { name: /attaching/i });
+    expect(busy).toBeDisabled();
+    // Nothing else is held: the drawer's other controls still respond, and the host was not called yet.
+    expect(container.ownerDocument.querySelectorAll("button:disabled").length).toBeLessThan(4);
+    expect(mocks.attachDocument).not.toHaveBeenCalled();
+    await act(async () => finishRead(new Uint8Array(8).buffer));
+    await waitFor(() => expect(mocks.attachDocument).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByRole("button", { name: /attach document/i })).toBeEnabled());
+  });
+
+  // personal-cfo-i93n3.28 slice 8: every button in the drawer may wrap its label on a phone (one rule on the panel; the 44 pt floor holds).
+  it("lets every button in the drawer wrap on a phone (one panel rule), and nothing wraps unconditionally", async () => {
+    renderDrawer();
+    const panel = await screen.findByRole("dialog", { name: "Transaction detail" });
+    for (const rule of ["compact:[&_button]:h-auto", "compact:[&_button]:max-w-full", "compact:[&_button]:whitespace-normal"]) {
+      expect(panel.className).toContain(rule);
+    }
+    expect(panel.className).not.toMatch(/(^|\s)\[&_button\]/);
   });
 
   it("lists attachments with their name and size", async () => {

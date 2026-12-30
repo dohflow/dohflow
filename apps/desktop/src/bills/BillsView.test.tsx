@@ -8,6 +8,7 @@ import type {
   TransactionRowDto,
 } from "@/bindings";
 import { BillsView } from "./BillsView";
+import { formatIsoDate } from "@/lib/format";
 
 const mocks = vi.hoisted(() => ({
   accountList: vi.fn(),
@@ -162,6 +163,24 @@ describe("BillsView", () => {
     expect(screen.getByText(/Jul 1, 2026/)).toBeInTheDocument();
     expect(screen.getByText(/\$15\.99/)).toBeInTheDocument();
     expect(screen.getByText("Family plan")).toBeInTheDocument();
+  });
+
+  // personal-cfo-i93n3.28 slice 7: reflow only at the largest text size on a phone (compact-only classes; desktop unchanged).
+  it("reflows on a phone: the toolbar, the row and its actions wrap and break long words; nothing wraps unconditionally", async () => {
+    mocks.recurringBillList.mockResolvedValue(ok([bill()]));
+    renderWithClient(<BillsView />);
+    await screen.findByText("Netflix");
+    const open = screen.getByRole("button", { name: "Open Netflix detail" });
+    expect(open).toHaveClass("compact:basis-full", "compact:[overflow-wrap:anywhere]");
+    expect(open.parentElement).toHaveClass("compact:flex-wrap");
+    const amountGroup = screen.getByText(/\$15\.99/).parentElement!;
+    expect(amountGroup).toHaveClass("compact:flex-wrap");
+    expect(screen.getByRole("button", { name: "Archive Netflix" }).parentElement).toHaveClass("compact:flex-wrap");
+    const search = screen.getByRole("searchbox", { name: "Search bills" });
+    expect(search.parentElement).toHaveClass("compact:basis-full", "compact:min-w-0");
+    expect(search.parentElement!.parentElement).toHaveClass("compact:flex-wrap");
+    expect(screen.getByRole("combobox", { name: "Sort bills" }).parentElement).toHaveClass("compact:w-full");
+    for (const el of [open.parentElement!, amountGroup, search.parentElement!.parentElement!]) expect(el).not.toHaveClass("flex-wrap");
   });
 
   it("creates a bill on a custom interval, resolving the every_N token (ADR 0048)", async () => {
@@ -580,6 +599,34 @@ describe("BillsView", () => {
         expect.stringMatching(/.+/),
       ),
     );
+  });
+
+  // personal-cfo-7uy88: the calendar-day rule is for transaction dates only.
+  it("dates the added and archived instants on the viewer's local day", async () => {
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    mocks.recurringBillList.mockResolvedValue(
+      ok([bill({ active: false, archived_at: "2026-06-20T00:00:00Z" })]),
+    );
+    renderWithClient(<BillsView />);
+
+    const line = await screen.findByText(/· added/);
+    expect(line).toHaveTextContent(`added ${formatIsoDate("2026-05-31")}`);
+    expect(line).toHaveTextContent(`archived ${formatIsoDate("2026-06-19")}`);
+    vi.unstubAllEnvs();
+  });
+
+  it("dates a linked payment on its stored day", async () => {
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    mocks.recurringBillList.mockResolvedValue(ok([bill()]));
+    mocks.transactionPage.mockResolvedValue(ok({ rows: [txn()], total: 1 }));
+    renderWithClient(<BillsView />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /open netflix detail/i }));
+    const drawer = await screen.findByRole("dialog", { name: /bill detail/i });
+    expect(
+      await within(drawer).findByText(formatIsoDate("2026-07-03")),
+    ).toBeInTheDocument();
+    vi.unstubAllEnvs();
   });
 
   // Bills side-panel (personal-cfo-4d8.24.7.2).

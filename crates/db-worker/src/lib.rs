@@ -7873,7 +7873,8 @@ pub(crate) fn escape_like(raw: &str) -> String {
 ///
 /// The balance is a cumulative sum at the transaction's position in the account's own
 /// ledger — filters never enter it, so narrowing the list cannot change what an account
-/// held at a moment.
+/// held at a moment. Position is the list's date order run oldest-first, ties included
+/// (`TransactionSortOrder`), so each row's balance follows on from the row listed below it.
 fn attach_balances(
     conn: &Connection,
     mut rows: Vec<TransactionRow>,
@@ -7892,7 +7893,7 @@ fn attach_balances(
                     a.id              AS account_id,
                     SUM(lp.minor_units) OVER (
                         PARTITION BY a.id
-                        ORDER BY lt.occurred_at, lt.id
+                        ORDER BY lt.occurred_at, lt.operation_id, lt.id
                         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
                     ) AS running
                FROM ledger_postings lp
