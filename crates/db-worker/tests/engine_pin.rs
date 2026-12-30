@@ -317,6 +317,16 @@ fn the_pin_is_a_function_of_the_inputs_alone_not_of_the_run() {
     );
 }
 
+// TEMPORARY, evidence branch only, never merge: fails so the hosted log prints the section.
+#[test]
+fn evidence_render_the_current_section() {
+    let text: String = render(&[current_section()])
+        .lines()
+        .map(|line| format!("\nPIN {line}"))
+        .collect();
+    panic!("{text}");
+}
+
 #[test]
 #[ignore = "run by the pin is the same under other time zones, in a child process"]
 fn child_print_the_current_section_under_the_inherited_time_zone() {
