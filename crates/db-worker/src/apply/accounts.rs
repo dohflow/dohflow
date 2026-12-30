@@ -76,7 +76,11 @@ pub(crate) fn apply_create_account(
                 let txn = LedgerTransaction::new(
                     TransactionId::from_uuid(ids.next("txn.opening-balance")?),
                     OperationId::from_uuid(meta.command_id),
-                    crate::apply::issued_at(meta),
+                    // A calendar-day entry (ADR 0021, personal-cfo-fvanf): midnight UTC of the
+                    // household-local date the command was issued on, as a typed entry is.
+                    crate::forecast::household_today_at(tx, crate::apply::issued_at(meta))?
+                        .and_time(chrono::NaiveTime::MIN)
+                        .and_utc(),
                     vec![
                         Posting::new(ledger_account_id, *ob),
                         Posting::new(equity_id, ob.checked_neg()?),
