@@ -3,6 +3,7 @@ import { fireEvent, screen } from "@testing-library/react";
 import { renderWithClient } from "@/test/renderWithClient";
 
 import type { TransactionPageInput, TransactionRowDto } from "@/bindings";
+import { formatIsoDate } from "@/lib/format";
 import { matchesQuery } from "@/transactions/filters";
 import { GlobalSearch } from "./GlobalSearch";
 
@@ -125,6 +126,20 @@ describe("GlobalSearch", () => {
     expect(await screen.findByText("Blue Bottle Coffee")).toBeInTheDocument();
     expect(screen.getByText("Landlord LLC")).toBeInTheDocument();
     expect(screen.queryByText("Rent")).not.toBeInTheDocument();
+  });
+
+  it("dates a hit on its stored day west of UTC (personal-cfo-7uy88)", async () => {
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    renderSearch();
+    fireEvent.change(
+      screen.getByRole("searchbox", { name: "Search transactions" }),
+      { target: { value: "blue bottle" } },
+    );
+    await screen.findByText("Blue Bottle Coffee");
+    expect(
+      screen.getByText(`Checking · ${formatIsoDate("2026-06-05")}`),
+    ).toBeInTheDocument();
+    vi.unstubAllEnvs();
   });
 
   it("opens the full detail drawer on click", async () => {

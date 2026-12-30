@@ -8,6 +8,7 @@ import type {
   TransactionRowDto,
 } from "@/bindings";
 import { BillsView } from "./BillsView";
+import { formatIsoDate } from "@/lib/format";
 
 const mocks = vi.hoisted(() => ({
   accountList: vi.fn(),
@@ -580,6 +581,34 @@ describe("BillsView", () => {
         expect.stringMatching(/.+/),
       ),
     );
+  });
+
+  // personal-cfo-7uy88: the calendar-day rule is for transaction dates only.
+  it("dates the added and archived instants on the viewer's local day", async () => {
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    mocks.recurringBillList.mockResolvedValue(
+      ok([bill({ active: false, archived_at: "2026-06-20T00:00:00Z" })]),
+    );
+    renderWithClient(<BillsView />);
+
+    const line = await screen.findByText(/· added/);
+    expect(line).toHaveTextContent(`added ${formatIsoDate("2026-05-31")}`);
+    expect(line).toHaveTextContent(`archived ${formatIsoDate("2026-06-19")}`);
+    vi.unstubAllEnvs();
+  });
+
+  it("dates a linked payment on its stored day", async () => {
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    mocks.recurringBillList.mockResolvedValue(ok([bill()]));
+    mocks.transactionPage.mockResolvedValue(ok({ rows: [txn()], total: 1 }));
+    renderWithClient(<BillsView />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /open netflix detail/i }));
+    const drawer = await screen.findByRole("dialog", { name: /bill detail/i });
+    expect(
+      await within(drawer).findByText(formatIsoDate("2026-07-03")),
+    ).toBeInTheDocument();
+    vi.unstubAllEnvs();
   });
 
   // Bills side-panel (personal-cfo-4d8.24.7.2).

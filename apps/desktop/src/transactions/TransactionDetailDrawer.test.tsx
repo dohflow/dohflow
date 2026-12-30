@@ -10,6 +10,7 @@ import type {
   TransactionRowDto,
 } from "@/bindings";
 import { TransactionDetailDrawer } from "./TransactionDetailDrawer";
+import { formatIsoDate } from "@/lib/format";
 
 const mocks = vi.hoisted(() => ({
   transactionAttachments: vi.fn(),
@@ -148,6 +149,19 @@ beforeEach(() => {
 });
 
 describe("TransactionDetailDrawer", () => {
+  it("dates the header and details on the stored day (personal-cfo-7uy88)", async () => {
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    // A transaction date makes the drawer list the posted date as its own row.
+    renderDrawer(txn({ memo: "Lunch", transaction_date: "2026-06-03" }));
+    await screen.findByText(/no documents attached/i);
+    expect(
+      screen.getByText(`Checking · ${formatIsoDate("2026-06-05")}`),
+    ).toBeInTheDocument();
+    expect(screen.getByText(formatIsoDate("2026-06-05"))).toBeInTheDocument();
+    expect(screen.queryByText(new RegExp(formatIsoDate("2026-06-04")))).toBeNull();
+    vi.unstubAllEnvs();
+  });
+
   it("shows the empty state when nothing is attached", async () => {
     renderDrawer();
     expect(
