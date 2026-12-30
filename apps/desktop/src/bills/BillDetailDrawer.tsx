@@ -12,7 +12,7 @@ import { commands } from "@/bindings";
 import { Input } from "@/components/ui/input";
 import { PaginationControls } from "@/components/ui/pagination";
 import {
-  formatDate,
+  formatTransactionDate,
   formatIsoDate,
   formatMoney,
   formatSignedMoney,
@@ -266,7 +266,7 @@ function BillPayments({ billId }: { billId: string }) {
                   {txn.memo ?? txn.counterparty ?? txn.account_name}
                 </span>
                 <span className="block text-xs text-muted-foreground">
-                  {formatDate(txn.occurred_at)}
+                  {formatTransactionDate(txn.occurred_at)}
                 </span>
               </span>
               <span className={cn("shrink-0 tabular-nums", signedAmountClass(txn.amount))}>

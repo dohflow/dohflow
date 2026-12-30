@@ -4,6 +4,7 @@ import { renderWithClient } from "@/test/renderWithClient";
 
 import type { AccountViewDto, IncomeSourceDto } from "@/bindings";
 import { IncomeView } from "./IncomeView";
+import { formatIsoDate } from "@/lib/format";
 
 const mocks = vi.hoisted(() => ({
   incomeCandidates: vi.fn(),
@@ -301,6 +302,20 @@ describe("IncomeView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(mocks.deleteIncomeSource).not.toHaveBeenCalled();
     expect(screen.queryByRole("region", { name: "Notifications" })).toBeNull();
+  });
+
+  // personal-cfo-7uy88: the calendar-day rule is for transaction dates only.
+  it("dates the added and archived instants on the viewer's local day", async () => {
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    mocks.incomeSourceList.mockResolvedValue(
+      ok([source({ active: false, archived_at: "2026-06-20T00:00:00Z" })]),
+    );
+    renderWithClient(<IncomeView />);
+
+    const line = await screen.findByText(/· added/);
+    expect(line).toHaveTextContent(`added ${formatIsoDate("2026-05-31")}`);
+    expect(line).toHaveTextContent(`archived ${formatIsoDate("2026-06-19")}`);
+    vi.unstubAllEnvs();
   });
 
   it("lists archived sources under their own heading and restores them (tch0)", async () => {

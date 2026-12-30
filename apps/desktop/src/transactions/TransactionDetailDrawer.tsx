@@ -20,7 +20,7 @@ import { Button } from "@/components/ui/button";
 import { describeIpcError } from "@/vault/useVault";
 import {
   formatBytes,
-  formatDate,
+  formatTransactionDate,
   formatIsoDate,
   formatSignedMoney,
   signedAmountClass,
@@ -305,8 +305,8 @@ export function TransactionDetailDrawer({
             </div>
             <div className="text-xs text-muted-foreground">
               {transaction.memo || transaction.counterparty
-                ? `${transaction.account_name} · ${formatDate(transaction.occurred_at)}`
-                : formatDate(transaction.occurred_at)}
+                ? `${transaction.account_name} · ${formatTransactionDate(transaction.occurred_at)}`
+                : formatTransactionDate(transaction.occurred_at)}
             </div>
           </div>
           <div className="flex items-center gap-3">
@@ -355,7 +355,7 @@ export function TransactionDetailDrawer({
                 primary) and the transaction/authorization date (ADR 0045). */}
             <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
               <dt className="text-muted-foreground">Posted</dt>
-              <dd className="tabular-nums">{formatDate(transaction.occurred_at)}</dd>
+              <dd className="tabular-nums">{formatTransactionDate(transaction.occurred_at)}</dd>
               <dt className="text-muted-foreground">Transaction</dt>
               <dd className="tabular-nums">
                 {formatIsoDate(transaction.transaction_date)}

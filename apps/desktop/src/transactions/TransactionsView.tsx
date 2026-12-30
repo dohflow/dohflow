@@ -23,7 +23,7 @@ import { describeIpcError } from "@/vault/useVault";
 import {
   dollarsToMinorUnits,
   formatBytes,
-  formatDate,
+  formatTransactionDate,
   formatMoney,
   formatSignedMoney,
   signedAmountClass,
@@ -449,7 +449,7 @@ export function TransactionsView({
       header: "Date",
       width: "min",
       className: "whitespace-nowrap align-top text-muted-foreground",
-      cell: (txn) => formatDate(txn.occurred_at),
+      cell: (txn) => formatTransactionDate(txn.occurred_at),
     },
     {
       key: "accounts",

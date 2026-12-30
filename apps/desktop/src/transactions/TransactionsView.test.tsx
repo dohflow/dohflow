@@ -10,6 +10,7 @@ import type {
   TransactionRowDto,
 } from "@/bindings";
 import { TransactionsView } from "./TransactionsView";
+import { formatIsoDate } from "@/lib/format";
 import {
   filterTransactions,
   sortTransactions,
@@ -2214,6 +2215,23 @@ describe("the chart says what it excluded (personal-cfo-90eg)", () => {
     renderWithClient(<TransactionsView />);
 
     expect(await screen.findByText("Expenses only.")).toBeInTheDocument();
+  });
+});
+
+describe("a date-only entry lists on the day entered (personal-cfo-7uy88)", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("shows the stored day west of UTC", async () => {
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    // The wire form of what the add form stores for June 5.
+    mockTransactionPage([
+      txn({ transaction_id: "t1", memo: "Lunch", occurred_at: "2026-06-05T00:00:00+00:00" }),
+    ]);
+    renderWithClient(<TransactionsView />);
+
+    await screen.findByText("Lunch");
+    expect(screen.getByText(formatIsoDate("2026-06-05"))).toBeInTheDocument();
+    expect(screen.queryByText(formatIsoDate("2026-06-04"))).not.toBeInTheDocument();
   });
 });
 

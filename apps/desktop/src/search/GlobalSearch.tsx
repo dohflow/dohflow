@@ -10,7 +10,7 @@ import {
 import { useTags } from "@/tags/useTags";
 import { useCategories } from "@/categories/useCategories";
 import { TransactionDetailDrawer } from "@/transactions/TransactionDetailDrawer";
-import { formatDate, formatSignedMoney, signedAmountClass } from "@/lib/format";
+import { formatTransactionDate, formatSignedMoney, signedAmountClass } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 /// Results are capped so a one-letter query doesn't paint the whole ledger; the
@@ -136,7 +136,7 @@ export function GlobalSearch({ onClose }: { onClose: () => void }) {
                           {txn.memo ?? txn.counterparty ?? txn.note ?? txn.account_name}
                         </span>
                         <span className="truncate text-xs text-muted-foreground">
-                          {txn.account_name} · {formatDate(txn.occurred_at)}
+                          {txn.account_name} · {formatTransactionDate(txn.occurred_at)}
                         </span>
                       </span>
                       <span

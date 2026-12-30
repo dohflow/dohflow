@@ -278,6 +278,83 @@ fn balance_after_is_the_full_ledger_balance_regardless_of_filters() {
 }
 
 #[test]
+fn same_instant_balances_follow_the_list_order() {
+    // personal-cfo-0i9xb. Every date-only entry of a day carries the same instant, so the
+    // list and the running sum must break that tie the same way: by the creating command,
+    // then the transaction id. The ids here are given out against command order, which is
+    // what a draft-derived id can do.
+    let (_dir, worker) = worker();
+    let account = AccountId::new();
+    worker
+        .dispatch(
+            meta(),
+            WriteCommand::CreateAccount {
+                account: Box::new(Account::new(
+                    account,
+                    LedgerAccountId::new(),
+                    "Checking",
+                    CashflowRole::LiquidCash,
+                    Currency::Usd,
+                    AccountFlags::default(),
+                )),
+                opening_balance: None,
+            },
+        )
+        .unwrap();
+    let occurred_at = NaiveDate::from_ymd_opt(2026, 6, 5)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
+    for (id, minor) in [(3u128, 100), (1, 200), (4, 300), (2, 400)] {
+        worker
+            .dispatch(
+                meta(),
+                WriteCommand::RecordTransaction {
+                    transaction_id: TransactionId::from_uuid(Uuid::from_u128(id)),
+                    account_id: account,
+                    amount: Money::new(minor, Currency::Usd),
+                    occurred_at,
+                },
+            )
+            .unwrap();
+    }
+
+    let amounts_and_balances = |sort| -> Vec<(i64, Option<i64>)> {
+        worker
+            .transaction_page(&TransactionPageQuery {
+                with_balances: true,
+                sort,
+                limit: 10,
+                ..TransactionPageQuery::default()
+            })
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| (r.amount.minor_units(), r.balance_after_minor))
+            .collect()
+    };
+    assert_eq!(
+        amounts_and_balances(TransactionSortOrder::NewestFirst),
+        vec![
+            (400, Some(1_000)),
+            (300, Some(600)),
+            (200, Some(300)),
+            (100, Some(100)),
+        ],
+    );
+    assert_eq!(
+        amounts_and_balances(TransactionSortOrder::OldestFirst),
+        vec![
+            (100, Some(100)),
+            (200, Some(300)),
+            (300, Some(600)),
+            (400, Some(1_000)),
+        ],
+    );
+}
+
+#[test]
 fn account_category_tag_and_review_facets_narrow_the_set() {
     let (_dir, worker, [checking, _], tag, ids) = seeded_worker();
 
