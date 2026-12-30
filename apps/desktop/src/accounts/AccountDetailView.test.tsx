@@ -364,7 +364,7 @@ describe("AccountDetailView", () => {
       counterparty: string | null,
       note: string | null,
     ) => ({
-      id,
+      transaction_id: id,
       account_id: CHECKING.id,
       account_name: CHECKING.name,
       amount: usd(-1_000),
@@ -372,7 +372,7 @@ describe("AccountDetailView", () => {
       memo,
       counterparty,
       note,
-      tags: [],
+      tag_ids: [],
     });
     mocks.transactionPage.mockResolvedValue(
       ok({
