@@ -357,6 +357,51 @@ describe("AccountDetailView", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("titles a posted row by its memo, then payee, then note", async () => {
+    const posted = (
+      id: string,
+      memo: string | null,
+      counterparty: string | null,
+      note: string | null,
+    ) => ({
+      transaction_id: id,
+      account_id: CHECKING.id,
+      account_name: CHECKING.name,
+      amount: usd(-1_000),
+      occurred_at: "2026-07-13T00:00:00Z",
+      memo,
+      counterparty,
+      note,
+      tag_ids: [],
+    });
+    mocks.transactionPage.mockResolvedValue(
+      ok({
+        rows: [
+          posted("txn-note", null, null, "Coffee with Sam"),
+          posted("txn-memo", "TRADER JOES", null, "split with roommate"),
+          posted("txn-payee", null, "City Water", "quarterly"),
+          posted("txn-blank", null, null, null),
+        ],
+        total: 4,
+      }),
+    );
+    renderWithClient(
+      <AccountDetailView accountId={CHECKING.id} onBack={vi.fn()} />,
+    );
+    // The payee row proves the posted page has landed before anything is judged.
+    const payee = await screen.findByText("City Water");
+    const activity = screen.getByRole("table", {
+      name: "Activity on Everyday Checking",
+    });
+    expect(activity).toContainElement(payee);
+    expect(activity).toContainElement(screen.getByText("TRADER JOES"));
+    expect(activity).toContainElement(screen.getByText("Coffee with Sam"));
+    expect(screen.queryByText("split with roommate")).not.toBeInTheDocument();
+    expect(screen.queryByText("quarterly")).not.toBeInTheDocument();
+    // getByText throws on a second match, so only the row with nothing falls back.
+    expect(activity).toContainElement(screen.getByText("Transaction"));
+  });
+
   it("shows a not-found state for an unknown account", async () => {
     renderWithClient(<AccountDetailView accountId="nope" onBack={vi.fn()} />);
     expect(await screen.findByText("Account not found")).toBeInTheDocument();
