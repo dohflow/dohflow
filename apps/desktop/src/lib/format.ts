@@ -29,8 +29,15 @@ export function dollarsToMinorUnits(input: string): number | null {
   return Math.round(amount * 100);
 }
 
+/// A day entered without a time is stored as exactly midnight UTC (the manual entry and
+/// transfer forms) or noon UTC (imports, reconcile, mark paid).
+const DATE_ONLY_STAMP = /^\d{4}-\d{2}-\d{2}T(?:00|12):00:00(?:\.0+)?(?:Z|\+00:00)$/;
+
 /// Format an RFC 3339 timestamp as a short localized date, e.g. "Jun 5, 2026".
+/// A date-only stamp shows its stored day in every zone; any other instant shows the
+/// viewer's local day.
 export function formatDate(rfc3339: string): string {
+  if (DATE_ONLY_STAMP.test(rfc3339)) return formatIsoDate(rfc3339);
   const date = new Date(rfc3339);
   if (Number.isNaN(date.getTime())) return rfc3339;
   return new Intl.DateTimeFormat(undefined, {

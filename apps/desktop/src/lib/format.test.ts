@@ -1,9 +1,41 @@
 import {
   compactMoney,
   dollarsToMinorUnits,
+  formatDate,
+  formatIsoDate,
   monthsToDuration,
   todayInTimezone,
 } from "./format";
+
+describe("formatDate on date-only stamps (personal-cfo-7uy88)", () => {
+  // A day entered without a time is stored at exactly midnight or noon UTC. It names a
+  // calendar day, so no viewer's zone may move it. CI runs in UTC, so each case sets the
+  // zone itself and first proves the zone took effect.
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each(["2026-06-05T00:00:00Z", "2026-06-05T00:00:00+00:00", "2026-06-05T00:00:00.000Z"])(
+    "keeps the entered day west of UTC: %s",
+    (stamp) => {
+      vi.stubEnv("TZ", "America/Los_Angeles");
+      expect(new Date(stamp).getDate()).toBe(4);
+      expect(formatDate(stamp)).toBe(formatIsoDate("2026-06-05"));
+    },
+  );
+
+  it("keeps a noon-stamped day far east of UTC", () => {
+    vi.stubEnv("TZ", "Pacific/Auckland");
+    expect(new Date("2026-06-05T12:00:00+00:00").getDate()).toBe(6);
+    expect(formatDate("2026-06-05T12:00:00+00:00")).toBe(formatIsoDate("2026-06-05"));
+  });
+
+  it.each(["2026-06-05T00:00:01+00:00", "2026-06-05T00:00:00.5+00:00", "2026-06-05T03:30:00Z"])(
+    "still shows a real instant on the viewer's local day: %s",
+    (stamp) => {
+      vi.stubEnv("TZ", "America/Los_Angeles");
+      expect(formatDate(stamp)).toBe(formatIsoDate("2026-06-04"));
+    },
+  );
+});
 
 describe("compactMoney", () => {
   it("compacts thousands and millions with the USD symbol", () => {
