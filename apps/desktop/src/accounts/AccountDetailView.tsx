@@ -22,6 +22,7 @@ import {
   formatIsoDate,
   formatMoney,
   formatSignedMoney,
+  formatTransactionDate,
   signedAmountClass,
 } from "@/lib/format";
 import { type Pagination } from "@/lib/usePagination";
@@ -436,7 +437,7 @@ function ActivityTable({
       key: "date",
       header: "Date",
       className: "whitespace-nowrap tabular-nums text-muted-foreground",
-      cell: (t) => formatIsoDate(t.occurred_at.slice(0, 10)),
+      cell: (t) => formatTransactionDate(t.occurred_at),
     },
     {
       key: "description",
