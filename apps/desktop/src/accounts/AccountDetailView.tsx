@@ -442,7 +442,7 @@ function ActivityTable({
       key: "description",
       header: "Description",
       className: "font-medium",
-      cell: (t) => t.memo ?? t.counterparty ?? "Transaction",
+      cell: (t) => t.memo ?? t.counterparty ?? t.note ?? "Transaction",
     },
     {
       key: "amount",
