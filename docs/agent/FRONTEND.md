@@ -533,8 +533,152 @@ on a desktop window, and a test proves each.
   closed value is cut off sideways at that size ("US I"): on a narrow card show the selected label as
   plain text under it (`hidden compact:@max-[15rem]:block`, `aria-hidden`, because the select already
   announces its own value) and keep the native control for choosing; the primitive itself changes with the touch-target slice.
-- **Touch targets (44 pt hit regions) and sheets** are specified with their slice; until then the
-  existing sizes apply.
+  On compact, a shared sheet whose title and footer would leave its body less than three lines of text (the largest text size with a long name) scrolls as a whole instead of pinning them (`data-cramped`, `COMPACT_SHEET_CRAMPED` in `src/lib/sheet.ts`), and a Dialog footer's buttons may wrap (`COMPACT_FOOTER_WRAPS`), so nothing in a sheet is clipped. A sheet that fits keeps its pinned title and footer and its scrolling body, and the desktop is unchanged.
+  A shared-dialog consumer that sets `overflow-visible` on `DialogContent` or `DialogBody`, so a popover can open past its edge on a desktop window, must also take `COMPACT_SHEET_SCROLLS` (`compact:overflow-y-auto compact:overflow-x-hidden`) on `DialogContent`: on compact the sheet is the scroll container, and without it a sheet taller than the screen runs past the bottom edge and its actions cannot be reached, or the sheet can be panned sideways under a wide panel.
+  A native `<input type="date">` is the same kind of control and the other way round: WebKit gives it an intrinsic minimum width (328 pt at the largest text size) that `min-width` and a smaller font size cannot lower, so on compact it takes `appearance-none`, keeps its column's width, and still opens the system date picker.
+  The shared `Input` applies this to **every** `type="date"` field on compact (`compact:[&[type=date]]:appearance-none`, plus `max-w-full`), so a call site does not repeat it; the pagination control's page-size and page buttons wrap on compact for the same reason.
+  A surface whose buttons can carry long labels (the Settings page, the transaction detail drawer) takes `COMPACT_WRAP_BUTTONS` (`lib/sheet.ts`) on its root: on compact every button inside it may wrap its label and grow taller (`h-auto`, `max-w-full`, `whitespace-normal`), one rule instead of a class at every call site; the 44 pt floor in `globals.css` is a `min-height` and still holds. Use it where a surface is mostly buttons with prose labels, not on a toolbar of icon buttons.
+- **Input capability or layout?** A rule about what a device can do (a file picker's `accept`, the keyboard) keys to the touch pointer with `useCoarsePointer()`; a rule about the shape of the screen keys to `compact` (`useCompactLayout()` or the `compact:` variant). A phone turned to landscape is wider than the compact breakpoint but is still a touch device, so a capability rule keyed to `compact` would reach the unrestricted path there: the attachment pickers (`transactions/attachmentAccept.ts`) accept `image/*,application/*,text/*` on a touch pointer (no video or audio, so no microphone prompt) and nothing on a desktop pointer.
+- **Touch targets: a fixed 44 pt floor.** On a compact screen every control a finger can press is at
+  least 44 by 44 points. The floor lives in one place, `globals.css`, in the compact media query and
+  OUTSIDE every cascade layer: `min-height: 44px` on `button`, `[role="button"]`, `[role="menuitem"]`,
+  `summary`, `select`, `textarea` and every text-like `input`, and `min-width: 44px` on the same set
+  (measured on a simulator: amount fields laid out 33pt wide, a color input 40pt). It is in **px, never spacing utilities** (the iOS `--spacing` is below 4px at the smaller system
+  text sizes), and being unlayered it also wins over a call site's `h-8`, `min-h-0` or `min-h-10`, so a
+  new control is compliant without its author remembering; the floor is the rule, not a default. WebKit's native `select` (appearance auto) keeps its own
+  `min-height: 30px` and ignores ours, so on compact a `select` also takes an explicit
+  `height: max(44px, calc(1lh + 20px))` (the floor, or one line plus padding, so a large text size grows it
+  instead of clipping). A checkbox or radio is drawn as a 44px hit region holding a 20px box (`appearance: none`, the box is the
+  padding box inside a transparent 12px border, the mark is a `::before`), in the same tokens. Do not
+  shrink a control below the floor on compact, and do not give an icon-only control an extra wrapper to
+  reach it. A control that must sit inside a field (an absolutely positioned clear or reveal button)
+  takes the floor too, so the field pads that edge. The desktop window and any mouse are unchanged; a
+  test compiles the stylesheet and proves every rule is inside the compact query. The 44 pt result on a
+  real screen is checked by an automated accessibility-tree test in the native shell, at the default,
+  the smallest and the largest system text size.
+- **Sheets.** On a compact screen the shared `Dialog` is a **bottom sheet**: anchored to the bottom
+  edge, full width, as tall as its content up to the visible height (so a tall form fills the screen
+  and a short confirmation stays short), top corners rounded, its top clear of the device chrome
+  (`max-h` is `100dvh` minus the top inset) and its bottom padding the larger of the home indicator and
+  the keyboard (`COMPACT_SHEET` in `src/lib/sheet.ts`, all behind `compact:`). It is the same Radix
+  dialog, so the focus trap, focus restore (`restoreFocusTo`, `fallbackFocusTo`), the destructive-guard
+  pinning, `aria-hidden` outside and Escape are exactly the desktop contract, and a test pins that the
+  desktop card classes are still there. The hand-rolled side drawers (transaction detail, bill detail,
+  account editor) are already full height and full width on a phone; they add the chrome clearance
+  (`COMPACT_DRAWER_PADDED_6`, `COMPACT_DRAWER_CLEARS_CHROME`). The remaining hand-rolled centered modals
+  are migrated to the shared `Dialog` under `personal-cfo-4d8.6.2`, not here; until then they
+  stay centered cards that still get the 44 pt floor.
+
+- **Compact navigation.** On a compact screen the persistent sidebar is replaced (`UnlockedHome` reads
+  `useCompactLayout()`; structure that differs uses the hook, never a second width query) by
+  `CompactNavBar` (`src/vault/screens/CompactNav.tsx`): a bar above the page with **Sections**, **Search**
+  and **Lock**, and a full-screen **Sections** dialog (the shared `Dialog` with `COMPACT_FULLSCREEN`, so
+  the page behind it is inert and hidden from assistive technology). The dialog lists every destination
+  in the sidebar's groups and order (`GROUPS`, `NAV`, exported from `Sidebar.tsx`: Overview, Planning,
+  Review, then Settings); the current one carries a check mark, a selected surface and
+  `aria-current="page"`; the Money Inbox row speaks its pending count. Focus starts at Close; Escape or
+  Close dismiss WITHOUT navigating and return focus to the Sections button; choosing a destination
+  dismisses, changes the destination and focuses that destination's heading (`focusDestinationHeading`,
+  the first `h1` or `h2` in `main`, made programmatically focusable). At an ordinary text size the bar
+  holds word buttons; at an accessibility text size (the root font size, `useLargeText()`, 28px and up: it
+  cannot be a media query, because `rem` there is the browser's default, not the root size set for
+  Dynamic Type) it holds icon buttons in at least 48-point targets (`min-h-12 min-w-12`) named Sections,
+  Search and Lock. The page keeps its own scroll pane and a narrower padding. Desktop is unchanged: the
+  sidebar, no bar. The Sections button carries `aria-expanded` but **never** `aria-haspopup="dialog"`: iOS
+  exposes that as a pop-up (menu) button, which is announced as one and is not found as a button by assistive
+  technology or a UI test (found on the simulator; a test pins it). The new copy is the word "Sections" and the generic Close; nothing else was added.
+  Within-session state lifting (a destination keeping its filters across a visit elsewhere) is
+  `personal-cfo-i93n3.27`, not this.
+
+- **Vault access screens** (the pre-vault `Screen`: create, unlock, recovery, restore; and the vault picker, which is not a
+  `Screen` and is wired the same way, with both of its dialogs; personal-cfo-i93n3.26).
+  On a compact screen `Screen` (and the picker) marks itself `data-comfortable-targets`, which `globals.css` turns into
+  **48-point** inputs and buttons (a checkbox or radio keeps its 44-point hit region; a native `select` takes an explicit 48px height, because iOS WebKit ignores `min-height` on it; the floating Appearance toggle is outside the screen and keeps the 44-point floor), and moves focus to the
+  screen's heading when it appears (`useFocusHeadingOnArrival`) (a screen with its own focus rule, an incorrect password or a damaged
+  vault, sets that after). A damaged-vault message takes focus, with the restore action next, and the
+  password field is NOT focused on the way. A busy form is `aria-busy`. The shared busy indicator is
+  `Spinner` (`components/ui/spinner.tsx`): it spins, and under Reduce Motion it is hidden so the static busy
+  label ("Unlocking…", "Restoring…") is the whole indicator. The native backup picker's trigger is disabled
+  while the picker is open, so when the picker closes without a file (cancelled or failed) focus is returned
+  to it explicitly; a chosen file name wraps, never truncates.
+- **Dashboard and Cash Flow on a phone** (personal-cfo-i93n3.27, slice A: layout). The rule, stated once: **rearranging the same
+  elements** (stacking, wrapping, widths) uses the `compact:` variant (CSS); **a different element tree** (a swapped
+  component, like the sidebar versus `CompactNavBar`) uses `useCompactLayout()`; neither adds a second width
+  query. Here the Cash Flow chart card's header stacks (the
+  controls under the title and description, not in a narrow column beside them), the scenario bar's label sits over a
+  full-width select with full-width action buttons, the page title and horizon control wrap when they do not fit,
+  the Forecast readiness card's next action takes its own line and **wraps instead of truncating**, and the
+  Dashboard's stat labels wrap. Each is a compact-only utility (a test compiles them and checks that each lives
+  only inside the compact query), so the desktop layout is unchanged. Do not truncate text a person needs to read
+  on a phone: wrap it.
+- **Future Cash pickers on a phone** (personal-cfo-i93n3.27, slice B). The Series picker and the table's account-columns
+  picker are a different element tree on a compact screen (`useCompactLayout()`): the choice opens in the shared dialog
+  (`PickerSheet`, `future-cash/PickerSheet.tsx`, a bottom sheet) instead of a popover hanging off its trigger. The sheet is
+  named by the source copy (Series: "Choose which series to plot"; the table: "Account columns", the group keeping that
+  name) and has a generic Close. Values keep their meaning and **apply as they change**: there is no Apply step and
+  nothing to roll back, so Close, Escape and an outside tap all keep the choice, and focus returns to the trigger
+  (`restoreFocusTo`). The Series trigger carries `aria-expanded` but, on a phone, never `aria-haspopup` (iOS exposes it
+  as a pop-up button, the Compact navigation rule). Long account names wrap. Desktop keeps its popovers.
+- **Session view state** (personal-cfo-i93n3.27, slice D). The view settings that should survive a visit to another
+  destination live in `SessionViewStateProvider` (`src/lib/SessionViewStateProvider.tsx`; the hook and keys are in `sessionViewState.ts`), provided once inside `UnlockedHome`, and
+  views read them with `useSessionState(key, initial)`, which is `useState` with a closed set of keys
+  (`SessionViewStateKey`). Today: the Cash Flow horizon, lookback and scenario stack, and the projected-activity search
+  text, type filter, page, account columns and open event. The store is a `Map` in a ref: **memory only**, no module-level
+  state and no browser storage of any kind, so it lives exactly as long as the shell. The router unmounts the shell on every
+  lock (explicit, host auto-lock, a password change or key rotation, which pass through a non-Unlocked state) and on a vault
+  switch (which comes up locked), so the store is cleared at those moments **by construction**: add no code to clear it, and
+  never keep one of these values anywhere that outlives the shell. A restored value is **validated on read** (a horizon or
+  lookback that is no longer an option reverts to the default; the page is clamped; an account column whose account is gone
+  is dropped; a type filter no row has is dropped; an open event that no longer resolves opens nothing), so a stale value
+  can never hide data. The activity search text is never logged. Without a provider a view falls back to plain local state,
+  and a test renders the real shell to pin that every lifted view runs under the provider. Page SIZE and the unresolved-bill
+  collapse keep their own sticky localStorage preferences. **This also applies on desktop**: a tab switch now keeps these
+  view settings for the session (accepted by planning and called out in the PR).
+
+- **Read forecast by date** (personal-cfo-i93n3.27, slice C; `future-cash/DateReader.tsx`, under Projected activity on every
+  window). The forecast read one date at a time from the SAME data the chart plots, reachable without a chart gesture: a
+  labeled native `Forecast date` control plus Previous day and Next day walk the spine of dates the data has (nothing is
+  interpolated; the ends disable). It shows the date, the opening balance per group (the previous date's closing; the first
+  date has none and says "The forecast starts here."), each activity in source order with its signed amount and account,
+  the explicit "No activity on this date." when there is none, and the closing balance per group and account with P10 and
+  P90 only where the data has a range (never summed). The selected date is session view state (`forecast.selectedDate`); a
+  restored date the data no longer offers becomes the nearest one and is announced (a polite live region). **Realized
+  history** joins the spine: with a lookback on, each account's recorded dates before the forecast are dates too, and a
+  recorded date reads as "Recorded balances." (the opening is the previous recorded closing, or "The history starts here."
+  on the first; the closing per account; no forecast range, group or activity, because the history has only balances); a
+  date the forecast also has reads as the forecast. **The
+  missing-event rule**: when the open event in Projected activity no longer resolves (restored, deleted, or removed by a
+  scenario or horizon change) the table closes it and `onMissingEvent` moves focus to the section heading. The event
+  explanation stays the in-place disclosure with `aria-expanded` and `aria-controls` (it already restores the invoking
+  row); a pushed full-screen detail layer with Back is NOT built here (open question on the bead).
+- **Tables on a phone** (personal-cfo-i93n3.27, slice F; `components/ui/data-table.tsx`). `DataTable` has an opt-in
+  `phoneLayout="stacked"`: on a compact screen it is a **different element tree** (`useCompactLayout()`), not a restyled table.
+  Each row is a card in a list (`ul role="list"`, `aria-label` from the table's `label`): the first column is the row's title
+  (its label is read by VoiceOver but not drawn) and every other column is a labeled pair in a real description list
+  (`dt` then `dd`), **in column order**, so the reading order is label then value. Values wrap (`overflow-wrap: anywhere`, so a long token cannot widen a card) and money
+  stays complete: nothing is clipped, truncated or scrolled sideways. `expandedContent` renders under its card, `rowProps`
+  (`data-state`, classes) apply to the card, and the loading, error, empty and trailing states are kept. When a column is
+  `sortable` the headers are gone, so a native "Sort by" control and a direction button above the list keep sorting reachable;
+  a table with no sortable column (running balances must never be re-sorted) shows none. Filters stay the caller's: put them
+  in a toolbar that stacks at full width on a phone (`compact:flex-col compact:items-stretch compact:px-4`). A table that
+  does not opt in stays the horizontal table on every screen. **A table that pins raw cells in `leadingRow` must supply
+  `leadingCards`** (the pinned content as `li` elements: cards or section labels) to stack on a phone; without it, it keeps
+  the table layout, so a table with a pinned block must not opt in until it has both (no phone table may stay horizontal by
+  accident). **An empty-header control column** (a select checkbox, an expander) sits in the card's heading row, before or after the title in its column order, and is never a labeled pair. **A pair whose value is absent is hidden** (a cell returns `null`, `undefined`, a boolean, an empty string or an empty list, for example a transaction with no tags), so a screen reader never reads a bare label; a present value is never hidden: `0`, `$0.00`, an explicit "None" or "Uncategorized", or a dash a column chose to render (a provisional default Studio may override). A column marked `phoneTitle` is the card's heading instead of the first column (a description reads better than
+  a leading date); the others keep their order. Account detail's Activity is the second user (Upcoming and Posted labels,
+  the projected rows as cards). Projected activity is the first user; `.28`'s Accounts and Activity are next.
+
+- **Archive an account on a phone** (personal-cfo-i93n3.28; `accounts/ArchiveFlowViews.tsx`, AA-1 AA04). On a compact
+  screen the forecast-impact question is a full-screen **alert dialog** (the shared `Dialog` with `COMPACT_FULLSCREEN`,
+  `role="alertdialog"`, named "Archive <account>") instead of the inline notice, with the same words. The page behind it is
+  inert and hidden from assistive technology. **Cancel comes first and takes focus**; Archive is the only other action.
+  While the archive runs both are held ("Archiving…") and the sheet cannot be dismissed (Escape and a tap outside do
+  nothing), because a begun write is never reversed by closing. A refusal or an unknown outcome stays in the sheet's own
+  announced error (`DialogError`, so it is read once, not also under the row), the sheet stays open, and Archive can be
+  tried again or Cancel leaves. It closes when the archive worked (`useArchiveFlow.confirmInSheet`). Closing returns focus
+  to the exact control that opened it (`triggerRef`; a phone does not focus a tapped button), else, when the archive removed
+  that row, to the nearest row that survives, else the section's own toggle. **A retry after an outcome nobody could confirm is safe**: the attempt whose call threw keeps its idempotency key and the next attempt for that account reuses it, so a first attempt that did commit is replayed by the host (one archive, no error, no second log entry); a confirmed result, archived or refused, drops the key. An account that moves no forecast (a card, a
+  zero balance) still archives in one tap. The desktop keeps the inline notice.
 
 ## 8. Testing
 

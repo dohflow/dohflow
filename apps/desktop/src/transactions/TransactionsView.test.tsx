@@ -9,6 +9,7 @@ import type {
   TransactionPageInput,
   TransactionRowDto,
 } from "@/bindings";
+import { COMPACT_QUERY } from "@/lib/compact";
 import { TransactionsView } from "./TransactionsView";
 import { formatIsoDate } from "@/lib/format";
 import {
@@ -250,6 +251,175 @@ function pickable(name: string, type: string, bytes: number[]): File {
 }
 
 describe("TransactionsView", () => {
+  // personal-cfo-i93n3.28: Activity on a phone is a list of cards of labeled values, not a horizontal table.
+  describe("on a phone", () => {
+    afterEach(() => vi.unstubAllGlobals());
+    function compactScreen() {
+      vi.stubGlobal("matchMedia", ((query: string) => ({
+        matches: query === COMPACT_QUERY,
+        media: query,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+      })) as unknown as typeof window.matchMedia);
+    }
+
+    it("shows each transaction as a card: the select control and the title in the heading row, labeled values below", async () => {
+      compactScreen();
+      mockTransactionPage([txn({ amount: { minor_units: 15_000, currency: "USD" } })]);
+      renderWithClient(<TransactionsView />);
+      const amount = await screen.findByText(/\+\$?150/);
+      expect(screen.queryByRole("table")).toBeNull();
+      const card = amount.closest("li")!;
+      // The checkbox (a control column) heads the card with the title: no "select" label, no lowercase key as a label.
+      expect(within(card).getByRole("checkbox", { name: /^Select/ })).toBeInTheDocument();
+      const labels = [...card.querySelectorAll("dt")].map((d) => d.textContent);
+      expect(labels).toEqual(expect.arrayContaining(["Date", "Accounts", "Category", "Amount", "Balance after"]));
+      expect(labels).not.toContain("select");
+      expect(labels).not.toContain("expand");
+      expect(labels.indexOf("Date")).toBeLessThan(labels.indexOf("Amount"));
+      expect(within(card).getByText("Checking")).toBeInTheDocument();
+    });
+
+    it("hides the Tags pair for a transaction with no tags, so no bare label is read (and shows it when there are tags)", async () => {
+      compactScreen();
+      mockTransactionPage([txn({ amount: { minor_units: 15_000, currency: "USD" }, tag_ids: [] })]);
+      renderWithClient(<TransactionsView />);
+      const card = (await screen.findByText(/\+\$?150/)).closest("li")!;
+      expect([...card.querySelectorAll("dt")].map((d) => d.textContent)).not.toContain("Tags");
+    });
+
+    it("wraps the action buttons and the search, sort and filter controls on a phone (compact-only classes)", async () => {
+      compactScreen();
+      mockTransactionPage([txn({ amount: { minor_units: 15_000, currency: "USD" } })]);
+      renderWithClient(<TransactionsView />);
+      await screen.findByText(/\+\$?150/);
+      expect(screen.getByRole("button", { name: /Add transaction/ }).parentElement).toHaveClass("compact:flex-wrap");
+      // At the largest text size a button's own label wraps instead of running off the screen.
+      expect(screen.getByRole("button", { name: /Add transaction/ })).toHaveClass("compact:whitespace-normal", "compact:max-w-full");
+      expect(screen.getByText("Checking")).toHaveClass("compact:whitespace-normal");
+      // The category picker may not be wider than the card.
+      expect(screen.getByRole("combobox", { name: "Category" })).toHaveClass("compact:w-full", "compact:max-w-full");
+      const search = screen.getByRole("searchbox", { name: "Search transactions" });
+      expect(search.parentElement).toHaveClass("compact:basis-full");
+      expect(search.parentElement!.parentElement).toHaveClass("compact:flex-wrap");
+      expect(screen.getByRole("combobox", { name: "Sort transactions" }).parentElement).toHaveClass("compact:flex-1");
+    });
+
+    it("the Add transaction form fits as many columns as the text size allows and wraps its action row (compact-only)", async () => {
+      compactScreen();
+      mockTransactionPage([txn({ amount: { minor_units: 15_000, currency: "USD" } })]);
+      renderWithClient(<TransactionsView />);
+      await screen.findByText(/\+\$?150/);
+      fireEvent.click(screen.getByRole("button", { name: /Add transaction/ }));
+      const amount = await screen.findByLabelText("Amount");
+      const grid = amount.closest("div.grid")!;
+      expect(grid.className).toContain("compact:grid-cols-[repeat(auto-fit,minmax(min(100%,9rem),1fr))]");
+      expect(grid.className).toContain("grid-cols-2");
+      // Its cells may shrink below their content (a date field is wide at the largest text size), and the date field's text is capped.
+      expect(grid.className).toContain("compact:[&>*]:min-w-0");
+      // (iOS WebKit gives a native date field an intrinsic minimum width that `min-width` cannot lower, which measured at 328 pt
+      // in a 230 pt column at the largest text size; without its native appearance it takes the column's width and still opens
+      // the system date picker.)
+      expect(screen.getByLabelText("Date")).toHaveClass("compact:max-w-full", "compact:appearance-none");
+      const submit = screen.getByRole("button", { name: "Add transaction", description: "" , hidden: false });
+      expect(submit.closest("form")!.querySelector("div.justify-end")).toHaveClass("compact:flex-wrap");
+    });
+
+    it("the Add transaction attachment picker accepts the touch set (and none on a desktop pointer)", async () => {
+      vi.stubGlobal("matchMedia", ((query: string) => ({
+        matches: query === COMPACT_QUERY || query === "(pointer: coarse)",
+        media: query,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+      })) as unknown as typeof window.matchMedia);
+      mockTransactionPage([txn({ amount: { minor_units: 15_000, currency: "USD" } })]);
+      renderWithClient(<TransactionsView />);
+      await screen.findByText(/\+\$?150/);
+      fireEvent.click(screen.getByRole("button", { name: /Add transaction/ }));
+      fireEvent.click(await screen.findByRole("button", { name: /Add details/i }));
+      expect(await screen.findByLabelText("Attach documents")).toHaveAttribute("accept", "image/*,application/*,text/*");
+    });
+
+    it("cancelling the file sheet returns focus to Attach documents, and staging a large file reads nothing yet (AC5)", async () => {
+      compactScreen();
+      mockTransactionPage([txn({ amount: { minor_units: 15_000, currency: "USD" } })]);
+      renderWithClient(<TransactionsView />);
+      await screen.findByText(/\+\$?150/);
+      fireEvent.click(screen.getByRole("button", { name: /Add transaction/ }));
+      fireEvent.click(await screen.findByRole("button", { name: /Add details/i }));
+      const input = await screen.findByLabelText("Attach documents");
+      const trigger = screen.getByRole("button", { name: /Attach documents/ });
+      act(() => {
+        input.dispatchEvent(new Event("cancel"));
+      });
+      expect(trigger).toHaveFocus();
+      // A 32 MB file is only STAGED (its name and size listed) and its bytes are not read until the form is submitted, so
+      // picking it cannot hold up the interface.
+      const big = new File([new Uint8Array(8)], "big-scan.pdf", { type: "application/pdf" });
+      Object.defineProperty(big, "size", { value: 32 * 1024 * 1024 });
+      const read = vi.fn(() => Promise.resolve(new ArrayBuffer(8)));
+      big.arrayBuffer = read;
+      fireEvent.change(input, { target: { files: [big] } });
+      expect(await screen.findByText("big-scan.pdf")).toBeInTheDocument();
+      expect(read).not.toHaveBeenCalled();
+    });
+
+    it("a phone's Add transaction writes through the SAME record command with the same input as the desktop (AC2)", async () => {
+      compactScreen();
+      mocks.transactionPage.mockImplementationOnce((input: TransactionPageInput) => Promise.resolve(pageResult([], input)));
+      mockTransactionPage([txn()]);
+      renderWithClient(<TransactionsView />);
+      fireEvent.click(await screen.findByRole("button", { name: /add transaction/i }));
+      fireEvent.change(screen.getByLabelText(/amount/i), { target: { value: "40" } });
+      fireEvent.change(screen.getByLabelText(/date/i), { target: { value: "2026-06-05" } });
+      fireEvent.click(screen.getByRole("button", { name: /add transaction/i }));
+      await screen.findByText("Checking");
+      expect(mocks.recordTransaction).toHaveBeenCalledTimes(1);
+      const input = mocks.recordTransaction.mock.calls[0]?.[0];
+      // The very values the desktop test above asserts: nothing about the phone changes what is written.
+      expect(input.amount.minor_units).toBe(-4000);
+      expect(input.account_id).toBe(account().id);
+      expect(input.occurred_at).toBe("2026-06-05T00:00:00Z");
+    });
+
+    it("hides Export CSV on a touch device (no verified iOS destination yet) and keeps it on a desktop pointer (AC6)", async () => {
+      vi.stubGlobal("matchMedia", ((query: string) => ({
+        matches: query === COMPACT_QUERY || query === "(pointer: coarse)",
+        media: query,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+      })) as unknown as typeof window.matchMedia);
+      mockTransactionPage([txn({ amount: { minor_units: 15_000, currency: "USD" } })]);
+      const { unmount } = renderWithClient(<TransactionsView />);
+      await screen.findByText(/\+\$?150/);
+      expect(screen.getByRole("button", { name: /Add transaction/ })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /export/i })).toBeNull();
+      unmount();
+      // A phone turned to landscape: touch pointer but wider than the compact breakpoint. The capability rule still applies.
+      vi.stubGlobal("matchMedia", ((query: string) => ({
+        matches: query === "(pointer: coarse)",
+        media: query,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+      })) as unknown as typeof window.matchMedia);
+      const landscape = renderWithClient(<TransactionsView />);
+      await screen.findByText(/\+\$?150/);
+      expect(screen.queryByRole("button", { name: /export/i })).toBeNull();
+      landscape.unmount();
+      vi.unstubAllGlobals();
+      renderWithClient(<TransactionsView />);
+      await screen.findByText(/\+\$?150/);
+      expect(screen.getByRole("button", { name: /export/i })).toBeInTheDocument();
+    });
+
+    it("keeps the horizontal table on a desktop window", async () => {
+      mockTransactionPage([txn({ amount: { minor_units: 15_000, currency: "USD" } })]);
+      renderWithClient(<TransactionsView />);
+      await screen.findByText(/\+\$?150/);
+      expect(screen.getByRole("table")).toBeInTheDocument();
+    });
+  });
+
   it("prompts to add an account when there are none", async () => {
     mocks.accountList.mockResolvedValue(ok([]));
     renderWithClient(<TransactionsView />);
