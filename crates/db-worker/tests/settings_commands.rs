@@ -265,6 +265,7 @@ fn the_settings_table_has_exactly_two_production_writers() {
     let expected: BTreeMap<String, usize> = [
         ("apply/settings_cmds.rs".to_owned(), 1),
         ("lib.rs".to_owned(), 1),
+        ("sync_switch.rs".to_owned(), 1),
     ]
     .into();
     assert_eq!(
