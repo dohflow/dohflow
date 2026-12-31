@@ -16,6 +16,7 @@ use std::cell::Cell;
 use db_worker::base_image::BaseImageStatus;
 use db_worker::sync_loop::{step, CycleService, Evidence, Step, Stop};
 use db_worker::sync_push::{Confirmed, LogError, PushDevice};
+use db_worker::sync_switch::{Switch, SwitchChange, SwitchError};
 use platform_traits::RollbackWitness;
 use sync_client::{Credential, Request, Response, Transport, TransportError};
 
@@ -88,6 +89,34 @@ impl VaultController {
         self.sync_cycle_with(transport, credential, device, witness, permit, hooks)
     }
 
+    /// Where this device's Sync switch stands ([`db_worker::sync_switch`]).
+    ///
+    /// # Errors
+    /// As [`db_worker::DbWorker::sync_switch`]; a vault that is not unlocked is
+    /// [`SwitchError::Unavailable`].
+    pub fn sync_switch(&self) -> Result<Switch, SwitchError> {
+        let kernel = self.kernel().ok_or(SwitchError::Unavailable)?;
+        kernel.worker.sync_switch()
+    }
+
+    /// Turn Sync off on this device. A cycle already past its start is not stopped by this.
+    ///
+    /// # Errors
+    /// As [`Self::sync_switch`].
+    pub fn turn_sync_off(&self) -> Result<SwitchChange, SwitchError> {
+        let kernel = self.kernel().ok_or(SwitchError::Unavailable)?;
+        kernel.worker.turn_sync_off()
+    }
+
+    /// Turn Sync on again on this device.
+    ///
+    /// # Errors
+    /// As [`Self::sync_switch`].
+    pub fn turn_sync_on(&self) -> Result<SwitchChange, SwitchError> {
+        let kernel = self.kernel().ok_or(SwitchError::Unavailable)?;
+        kernel.worker.turn_sync_on()
+    }
+
     /// [`Self::sync_cycle`] with test hooks.
     pub(crate) fn sync_cycle_with<T: Transport, W: RollbackWitness>(
         &mut self,
@@ -108,6 +137,12 @@ impl VaultController {
         let kernel = self.kernel().ok_or(Stop::LocalFault)?;
         if !permit() {
             return Err(Stop::Off);
+        }
+        // The stored switch, read before any request. A vault never set up falls through.
+        match kernel.worker.sync_switch() {
+            Ok(Switch::Off) => return Err(Stop::Off),
+            Err(SwitchError::Unavailable | SwitchError::Db(_)) => return Err(Stop::LocalFault),
+            Ok(Switch::On) | Err(SwitchError::NotSetUp) => {}
         }
         // A vault never set up makes no request, `getInfo` included.
         if matches!(

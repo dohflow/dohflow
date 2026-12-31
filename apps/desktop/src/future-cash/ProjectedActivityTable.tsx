@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ChevronRight, Columns3, Search } from "lucide-react";
 
 import type { ForecastEventDto, MultiSeriesForecastDto } from "@/bindings";
@@ -13,11 +13,14 @@ import {
   formatSignedMoney,
   signedAmountClass,
 } from "@/lib/format";
+import { useCompactLayout } from "@/lib/compact";
+import { useSessionState } from "@/lib/sessionViewState";
 import { cn } from "@/lib/utils";
 import { PaginationControls } from "@/components/ui/pagination";
 import { PAGE_SIZE_OPTIONS, usePagination } from "@/lib/usePagination";
 import { explainEvent } from "./explainEvent";
 import { ForecastRowExplanation } from "./ForecastRowExplanation";
+import { PickerSheet } from "./PickerSheet";
 import { accountLabel, seriesAsLabelled } from "./seriesKeys";
 
 const TIER_LABEL: Record<string, string> = {
@@ -103,8 +106,12 @@ function filterActivityRows(rows: Row[], query: string, kind: string): Row[] {
 /// to the typed explanation (personal-cfo-vkge).
 export function ProjectedActivityTable({
   projection: raw,
+  onMissingEvent,
 }: {
   projection: MultiSeriesForecastDto;
+  /// Called when the open event no longer exists (deleted, or gone with a changed scenario or horizon): the
+  /// table closes it and this moves focus to the section's heading instead of leaving it on nothing.
+  onMissingEvent?: () => void;
 }) {
   // Every account is named with `accountLabel`, so two accounts called "Savings" read
   // differently in the picker, the column headers, "from/to" and the overdraft warning —
@@ -120,13 +127,19 @@ export function ProjectedActivityTable({
     };
   }, [raw]);
   const { currency } = projection;
-  const [openKey, setOpenKey] = useState<string | null>(null);
-  const [query, setQuery] = useState("");
-  const [kind, setKind] = useState("");
+  // These survive a visit to another destination, for the unlocked session only (personal-cfo-i93n3.27 slice D).
+  // The search text is memory only and is never logged. Restored values are validated below.
+  const [openKey, setOpenKey] = useSessionState<string | null>("activity.openKey", null);
+  const [query, setQuery] = useSessionState<string>("activity.query", "");
+  const [storedKind, setKind] = useSessionState<string>("activity.kind", "");
   // Individual account columns the user has added (personal-cfo-4d8.27.7.2): the
   // default stays the grouped tiers, per the feedback that accounts are hidden by
   // default — this is the opt-in for "how does this transaction hit THIS account".
-  const [accountColumns, setAccountColumns] = useState<string[]>([]);
+  const [storedColumns, setAccountColumns] = useSessionState<string[]>("activity.accountColumns", []);
+  // A restored column for an account that no longer exists is dropped (the picker's count included).
+  const accountColumns = storedColumns.filter((id) =>
+    projection.accounts.some((a) => a.account_id === id),
+  );
 
   const balanceColumns = buildColumns(projection, accountColumns);
   const rows = buildRows(projection, balanceColumns);
@@ -136,16 +149,27 @@ export function ProjectedActivityTable({
   // page still shows correct absolute balances.
   const today = rows[0];
   const activities = rows.slice(1);
+  // An open event that no longer resolves (a restored one, a deleted one, one a scenario change removed) is closed,
+  // and focus goes to the section heading rather than to nothing (personal-cfo-i93n3.27: the missing-event rule).
+  useEffect(() => {
+    if (openKey !== null && !rows.some((row) => row.key === openKey)) {
+      setOpenKey(null);
+      onMissingEvent?.();
+    }
+  }, [openKey, rows, setOpenKey, onMissingEvent]);
   // The kind options come from the rows actually present, so the picker never offers
   // a dead filter. Filtering happens AFTER buildRows: balances stay computed over the
   // full series, so a hidden row never distorts a visible row's running balance.
   const kindOptions = [
     ...new Set(activities.flatMap((row) => (row.event ? [row.event.kind] : []))),
   ];
+  // A restored type filter that no row has any more is dropped, so it cannot hide everything.
+  const kind = storedKind === "" || kindOptions.includes(storedKind as ForecastEventDto["kind"]) ? storedKind : "";
   const filteredActivities = filterActivityRows(activities, query, kind);
   const activityPages = usePagination(
     filteredActivities,
     "pcfo.pageSize.projectedActivity",
+    "activity.page",
   );
   const visibleRows = today
     ? [today, ...activityPages.pageItems]
@@ -230,7 +254,8 @@ export function ProjectedActivityTable({
   return (
     <div className="flex flex-col gap-3">
       {activities.length > 0 && (
-        <div className="flex items-center gap-2">
+        // On a phone the three controls stack at full width (the filter had shrunk to a stub beside the other two).
+        <div className="flex items-center gap-2 compact:flex-col compact:items-stretch compact:px-4">
           <div className="relative flex-1">
             <Search
               className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
@@ -241,7 +266,7 @@ export function ProjectedActivityTable({
               role="searchbox"
               aria-label="Filter projected activity"
               placeholder="Filter by activity name…"
-              className="pl-9"
+              className="pl-9 compact:min-w-0 compact:w-full"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -250,7 +275,7 @@ export function ProjectedActivityTable({
             aria-label="Filter by activity type"
             value={kind}
             onChange={(e) => setKind(e.target.value)}
-            className="w-40 shrink-0"
+            className="w-40 shrink-0 compact:w-full"
           >
             <option value="">All types</option>
             {kindOptions.map((option) => (
@@ -271,6 +296,7 @@ export function ProjectedActivityTable({
         rows={visibleRows}
         rowKey={(row) => row.key}
         label="Projected activity"
+        phoneLayout="stacked"
         minWidth="min-w-[640px]"
         className="flex flex-col gap-3"
         rowProps={(row) => ({
@@ -334,11 +360,33 @@ function AccountColumnPicker({
   onChange: (next: string[]) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  // On a phone the choice opens in a bottom sheet (a different element tree), not a popover.
+  const compact = useCompactLayout();
   const real = accounts.filter((a) => a.account_id !== null);
   if (real.length === 0) return null;
+  // The same rows in both presentations (the account names arrive already told apart: 5ie.18).
+  const rows = real.map((account) => {
+    const id = account.account_id!;
+    const on = selected.includes(id);
+    return (
+      <label
+        key={id}
+        className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-sm hover:bg-muted"
+      >
+        <input
+          type="checkbox"
+          checked={on}
+          onChange={() => onChange(on ? selected.filter((x) => x !== id) : [...selected, id])}
+        />
+        <span className="min-w-0 break-words">{account.name}</span>
+      </label>
+    );
+  });
   return (
     <div className="relative">
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
@@ -352,34 +400,26 @@ function AccountColumnPicker({
           </span>
         )}
       </button>
-      {open && (
+      {open && !compact && (
         <div
           role="group"
           aria-label="Account columns"
           className="absolute right-0 z-20 mt-1 flex w-56 flex-col gap-1 rounded-md border bg-popover p-2 shadow-lg"
         >
-          {real.map((account) => {
-            const id = account.account_id!;
-            const on = selected.includes(id);
-            return (
-              <label
-                key={id}
-                className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-sm hover:bg-muted"
-              >
-                <input
-                  type="checkbox"
-                  checked={on}
-                  onChange={() =>
-                    onChange(
-                      on ? selected.filter((x) => x !== id) : [...selected, id],
-                    )
-                  }
-                />
-                <span className="min-w-0 break-words">{account.name}</span>
-              </label>
-            );
-          })}
+          {rows}
         </div>
+      )}
+      {compact && (
+        <PickerSheet
+          open={open}
+          onOpenChange={setOpen}
+          title="Account columns"
+          restoreFocusTo={triggerRef}
+        >
+          <div role="group" aria-label="Account columns" className="flex flex-col gap-1">
+            {rows}
+          </div>
+        </PickerSheet>
       )}
     </div>
   );

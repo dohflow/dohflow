@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -33,6 +33,8 @@ import { useCashFlowHistory } from "@/accounts/useCashFlowHistory";
 import { useComfortBand } from "@/dashboard/useComfortBand";
 import { LoanDoubleCountWarning } from "@/accounts/LoanDoubleCountWarning";
 import { LinkedBillNotices } from "@/bills/LinkedBillNotices";
+import { useSessionState } from "@/lib/sessionViewState";
+import { DateReader } from "./DateReader";
 import { ScenarioBar } from "./ScenarioBar";
 import { ScenarioLayers } from "./ScenarioLayers";
 import { ScenarioStack } from "./ScenarioStack";
@@ -72,8 +74,14 @@ export function FutureCashView({
   scenarioId?: string | null;
   onScenarioChange?: (id: string | null) => void;
 } = {}) {
-  const [horizon, setHorizon] = useState<number>(DEFAULT_FUTURE_CASH_HORIZON);
-  const [lookback, setLookback] = useState<number>(DEFAULT_HISTORY_LOOKBACK);
+  // The view settings survive a visit to another destination, for the unlocked session only
+  // (personal-cfo-i93n3.27 slice D). A restored value that is no longer one of the options falls back to the default.
+  const activityHeading = useRef<HTMLDivElement>(null);
+  const focusActivityHeading = useCallback(() => activityHeading.current?.focus(), []);
+  const [storedHorizon, setHorizon] = useSessionState<number>("futureCash.horizon", DEFAULT_FUTURE_CASH_HORIZON);
+  const horizon = FUTURE_CASH_HORIZONS.some((o) => o.days === storedHorizon) ? storedHorizon : DEFAULT_FUTURE_CASH_HORIZON;
+  const [storedLookback, setLookback] = useSessionState<number>("futureCash.lookback", DEFAULT_HISTORY_LOOKBACK);
+  const lookback = HISTORY_LOOKBACKS.some((o) => o.days === storedLookback) ? storedLookback : DEFAULT_HISTORY_LOOKBACK;
   const [localScenarioId, setLocalScenarioId] = useState<string | null>(null);
   const scenarioId = controlledScenarioId ?? localScenarioId;
   const setScenarioId = onScenarioChange ?? setLocalScenarioId;
@@ -81,7 +89,7 @@ export function FutureCashView({
   // The selected scenario stays the one being EDITED (ScenarioBar + ScenarioEvents act on
   // it); these compose over it. Order is the precedence (ADR 0059 §1), and a later entry
   // wins a conflict — which is why the stack is rendered in order rather than as a set.
-  const [stackedIds, setStackedIds] = useState<string[]>([]);
+  const [stackedIds, setStackedIds] = useSessionState<string[]>("futureCash.stackedIds", []);
   // The stack the forecast actually includes. A stacked scenario archived, deleted or
   // expired since it was picked is dropped by the backend (ADR 0051), so it is dropped here
   // too: otherwise the readout would list a change the forecast does not have. Pruned in the
@@ -103,7 +111,7 @@ export function FutureCashView({
         });
   useEffect(() => {
     if (liveStacked.length !== stackedIds.length) setStackedIds(liveStacked);
-  }, [liveStacked, stackedIds.length]);
+  }, [liveStacked, stackedIds.length, setStackedIds]);
   const selection = scenarioId === null ? [] : [scenarioId, ...liveStacked];
   // Always load the base; load the scenario when one is selected (same key as
   // base when `null`, so TanStack dedups). The compare delta reads both. The
@@ -213,7 +221,8 @@ export function FutureCashView({
   return (
     <>
       <div className="mx-auto flex w-full max-w-5xl flex-col gap-6">
-        <div className="flex items-center justify-between gap-4">
+        {/* The title and the horizon control wrap onto two rows when they do not fit (a phone at a large text size). */}
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
           <h2 className="text-xl font-semibold tracking-tight">Cash Flow</h2>
           <HorizonPicker value={horizon} onChange={setHorizon} />
         </div>
@@ -291,7 +300,9 @@ export function FutureCashView({
         </div>
 
         <Card>
-          <CardHeader className="flex flex-row items-start justify-between gap-2 space-y-0">
+          {/* On a phone the controls go under the title and description instead of squeezing them into a
+              narrow column beside the controls (personal-cfo-i93n3.27). */}
+          <CardHeader className="flex flex-row items-start justify-between gap-2 space-y-0 compact:flex-col compact:items-stretch compact:gap-3">
             <div className="flex flex-col gap-1.5">
               <CardTitle>Liquid cash — history &amp; projection</CardTitle>
               <CardDescription>
@@ -300,7 +311,7 @@ export function FutureCashView({
                   : "Your liquid cash projected forward by group, with its likely range."}
               </CardDescription>
             </div>
-            <div className="flex flex-wrap items-center justify-end gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-2 compact:justify-start">
               <LookbackPicker value={lookback} onChange={setLookback} />
               {projection && (
                 <SeriesPicker
@@ -352,7 +363,9 @@ export function FutureCashView({
 
         <Card>
           <CardHeader className="pb-3">
-            <CardTitle className="text-sm">Projected activity</CardTitle>
+            <CardTitle ref={activityHeading} tabIndex={-1} className="text-sm focus-visible:outline-none">
+              Projected activity
+            </CardTitle>
             <CardDescription>
               Today, then each projected activity, with the running balance per
               account and group. Select a row to see why it is projected.
@@ -365,7 +378,7 @@ export function FutureCashView({
                   <NotEnoughToProject state={cashFlowState} compact />
                 </div>
               ) : (
-                <ProjectedActivityTable projection={projection} />
+                <ProjectedActivityTable projection={projection} onMissingEvent={focusActivityHeading} />
               )
             ) : projectionError ? (
               <ProjectionFailed reason={projectionError} compact />
@@ -374,6 +387,9 @@ export function FutureCashView({
             )}
           </CardContent>
         </Card>
+
+        {/* Read the same forecast one date at a time (personal-cfo-i93n3.27 slice C). */}
+        {projection && cashFlowState === "ready" && <DateReader projection={projection} history={historyAccounts} />}
       </div>
     </>
   );
@@ -473,7 +489,7 @@ function LookbackPicker({
 }) {
   return (
     <div
-      className="inline-flex rounded-md border p-0.5"
+      className="inline-flex rounded-md border p-0.5 compact:flex compact:max-w-full compact:flex-wrap"
       role="group"
       aria-label="History lookback"
     >
@@ -506,7 +522,7 @@ function HorizonPicker({
 }) {
   return (
     <div
-      className="inline-flex rounded-md border p-0.5"
+      className="inline-flex rounded-md border p-0.5 compact:flex compact:max-w-full compact:flex-wrap"
       role="group"
       aria-label="Forecast horizon"
     >
@@ -547,7 +563,8 @@ function StatCard({
         </span>
         <span
           className={cn(
-            "text-2xl font-semibold tabular-nums",
+            // Money stays complete: at the largest text size it breaks inside the number rather than running off the card.
+            "text-2xl font-semibold tabular-nums compact:[overflow-wrap:anywhere]",
             negative && "text-loss",
           )}
         >

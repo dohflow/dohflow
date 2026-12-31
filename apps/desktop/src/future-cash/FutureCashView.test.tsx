@@ -170,6 +170,60 @@ beforeEach(() => {
 });
 
 describe("FutureCashView", () => {
+  // personal-cfo-i93n3.27: on a phone the chart card's controls go under its title and description instead of
+  // squeezing them into a narrow column, and the page title and horizon control wrap when they do not fit.
+  it("lays out its headers for a phone (i93n3.27)", async () => {
+    renderWithClient(<FutureCashView />);
+    const title = await screen.findByText("Liquid cash — history & projection");
+    const cardHeader = title.parentElement!.parentElement!;
+    expect(cardHeader).toHaveClass("compact:flex-col", "compact:items-stretch");
+    expect(cardHeader.lastElementChild).toHaveClass("compact:justify-start");
+    const pageHeader = screen.getByRole("heading", { name: "Cash Flow" }).parentElement!;
+    expect(pageHeader).toHaveClass("flex-wrap");
+  });
+
+  it("adds the realized history dates to the forecast date reader while a lookback is on (i93n3.27)", async () => {
+    mocks.cashFlowHistory.mockResolvedValue(
+      ok({
+        currency: "USD",
+        start_date: "2026-06-18",
+        end_date: "2026-06-20",
+        accounts: [
+          {
+            account_id: "acc-1",
+            name: "Checking",
+            subtype: "checking",
+            tier: "spendable",
+            days: [
+              { date: "2026-06-18", closing: money(240_000) },
+              { date: "2026-06-19", closing: money(245_000) },
+            ],
+          },
+        ],
+      }),
+    );
+    renderWithClient(<FutureCashView />);
+    const select = (await screen.findByRole("combobox", { name: "Forecast date" }, { timeout: 5000 })) as HTMLSelectElement;
+    await waitFor(() => expect([...select.options].map((o) => o.value)).toContain("2026-06-18"));
+    expect([...select.options].map((o) => o.value).slice(0, 3)).toEqual(["2026-06-18", "2026-06-19", "2026-06-20"]);
+  });
+
+  it("offers the forecast date reader under the projected activity (i93n3.27 slice C)", async () => {
+    renderWithClient(<FutureCashView />);
+    expect(await screen.findByRole("combobox", { name: "Forecast date" })).toBeInTheDocument();
+    expect(screen.getByText("Read forecast by date")).toBeInTheDocument();
+  });
+
+  // personal-cfo-i93n3.27 slice F: at the largest text size on a phone the pickers and the money wrap instead of
+  // running off the screen (found by measuring the populated screen with the accessibility tree).
+  it("lets the horizon and lookback pickers wrap, and breaks money inside the number, on a phone", async () => {
+    renderWithClient(<FutureCashView />);
+    expect(await screen.findByRole("group", { name: "Forecast horizon" })).toHaveClass("compact:flex", "compact:flex-wrap", "compact:max-w-full");
+    expect(screen.getByRole("group", { name: "History lookback" })).toHaveClass("compact:flex-wrap");
+    const money = await screen.findAllByText(/\$2,500\.00/);
+    expect(money[0]).toHaveClass("compact:[overflow-wrap:anywhere]");
+  });
+
   it("shows a loading state until the forecast resolves", () => {
     mocks.futureCashForecast.mockReturnValue(new Promise(() => {}));
     renderWithClient(<FutureCashView />);

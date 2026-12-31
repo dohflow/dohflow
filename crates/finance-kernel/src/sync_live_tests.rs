@@ -32,6 +32,7 @@ use db_worker::sync_genesis;
 use db_worker::sync_genesis_gap::{fetch_genesis, reconcile_genesis_gap_with, GenesisProof};
 use db_worker::sync_loop::Stop;
 use db_worker::sync_push::{LogService, PushDevice};
+use db_worker::sync_switch::{Switch, SwitchError};
 use db_worker::{ActorType, CommandMeta, DbWorker, WriteCommand};
 use fake_service::{FakeService, Script};
 use platform_mock::{MockSecretStore, MockWitness};
@@ -1159,4 +1160,134 @@ fn assert_voids_stop_every_cycle(at_seven: bool) {
         "the cursor never moved"
     );
     assert_eq!(world.service.count(Method::Post, "acks"), acks);
+}
+
+// ---- K1 to K5: the stored switch (personal-cfo-915.28) -----------------------------------------
+
+#[test]
+fn k1_a_stored_off_makes_no_request() {
+    let mut world = World::new();
+    let command_id = create_account(world.b.worker(), "While off");
+    world.b.vault.turn_sync_off().unwrap();
+    let before = world.service.seen.borrow().len();
+
+    let stop = world.b.cycle(&world.service);
+
+    assert_eq!(stop, Err(Stop::Off));
+    assert_eq!(world.service.seen.borrow().len(), before);
+    assert_eq!(world.b.outbox(), [(command_id, "Pending".to_owned())]);
+
+    // A vault that is not unlocked has no switch to read.
+    let dir = tempfile::tempdir().unwrap();
+    let locked = VaultController::open(dir.path().join("vault.db"));
+    assert!(matches!(
+        locked.sync_switch(),
+        Err(SwitchError::Unavailable)
+    ));
+    assert!(matches!(
+        locked.turn_sync_off(),
+        Err(SwitchError::Unavailable)
+    ));
+    assert!(matches!(
+        locked.turn_sync_on(),
+        Err(SwitchError::Unavailable)
+    ));
+}
+
+#[test]
+fn k2_an_edit_made_while_off_is_pushed_once_after_on() {
+    let mut world = World::new();
+    world.b.vault.turn_sync_off().unwrap();
+    let command_id = create_account(world.b.worker(), "While off");
+    assert_eq!(world.b.cycle(&world.service), Err(Stop::Off));
+    assert_eq!(world.service.head_seq(), 0);
+
+    world.b.vault.turn_sync_on().unwrap();
+    assert_eq!(world.b.vault.sync_switch().unwrap(), Switch::On);
+    let synced = world.b.cycle(&world.service).unwrap();
+    assert_eq!(synced.confirmed.len(), 1);
+    world.a.cycle(&world.service).unwrap();
+
+    assert_eq!(world.service.head_seq(), 1);
+    world.assert_once(command_id);
+    world.assert_converged();
+}
+
+#[test]
+fn k3_both_sides_changed_while_one_was_off_converge_after_on() {
+    let mut world = World::new();
+    let record = |device: &Device, account_id: AccountId, minor: i64, at: i64| {
+        dispatch(
+            device.worker(),
+            WriteCommand::RecordTransaction {
+                transaction_id: TransactionId::new(),
+                account_id,
+                amount: Money::new(minor, Currency::Usd),
+                occurred_at: chrono::DateTime::from_timestamp(at, 0).unwrap(),
+            },
+        )
+    };
+    world.b.vault.turn_sync_off().unwrap();
+    let from_a = record(&world.a, world.checking, -1_299, 1_780_000_000);
+    world.a.cycle(&world.service).unwrap();
+    let from_b = record(&world.b, world.checking, -4_200, 1_780_086_400);
+    assert_eq!(world.b.cycle(&world.service), Err(Stop::Off));
+
+    world.b.vault.turn_sync_on().unwrap();
+    world.b.cycle(&world.service).unwrap();
+    world.a.cycle(&world.service).unwrap();
+
+    world.assert_once(from_a);
+    world.assert_once(from_b);
+    world.assert_converged();
+    let rows = |device: &Device| device.worker().recent_transactions(500).unwrap();
+    assert_eq!(rows(&world.a).len(), 2);
+    assert_eq!(rows(&world.a), rows(&world.b));
+    for device in [&world.a, &world.b] {
+        assert_eq!(
+            device.worker().account_balance(world.checking).unwrap(),
+            Some(Money::new(-5_499, Currency::Usd))
+        );
+    }
+}
+
+#[test]
+fn k4_an_unreadable_setting_is_a_local_fault_and_makes_no_request() {
+    let mut world = World::new();
+    create_account(world.b.worker(), "From B");
+    world
+        .b
+        .worker()
+        .write_sync_state(|tx| -> Result<(), db_worker::DbError> {
+            tx.execute(
+                "INSERT INTO settings (key, value, value_schema_version, updated_at)
+                 VALUES ('device.sync_off', '2', 1, 'planted')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let before = world.service.seen.borrow().len();
+
+    let stop = world.b.cycle(&world.service);
+
+    assert_eq!(stop, Err(Stop::LocalFault));
+    assert_eq!(world.service.seen.borrow().len(), before);
+    assert!(matches!(
+        world.b.vault.sync_switch(),
+        Err(SwitchError::Unavailable)
+    ));
+}
+
+#[test]
+fn k5_control_a_refused_permit_with_the_switch_on_is_still_off() {
+    let mut world = World::new();
+    create_account(world.b.worker(), "From B");
+    assert_eq!(world.b.vault.sync_switch().unwrap(), Switch::On);
+    let before = world.service.seen.borrow().len();
+
+    let stop = world.b.cycle_over(&world.service, &|| false);
+
+    assert_eq!(stop, Err(Stop::Off));
+    assert_eq!(world.service.seen.borrow().len(), before);
 }

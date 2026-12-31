@@ -196,6 +196,7 @@ export function DebtPayoffCompare({ accountIds }: { accountIds?: string[] } = {}
           rows={plans ?? []}
           rowKey={(plan) => plan.strategy}
           label="Debt payoff plans by approach"
+          phoneLayout="stacked"
           // "ready" is gated on plans having actually ARRIVED, not on `loading` being
           // false. `isLoading` is false for a query TanStack has paused, and a paused
           // query with no data would otherwise render as "no revolving debt" — telling
@@ -227,7 +228,7 @@ export function DebtPayoffCompare({ accountIds }: { accountIds?: string[] } = {}
                   <div
                     role="group"
                     aria-label="Per-debt paydown strategy"
-                    className="flex gap-1 rounded-md bg-muted p-0.5 text-xs"
+                    className="flex gap-1 rounded-md bg-muted p-0.5 text-xs compact:flex-wrap"
                   >
                     {STRATEGY_ORDER.map((s) => (
                       <button

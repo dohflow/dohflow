@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Loader2 } from "lucide-react";
 
 import { Label } from "@/components/ui/label";
+import { NativeSelectValue } from "@/components/ui/native-select";
 import {
   Card,
   CardContent,
@@ -64,7 +65,7 @@ export function GeneralCard() {
   }
 
   const currencySelect = (
-    <div className="flex flex-col gap-1.5">
+    <div className="@container flex flex-col gap-1.5">
       <Label htmlFor="base-currency">Base currency</Label>
       <select
         ref={select.ref}
@@ -80,6 +81,9 @@ export function GeneralCard() {
           </option>
         ))}
       </select>
+      <NativeSelectValue data-testid="base-currency-value">
+        {CURRENCIES.find((currency) => currency.value === value)?.label}
+      </NativeSelectValue>
     </div>
   );
 

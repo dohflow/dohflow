@@ -24,6 +24,8 @@ import {
 import { formatIsoDate, todayInTimezone } from "@/lib/format";
 import { appliedRowProps } from "./appliedRow";
 import { RevertScenarioDialog, type RevertPlan } from "./RevertScenarioDialog";
+import { ScenarioNameDisclosure } from "./ScenarioNameDisclosure";
+import { useCompactLayout } from "@/lib/compact";
 import { cn } from "@/lib/utils";
 import { SCENARIO_NAME_MAX, useScenarios } from "@/future-cash/useScenarios";
 import { useHouseholdTimezone } from "@/settings/useHouseholdTimezone";
@@ -194,6 +196,10 @@ export function ScenariosView({
   // heading when that button is gone (an undone scenario stops showing Undo).
   const revertOpener = useRef<HTMLElement | null>(null);
   const headingRef = useRef<HTMLDivElement>(null);
+  // The row's Delete button that opened the Delete sheet. A tap does not focus a button in WebKit,
+  // so on a compact screen the sheet is told where to hand focus back.
+  const deleteOpener = useRef<HTMLElement | null>(null);
+  const compact = useCompactLayout();
 
   const all = scenarios ?? [];
   const visible = showArchived ? all : all.filter((s) => s.status !== "archived");
@@ -478,7 +484,9 @@ export function ScenariosView({
             type="date"
             aria-label={`Expiry for ${scenario.name}`}
             disabled={busy}
-            className="h-8 w-36"
+            // A native date field has an intrinsic minimum width on iOS that min-width cannot lower: on a phone it drops its
+            // native appearance and takes its column's width (FRONTEND.md, Reflow, not clipping).
+            className="h-8 w-36 compact:w-full compact:max-w-full compact:appearance-none"
             defaultValue={scenario.expires_on ?? ""}
             key={`${scenario.id}:${scenario.expires_on ?? ""}`}
             onBlur={(e) => {
@@ -586,7 +594,10 @@ export function ScenariosView({
               size="sm"
               disabled={busy}
               aria-label={`Delete ${scenario.name}`}
-              onClick={() => setConfirmDelete(scenario)}
+              onClick={(event) => {
+                deleteOpener.current = event.currentTarget;
+                setConfirmDelete(scenario);
+              }}
             >
               <Trash2 aria-hidden className="size-4 text-loss" />
             </Button>
@@ -600,8 +611,8 @@ export function ScenariosView({
   return (
     <div className="flex flex-col gap-4">
       <Card>
-        <CardHeader className="flex flex-row items-start justify-between gap-4">
-          <div>
+        <CardHeader className="flex flex-row items-start justify-between gap-4 compact:flex-wrap">
+          <div className="compact:min-w-0 compact:basis-full">
             <CardTitle ref={headingRef} tabIndex={-1} className="focus-visible:outline-none">
               Scenarios
             </CardTitle>
@@ -611,7 +622,7 @@ export function ScenariosView({
               forecast.
             </CardDescription>
           </div>
-          <Button size="sm" onClick={() => setCreating((v) => !v)}>
+          <Button size="sm" className="compact:h-auto compact:max-w-full compact:whitespace-normal" onClick={() => setCreating((v) => !v)}>
             <FolderPlus aria-hidden className="size-4" />
             New scenario
           </Button>
@@ -627,7 +638,7 @@ export function ScenariosView({
                   onChange={(e) => setName(e.target.value)}
                   maxLength={SCENARIO_NAME_MAX}
                   placeholder="Maternity leave"
-                  className="w-64"
+                  className="w-64 compact:w-full compact:max-w-full"
                 />
               </div>
               <Button type="submit" disabled={busy}>
@@ -685,6 +696,7 @@ export function ScenariosView({
                 rows={visible}
                 rowKey={(scenario) => scenario.id}
                 rowProps={appliedRowProps}
+                phoneLayout="stacked"
                 minWidth="min-w-[640px]"
               />
               {deletedAppliedSection}
@@ -738,6 +750,7 @@ export function ScenariosView({
           title={confirmDelete.name}
           pending={pendingWrite === "delete"}
           error={dialogError}
+          restoreFocusTo={compact ? deleteOpener : undefined}
           fallbackFocusTo={headingRef}
           onCancel={() => {
             setDialogError(null);
@@ -745,7 +758,12 @@ export function ScenariosView({
           }}
           onConfirm={() => {
             const target = confirmDelete;
-            void confirmWrite("delete", () => deleteScenario(target.id), () => setConfirmDelete(null));
+            void confirmWrite("delete", () => deleteScenario(target.id), () => {
+              // The row has been deleted, so focus goes to the heading, even if a failed list
+              // read leaves its button on the page.
+              deleteOpener.current = null;
+              setConfirmDelete(null);
+            });
           }}
         />
       )}
@@ -832,6 +850,7 @@ function DeleteScenarioDialog({
   title,
   pending,
   error,
+  restoreFocusTo,
   fallbackFocusTo,
   onCancel,
   onConfirm,
@@ -843,6 +862,8 @@ function DeleteScenarioDialog({
   /// The delete write is running: nothing dismisses the dialog until it has settled.
   pending: boolean;
   error: string | null;
+  /// The button that opened the dialog, where that must be said (see `DialogContent`).
+  restoreFocusTo: React.RefObject<HTMLElement | null> | undefined;
   /// Where focus goes when the dialog closes and the button that opened it is gone.
   fallbackFocusTo: React.RefObject<HTMLElement | null>;
   onCancel: () => void;
@@ -852,9 +873,13 @@ function DeleteScenarioDialog({
   const known = scenario !== null && Number.isInteger(scenario.event_count) && scenario.event_count >= 0;
   return (
     <Dialog open onOpenChange={(open) => !open && !pending && onCancel()}>
-      <DialogContent initialFocusRef={safeActionRef} fallbackFocusTo={fallbackFocusTo}>
+      <DialogContent
+        initialFocusRef={safeActionRef}
+        restoreFocusTo={restoreFocusTo}
+        fallbackFocusTo={fallbackFocusTo}
+      >
         <DialogHeader>
-          <DialogTitle>Delete “{title}”?</DialogTitle>
+          <ScenarioNameDisclosure name={title} />
         </DialogHeader>
         <DialogBody>
           {known && (
