@@ -30,7 +30,8 @@ One standing exception: the disk-hygiene rules in `docs/agent/WORKFLOW_ROLES.md`
 - remove its own clean, pushed per-bead worktree and its own **local** branch after its PR merges;
 - clean its own session scratch once the PR it worked on is merged or closed: `cargo clean`, and a plain `git worktree remove` (never `--force`) of a clean registered worktree;
 - when `scripts/dev-hygiene.sh --cap-check` reports its own lane worktree over the cap and no cargo/rustc process is running in it, run `cargo clean` in that worktree's own target directories and nothing else (implementation sessions; never another worktree, never `rm`);
-- run `scripts/dev-hygiene.sh`, including `--clean --scratch` under the conditions stated there.
+- run `scripts/dev-hygiene.sh`, including `--clean --scratch` under the conditions stated there;
+- clean up as it goes (owner ruling 2026-12-30): before its card completes, and once review no longer needs them, `cargo clean` the Rust target folders that card built and delete a Simulator device it created once the evidence is saved (later-needed outputs go to a durable folder first); and, in an operations run only, sweep Rust target output with `cargo clean` (finished-card workspaces at once, other DohFlow targets after 24 hours idle, never while a build runs).
 
 They allow nothing else above. Removing an unregistered copy or a scratch directory with `rm`, and deleting a **remote** branch on `origin`, are not part of the exception and stay the owner's call.
 

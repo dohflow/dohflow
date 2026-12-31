@@ -623,6 +623,27 @@ measurement did not include the CI-only MSRV, iOS and wasm builds. It is a
 default, not a fact of the machine: pass `--target-cap-gib N` to change it, and
 change the default in the script and here together.
 
+**Clean up as you go** (owner ruling, 2026-12-30: "we need to setup a system in
+place when working on DohFlow to always clean up after ourselves as we move from
+one thing to another so we don't end up with stray rust builds, cargos, etc. that
+clog up our space"). These two rules apply to every role, in addition to the
+rules per role below.
+
+- **The card that builds cleans up.** A task (card) that builds runs `cargo clean`
+  on the Rust target folders it built, and deletes a Simulator device it created
+  once the evidence from it is saved. It does both before completing, and only once
+  review no longer needs them. An output that is needed later is first copied to a
+  durable folder, outside any target folder, task workspace and `/private/tmp`.
+- **An operations run sweeps what is left.** It cleans Rust target output only: in
+  the workspace of a finished card at once, and in any other DohFlow target folder
+  after 24 hours idle. It never cleans while a build is running.
+
+On the Rust side the ruling allows `cargo clean` and nothing else: no `rm`, and
+nothing that touches source, branches, demo folders, backups or snapshots, or
+removes a worktree. It widens none of the other permissions in this section or in
+`AGENTS.md` section 1, and it changes nothing in what `scripts/dev-hygiene.sh`
+does.
+
 **Rules per role.**
 
 - **Everyone, before a gate.** In any scratch worktree older than today (all of
@@ -639,9 +660,10 @@ change the default in the script and here together.
   the rules below, or records why it cannot yet and the next point at which it
   is checked again (for example "pull request open: check again when it merges
   or closes"); an item left open stays open on the task for the routing role to
-  bring back then. **This step adds no permission.** What may be cleaned is only
-  what the rules below and the two tiers already allow: your own, clean and
-  pushed, with its pull request in the state that rule requires (merged for a
+  bring back then. **This step adds no permission.** Build output follows "Clean
+  up as you go" above, which does not wait for a merge. Otherwise, what may be
+  cleaned is only what the rules below and the two tiers already allow: your own,
+  clean and pushed, with its pull request in the state that rule requires (merged for a
   per-bead worktree and its local branch; merged or closed for scratch), shown
   by the live pull request and remote ref at that moment and never by memory or
   a branch name; ignored files checked first (`git status --short --ignored`);
@@ -693,7 +715,8 @@ change the default in the script and here together.
 - **Overseer.** Run `scripts/dev-hygiene.sh --report` at session start and once a
   week. When free space is under 15%, **ask the owner before any `--clean`**.
 - **Everyone.** Session scratch under `/private/tmp/claude-<uid>` and under the
-  named root `$HOME/dohflow-scratch` is cleaned
+  named root `$HOME/dohflow-scratch` is cleaned,
+  apart from `cargo clean` under "Clean up as you go" above,
   only as the two tiers say: your own, per the role rules above (Tier 1), or by
   `--clean --scratch` under its conditions (Tier 2). **Removing an unregistered
   copy (`rm -r`) stays an explicit act, approved by the owner** (`AGENTS.md`
