@@ -125,6 +125,7 @@ pub mod sync_receive;
 pub mod sync_references;
 pub mod sync_register;
 pub mod sync_state;
+pub mod sync_switch;
 
 pub use assumptions::{
     AssumptionEventView, AssumptionKind, AssumptionSource, AssumptionStatus, DependencyEdge,
@@ -4293,11 +4294,16 @@ impl DbWorker {
     ///
     /// # Errors
     /// [`DbError::SettingScope`] if `key` does not begin with `device.`;
+    /// [`DbError::SettingScope`] if it begins with `device.sync_`, which only
+    /// [`crate::sync_switch`] writes;
     /// [`DbError::ReplicatedKeyTooLong`] if `key` is longer than [`MAX_SETTING_KEY_BYTES`]
     /// (the key is the table's primary key, so its width is bounded; it is never truncated), or
     /// [`DbError::Sqlite`] on a write failure.
     pub fn set_device_setting(&self, key: &str, value: &str) -> Result<(), DbError> {
         if !key.starts_with("device.") {
+            return Err(DbError::SettingScope);
+        }
+        if key.starts_with("device.sync_") {
             return Err(DbError::SettingScope);
         }
         if key.len() > MAX_SETTING_KEY_BYTES {
