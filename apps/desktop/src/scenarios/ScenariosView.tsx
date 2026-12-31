@@ -755,7 +755,12 @@ export function ScenariosView({
           }}
           onConfirm={() => {
             const target = confirmDelete;
-            void confirmWrite("delete", () => deleteScenario(target.id), () => setConfirmDelete(null));
+            void confirmWrite("delete", () => deleteScenario(target.id), () => {
+              // The row has been deleted, so focus goes to the heading, even if a failed list
+              // read leaves its button on the page.
+              deleteOpener.current = null;
+              setConfirmDelete(null);
+            });
           }}
         />
       )}

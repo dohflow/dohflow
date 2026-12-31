@@ -101,12 +101,14 @@ const resize = () =>
 
 describe("Delete scenario sheet: when the name is collapsed", () => {
   it.each([
-    { why: "not compact, 28px", compact: false, rootPx: 28, name: LONG },
-    { why: "not compact, 27px", compact: false, rootPx: 27, name: LONG },
-    { why: "compact, 27px", compact: true, rootPx: 27, name: LONG },
-    { why: "compact, 28px, short name", compact: true, rootPx: 28, name: SHORT },
+    { why: "compact, 27px, fits", compact: true, rootPx: 27, name: SHORT },
+    { why: "compact, 27px, overflows", compact: true, rootPx: 27, name: LONG },
+    { why: "compact, 28px, fits", compact: true, rootPx: 28, name: SHORT },
+    { why: "not compact, 27px, fits", compact: false, rootPx: 27, name: SHORT },
+    { why: "not compact, 27px, overflows", compact: false, rootPx: 27, name: LONG },
+    { why: "not compact, 28px, fits", compact: false, rootPx: 28, name: SHORT },
+    { why: "not compact, 28px, overflows", compact: false, rootPx: 28, name: LONG },
     { why: "compact, 28px, exactly two lines", compact: true, rootPx: 28, name: "a".repeat(28) },
-    { why: "not compact, short name", compact: false, rootPx: 16, name: SHORT },
   ])("keeps today's header: $why", async ({ compact, rootPx, name }) => {
     setUp({ compact, rootPx });
     const { dialog } = await open(name);
@@ -136,17 +138,37 @@ describe("Delete scenario sheet: when the name is collapsed", () => {
     expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
   });
 
-  it.each(["Cancel", "disclosure"])(
-    "toggles in place without committing or moving focus (focus on %s)",
-    async (where) => {
+  // jsdom does not turn a key into a click, so the click a browser sends after Enter or Space
+  // (`detail: 0`) is fired here, once the key itself is seen to be left alone.
+  const keyboard = (key: string) => (button: HTMLElement) => {
+    expect(fireEvent.keyDown(button, { key })).toBe(true);
+    expect(fireEvent.keyUp(button, { key })).toBe(true);
+    fireEvent.click(button, { detail: 0 });
+  };
+  // A tap in WebKit: pointer and mouse events and a click, and the button never takes focus.
+  const pointer = (button: HTMLElement) => {
+    fireEvent.pointerDown(button);
+    fireEvent.mouseDown(button);
+    fireEvent.pointerUp(button);
+    fireEvent.mouseUp(button);
+    fireEvent.click(button, { detail: 1 });
+  };
+
+  it.each([
+    { how: "Enter", activate: keyboard("Enter"), from: "disclosure" },
+    { how: "Space", activate: keyboard(" "), from: "disclosure" },
+    { how: "a pointer", activate: pointer, from: "Cancel" },
+  ])(
+    "toggles in place with $how without committing or moving focus",
+    async ({ activate, from }) => {
       setUp();
       const { dialog } = await open();
       const button = disclosure(dialog)!;
       const focused =
-        where === "Cancel" ? within(dialog).getByRole("button", { name: "Cancel" }) : button;
+        from === "Cancel" ? within(dialog).getByRole("button", { name: "Cancel" }) : button;
       focused.focus();
 
-      fireEvent.click(button);
+      activate(button);
       expect(disclosure(dialog)).toBe(button);
       expect(button).toHaveAttribute("aria-expanded", "true");
       expect(button).toHaveAccessibleName(`${LONG}, Show less`);
@@ -154,7 +176,7 @@ describe("Delete scenario sheet: when the name is collapsed", () => {
       expect(dialog).toHaveAccessibleName(SPLIT_NAME);
       expect(focused).toHaveFocus();
 
-      fireEvent.click(button);
+      activate(button);
       expect(button).toHaveAttribute("aria-expanded", "false");
       expect(shownLines(dialog)).toEqual(["Retirement…", "Conservative"]);
       expect(focused).toHaveFocus();
@@ -229,6 +251,30 @@ describe("Delete scenario sheet: focus on a compact screen", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete scenario" }));
     await vi.waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     await vi.waitFor(() => expect(heading()).toHaveFocus());
+  });
+
+  it("goes to the heading after a confirmed delete whose list read then fails", async () => {
+    setUp();
+    const { opener, dialog } = await open();
+    mocks.scenarioList.mockRejectedValue(new Error("read failed"));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete scenario" }));
+    await vi.waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await screen.findByText(/Couldn.t load your scenarios/);
+    // The row is the one last read, so its button is still on the page.
+    expect(opener).toBeInTheDocument();
+    await vi.waitFor(() => expect(heading()).toHaveFocus());
+  });
+
+  it("returns to the row's Delete button on Cancel after an unknown outcome that kept it", async () => {
+    setUp();
+    const { opener, dialog } = await open();
+    mocks.deleteScenario.mockRejectedValue(new Error("boom"));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete scenario" }));
+    const cancel = within(dialog).getByRole("button", { name: "Cancel" });
+    await vi.waitFor(() => expect(within(dialog).getByRole("alert")).not.toBeEmptyDOMElement());
+    await vi.waitFor(() => expect(cancel).toBeEnabled());
+    fireEvent.click(cancel);
+    await vi.waitFor(() => expect(opener).toHaveFocus());
   });
 
   it("goes to the heading on Cancel when the opener has gone, and keeps the name meanwhile", async () => {
