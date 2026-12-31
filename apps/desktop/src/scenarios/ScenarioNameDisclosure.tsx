@@ -93,6 +93,8 @@ export function ScenarioNameDisclosure({ name }: { name: string }) {
           aria-expanded={expanded}
           aria-controls={nameId}
           className="flex w-full flex-col items-start gap-1 border-b pb-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          // A tap must not move focus: WebKit's default would hand it to the dialog.
+          onMouseDown={(event) => event.preventDefault()}
           onClick={() => setExpanded((was) => !was)}
         >
           <span className="sr-only">{name}, </span>

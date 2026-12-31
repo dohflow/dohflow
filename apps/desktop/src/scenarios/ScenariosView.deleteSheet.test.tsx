@@ -185,6 +185,14 @@ describe("Delete scenario sheet: when the name is collapsed", () => {
     },
   );
 
+  // WebKit's default for a mousedown on a button moves focus to the dialog. jsdom has no such
+  // default, so this checks that it is prevented.
+  it("prevents the mousedown default, so a tap leaves focus where it was", async () => {
+    setUp();
+    const { dialog } = await open();
+    expect(fireEvent.mouseDown(disclosure(dialog)!)).toBe(false);
+  });
+
   it("is collapsed again on every open", async () => {
     setUp();
     const { opener, dialog } = await open();
