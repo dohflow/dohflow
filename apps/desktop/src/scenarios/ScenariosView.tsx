@@ -24,6 +24,8 @@ import {
 import { formatIsoDate, todayInTimezone } from "@/lib/format";
 import { appliedRowProps } from "./appliedRow";
 import { RevertScenarioDialog, type RevertPlan } from "./RevertScenarioDialog";
+import { ScenarioNameDisclosure } from "./ScenarioNameDisclosure";
+import { useCompactLayout } from "@/lib/compact";
 import { cn } from "@/lib/utils";
 import { SCENARIO_NAME_MAX, useScenarios } from "@/future-cash/useScenarios";
 import { useHouseholdTimezone } from "@/settings/useHouseholdTimezone";
@@ -194,6 +196,10 @@ export function ScenariosView({
   // heading when that button is gone (an undone scenario stops showing Undo).
   const revertOpener = useRef<HTMLElement | null>(null);
   const headingRef = useRef<HTMLDivElement>(null);
+  // The row's Delete button that opened the Delete sheet. A tap does not focus a button in WebKit,
+  // so on a compact screen the sheet is told where to hand focus back.
+  const deleteOpener = useRef<HTMLElement | null>(null);
+  const compact = useCompactLayout();
 
   const all = scenarios ?? [];
   const visible = showArchived ? all : all.filter((s) => s.status !== "archived");
@@ -586,7 +592,10 @@ export function ScenariosView({
               size="sm"
               disabled={busy}
               aria-label={`Delete ${scenario.name}`}
-              onClick={() => setConfirmDelete(scenario)}
+              onClick={(event) => {
+                deleteOpener.current = event.currentTarget;
+                setConfirmDelete(scenario);
+              }}
             >
               <Trash2 aria-hidden className="size-4 text-loss" />
             </Button>
@@ -738,6 +747,7 @@ export function ScenariosView({
           title={confirmDelete.name}
           pending={pendingWrite === "delete"}
           error={dialogError}
+          restoreFocusTo={compact ? deleteOpener : undefined}
           fallbackFocusTo={headingRef}
           onCancel={() => {
             setDialogError(null);
@@ -832,6 +842,7 @@ function DeleteScenarioDialog({
   title,
   pending,
   error,
+  restoreFocusTo,
   fallbackFocusTo,
   onCancel,
   onConfirm,
@@ -843,6 +854,8 @@ function DeleteScenarioDialog({
   /// The delete write is running: nothing dismisses the dialog until it has settled.
   pending: boolean;
   error: string | null;
+  /// The button that opened the dialog, where that must be said (see `DialogContent`).
+  restoreFocusTo: React.RefObject<HTMLElement | null> | undefined;
   /// Where focus goes when the dialog closes and the button that opened it is gone.
   fallbackFocusTo: React.RefObject<HTMLElement | null>;
   onCancel: () => void;
@@ -852,9 +865,13 @@ function DeleteScenarioDialog({
   const known = scenario !== null && Number.isInteger(scenario.event_count) && scenario.event_count >= 0;
   return (
     <Dialog open onOpenChange={(open) => !open && !pending && onCancel()}>
-      <DialogContent initialFocusRef={safeActionRef} fallbackFocusTo={fallbackFocusTo}>
+      <DialogContent
+        initialFocusRef={safeActionRef}
+        restoreFocusTo={restoreFocusTo}
+        fallbackFocusTo={fallbackFocusTo}
+      >
         <DialogHeader>
-          <DialogTitle>Delete “{title}”?</DialogTitle>
+          <ScenarioNameDisclosure name={title} />
         </DialogHeader>
         <DialogBody>
           {known && (
