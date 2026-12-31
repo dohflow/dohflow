@@ -341,6 +341,55 @@ describe("AccountDetailView", () => {
     expect(screen.getByText("Payroll")).toBeInTheDocument();
   });
 
+  it("shows an opening stamped with an instant on the viewer's local day (personal-cfo-fvanf)", async () => {
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    try {
+      expect(Intl.DateTimeFormat().resolvedOptions().timeZone).toBe("America/Los_Angeles");
+      const row = (transaction_id: string, occurred_at: string) => ({
+        transaction_id,
+        account_id: CHECKING.id,
+        account_name: CHECKING.name,
+        occurred_at,
+        transaction_date: null,
+        balance_after_minor: null,
+        amount: usd(-100),
+        memo: transaction_id,
+        counterparty: null,
+        category_id: null,
+        reviewed: true,
+        note: null,
+        tag_ids: [],
+        split_count: 0,
+        category_source: null,
+        category_confidence_bps: null,
+      });
+      mocks.transactionPage.mockResolvedValue(
+        ok({
+          rows: [
+            row("stored-opening", "2026-12-30T04:15:00.123456+00:00"),
+            row("day-stamped-29", "2026-12-29T00:00:00+00:00"),
+            row("day-stamped-30", "2026-12-30T00:00:00+00:00"),
+          ],
+          total: 3,
+        }),
+      );
+      const day = (y: number, m: number, d: number) =>
+        new Intl.DateTimeFormat(undefined, {
+          year: "numeric",
+          month: "short",
+          day: "numeric",
+        }).format(new Date(y, m - 1, d));
+      renderWithClient(<AccountDetailView accountId={CHECKING.id} onBack={vi.fn()} />);
+      await screen.findByText("stored-opening");
+      const table = screen.getByRole("table", { name: "Activity on Everyday Checking" });
+      const cells = Array.from(table.querySelectorAll("td"), (td) => td.textContent);
+      expect(cells.filter((c) => c === day(2026, 12, 29))).toHaveLength(2);
+      expect(cells.filter((c) => c === day(2026, 12, 30))).toHaveLength(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("replaces the posted rows with an error rather than claiming there are none", async () => {
     // Before the DataTable migration the error rendered ABOVE the table while the body
     // still read "No posted transactions on this account yet" — which says "there are

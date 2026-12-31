@@ -132,6 +132,7 @@ the DST invariant against those zones.
 - `personal-cfo-5ie.11` / `personal-cfo-ku2hn` (2026-09-08 addendum below)
 - `personal-cfo-m8x2r` (follow-up: remaining non-compliant call sites)
 - `personal-cfo-q329` (2026-09-08 addendum: the setter + initial-default decisions)
+- `personal-cfo-fvanf` (2026-12-30 addendum: a new account's opening balance is dated by the household day)
 
 ## Addendum (2026-09-08): drift found and fixed — the past-due queue and the confirm-early guard were reading raw UTC (`personal-cfo-5ie.11`, `personal-cfo-ku2hn`)
 
@@ -304,3 +305,39 @@ so the naive projection lands exactly on the earlier of the two candidate
 have regressed if the fix were reverted.
 
 Linked: `personal-cfo-m8x2r`.
+
+## Addendum (2026-12-30): a new account's opening balance is dated by the household day (`personal-cfo-fvanf`)
+
+**What was wrong.** `CreateAccount` stamped the opening-balance transaction with the
+command's `issued_at` instant. An entry typed for a day is stored as that day at midnight
+UTC, and the lists and the running balance order by the stored value. So the opening
+sorted later than every entry typed for its own day, and in a household west of UTC an
+evening opening also carried the next UTC day. The earlier rows then showed a running
+balance that left the opening out, although the account total was right.
+
+**Decision (project owner, 2026-12-30).** The opening balance of a new account is a
+calendar-day entry. Apply stores its `occurred_at` as midnight UTC of the household-local
+date (§1) of the command's `issued_at`, resolved through `household_today_at`: never the
+wall clock, never the device's zone (§7). The `posting_date` of its postings is the same
+date. The opening then ties with the entries typed for that day, and the existing tie
+order of the lists (the creating command's id, which is time-ordered, then the transaction
+id) places it earlier than the entries created after the account.
+
+**What does not change.**
+
+- An opening already stored keeps the instant it was written with. No migration and no
+  command rewrites it. The account history shows such a row on the viewer's local day
+  (`formatTransactionDate`, §6); it keeps its stored order, later than the entries typed
+  for its day.
+- A vault whose household timezone is still the default `UTC` dates a new opening by the
+  UTC day until the timezone is set.
+- An entry dated before the account's creation day still sorts earlier than the opening.
+
+**Sync.** Apply now writes different rows for an unchanged payload, so the engine version
+moves (vault-format.md C.13, `spec-version = 69`).
+
+**Tests.** `crates/db-worker/tests/opening_balance_household_day.rs` creates an account in
+the Pacific evening and in a zone east of UTC at fixed instants and checks the stored day,
+the list order and every running balance.
+
+Linked: `personal-cfo-fvanf`.

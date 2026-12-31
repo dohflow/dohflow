@@ -73,6 +73,10 @@ check() {
   # lockfile checksum; it carries no narrative text. Only the marker LINE is skipped: the same
   # digits in prose in the same file still fail. (personal-cfo-t2s4b part 5a.)
   matches="$(echo "$matches" | grep -vE '^[^:]+:[0-9]+:<!-- (row|sync)-vector: [a-z0-9_]+=[0-9a-f]+ -->$' || true)"
+  # A generated engine pin record (`variant <name> <sha256> <sha256>` in the one pin file) is the
+  # same kind of machine-generated hex. Only a line that is exactly that record is skipped:
+  # anything added to it, or any other line of the file, still fails. (personal-cfo-fvanf.)
+  matches="$(echo "$matches" | grep -vE '^crates/db-worker/tests/engine_pins\.txt:[0-9]+:variant [a-z0-9_]+(\+[a-z0-9_]+)? [0-9a-f]{64} [0-9a-f]{64}$' || true)"
   [ -z "$matches" ] && return 0
   if [ -n "$exceptions" ]; then
     unexcepted="$(echo "$matches" | grep -vE "^($exceptions):" || true)"

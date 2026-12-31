@@ -254,6 +254,42 @@ assert_eq "exit 1" "$RC" "1"
 assert_contains "names card finding" "$STDERR" "FOUND: card-number-shaped string"
 
 # ---------------------------------------------------------------------------
+# Engine pin records (personal-cfo-fvanf): two 64-hex digests, the first carrying a 16-digit run
+# by chance. Only that whole line, only in the pin file, is skipped.
+DIGEST_WITH_RUN="abcdefab1234567812345678abcdefabcdefabcdefabcdefabcdefabcdefabcd"
+DIGEST_PLAIN="abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd"
+PIN_RECORD="variant add_account+with_opening $DIGEST_WITH_RUN $DIGEST_PLAIN"
+PIN_FILE="crates/db-worker/tests/engine_pins.txt"
+
+# <label> <path> <line> <expected exit>
+pin_case() {
+  case_start "$1"
+  new_case_repo
+  mkdir -p "$REPO/$(dirname "$2")"
+  printf '%s\n' "$3" > "$REPO/$2"
+  run_script
+  assert_eq "exit $4" "$RC" "$4"
+  if [ "$4" = 0 ]; then
+    assert_contains "reports clean" "$STDOUT" "value-scan: clean"
+  else
+    assert_contains "names card finding" "$STDERR" "FOUND: card-number-shaped string"
+  fi
+}
+
+pin_case "a generated pin record with a 16-digit run in a digest passes" \
+  "$PIN_FILE" "$PIN_RECORD" 0
+pin_case "...but the same record in any other file fails" \
+  "crates/db-worker/tests/other_pins.txt" "$PIN_RECORD" 1
+pin_case "a card number appended to a pin record still fails" \
+  "$PIN_FILE" "$PIN_RECORD 4111111111111111" 1
+pin_case "a card number before a pin record still fails" \
+  "$PIN_FILE" "4111111111111111 $PIN_RECORD" 1
+pin_case "a card number in prose in the pin file still fails" \
+  "$PIN_FILE" "# card on file: 4111 1111 1111 1111" 1
+pin_case "a record whose digest is not 64 hex characters still fails" \
+  "$PIN_FILE" "variant add_account ${DIGEST_WITH_RUN}ab $DIGEST_PLAIN" 1
+
+# ---------------------------------------------------------------------------
 echo
 if [ "$FAILURES" -eq 0 ]; then
   echo "PASS — $CASES cases, 0 failures"

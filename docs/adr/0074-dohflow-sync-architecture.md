@@ -1752,7 +1752,7 @@ addendum fixes how the mark is carried. It changes no decision above. Nothing he
 5. **The closure rule.** A lost attachment is not a reference: stage 9's set equality and a snapshot's
    closure both exclude it, and an entry whose artifact is still in the closure is a deterministic defect, as is an entry
    of the epoch's own snapshot (the one at the epoch's position) that names an absent attachment; an
-   older entry, or any entry of a same-epoch re-snapshot, with no row is dormant and not a defect. This moves the engine (`dohflow-engine-9`, provisional).
+   older entry, or any entry of a same-epoch re-snapshot, with no row is dormant and not a defect. This moves the engine (`dohflow-engine-10`, provisional).
 6. **The refusal is the default.** A cutover that would lose an artifact is refused with
    `CutoverArtifactsLost`, naming each one by the attachment's filename and owning record. Only the
    owner's confirmation of the **same** set moves past it (`LostSetChanged` otherwise), and "lost" is the
