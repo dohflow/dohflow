@@ -88,6 +88,7 @@ mod merchant_identity;
 mod merchant_memory;
 mod migrations;
 mod money_inbox;
+pub mod owned_dir;
 mod private_import;
 mod projection;
 pub mod rebase;
